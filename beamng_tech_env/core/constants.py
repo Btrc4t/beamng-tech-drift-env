@@ -22,12 +22,43 @@ RENDER_FPS          = 120  # render loop rate: how often the game's main loop wa
 REALTIME_FPS_LIMIT  = 40   # render cap used for real-time (1x) pacing, see GameDriver.set_realtime
 FPS_FACTOR          = 1
 TCOM_PORT           = 25252  # tcom port: connect to a game here, or launch one on it
-# progress reward: a single reward from the per-step distance, positive when
-# the car travels more than the break-even distance, held at 0 when the car
-# just jiggles (travels less), halved when traveling backwards
-PROGRESS_RATE        = 1.0   # reward per metre relative to the break-even distance
-PROGRESS_BREAK_SPEED = 3.0   # kph; zero reward at this speed
-PROGRESS_BREAK_DIST  = PROGRESS_BREAK_SPEED / 3.6 / FPS  # break-even metres/step
+# distance reward: a signed reward on the change in distance to the nearest
+# route waypoint (gate) - positive when the car closes in on it, negative
+# when it moves away (the delta is clamped to the distance travelled in the
+# step, so passing a gate cannot produce a spike)
+WAYPOINT_RATE        = 1.0   # reward per metre of waypoint-distance change
+# waypoint merging: consecutive route waypoints (gates) closer than this are
+# merged at their midpoint (a graph node boundary can land within a couple of
+# metres of a 10 m grid target, and two nearly coincident gates are a
+# degenerate target and a degenerate spawn orientation)
+WAYPOINT_MERGE_DIST  = 2.0   # (m)
+# debug window: only the next waypoints (gates) within this route distance of
+# the car are sent to the window (the cleared gates behind it and the far
+# gates ahead are dropped), so the window draws the near future of the route,
+# not the whole thing (see rig.route_waypoints / Route.active_gates)
+WAYPOINT_DEBUG_MAX_DIST = 100.0   # (m of route)
+# route start skip: the route's leading waypoints (gates) are treated as
+# already passed - the game's pathfinding can start with a short
+# "align with the road" segment that runs backwards from the spawn (its
+# start snap lands behind the car), so the car would drive backwards
+# through the first waypoints before heading to the goal. The route is
+# walked forward and truncated at the first sharp turn (the differential
+# waypoint angle over 90 deg - the end of that backwards segment), up to a
+# max of N waypoints (a straight route skips the max); the car spawns at
+# the cut waypoint, facing the next one (see
+# BeamNGTechEnv._apply_route_skip)
+ROUTE_SKIP_WAYPOINTS = 29
+# route length: the driven route (after the start skip) must be longer
+# than the farthest the car can travel in one episode - EPISODE_TIMEOUT
+# at ROUTE_MAX_SPEED, a speed above the fixed car's top speed, so a full
+# 60 s episode can never traverse the whole route; _plan_route retries
+# with fresh random goals until a route is long enough (past the cap it
+# keeps the longest route found)
+ROUTE_MAX_SPEED     = 60.0   # m/s (~216 kph, above the fixed car's top speed)
+ROUTE_MIN_LENGTH    = ROUTE_MAX_SPEED * EPISODE_TIMEOUT   # 3600 m
+# route planning: the max random goals _plan_route tries before settling
+# for the longest route found (or giving up - no route)
+ROUTE_PLAN_ATTEMPTS = 10
 
 # checkpoint: respawn at the last undamaged pose so a crash doesn't force the
 # agent to repeat the whole episode from the start
@@ -40,11 +71,6 @@ SPAWN_DAMAGE_STEPS  = 5
 # episode is truncated (it has stopped making forward progress)
 PROGRESS_WINDOW_SECONDS = 15.0  # rolling window length (s)
 PROGRESS_MIN_DISTANCE   = 15.0  # min metres in the window before truncation
-# centerline reward: the distance from the car to the road centerline of the
-# surface it is closest to is clamped to [0, CENTERLINE_DIST_MAX] and inverted
-# (on-centerline = 1.0, far = 0.0) to scale the progress reward - the closer the
-# car is to the centerline, the more of the distance reward is kept
-CENTERLINE_DIST_MAX = 40.0   # (m); the max centerline distance for the reward
 # off-road / reversing: the total reward is scaled down while the car is off
 # the road (the env's on_road determination is False) or moving backwards
 # (the drift data's reversing flag); when both apply, the lowest multiplier
@@ -158,14 +184,8 @@ ON_ROAD_FAST_TRACK_DIST = 7.0   # (m)
 # the road BEV is built, so two surfaces less than 2*margin apart merge into
 # one (the lane dividers fill in) and wider gaps stay open. A dilation, not a
 # closing: the outer edge grows by the margin too (negligible for the BEV
-# fill, and it leaves the centerline unchanged since it is symmetric).
+# fill).
 ROAD_MERGE_MARGIN = 0.25   # (m); merges surfaces < 0.5 m apart
-# road centerline (debug window, a future reward): the merged road mask is
-# Gaussian-blurred and the centerline is the center of mass of each row of the
-# blurred mask (the middle of the merged road, not a lane centerline). The
-# sigma is wide enough that a typical road is narrower than the blur, so the
-# blurred mask peaks at the road's middle.
-ROAD_CENTERLINE_SIGMA = 4.0   # (m)
 
 DRIFT_CARS_6SPEED = [
     {"model": "bx", "part_config": "pro_drift_M"},

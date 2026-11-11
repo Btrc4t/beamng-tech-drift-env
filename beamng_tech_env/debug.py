@@ -62,6 +62,13 @@ _ROAD_OUTLINE_DIM_COLOR = (120, 120, 0)
 # the merged road centerline on the BEV (magenta: distinct from the cyan
 # outlines, the grayscale BEV and the red->green beam rays)
 _CENTERLINE_COLOR = (255, 0, 255)
+# the route waypoints (gates) on the BEV, drawn as arrows pointing along the
+# route toward the goal: yellow until crossed, green when passed toward the
+# goal, red when passed the other way (distinct from the magenta centerline,
+# the cyan outlines, the grayscale BEV and the red->green beam rays)
+_WAYPOINT_COLOR = (0, 255, 255)
+_GATE_PASSED_COLOR = (0, 255, 0)
+_GATE_REVERSED_COLOR = (0, 0, 255)
 
 
 def make_layout(width=960):
@@ -120,6 +127,14 @@ def _map_window(cv2, title):
         pass
 
 
+def _pos_text(pos):
+    """A world coordinate triple (x, y, z) as a telemetry panel line value,
+    or --- when None or not finite."""
+    if pos is None or not all(np.isfinite(v) for v in pos):
+        return "       ---"
+    return f"({pos[0]:5.1f}, {pos[1]:5.1f}, {pos[2]:5.1f})"
+
+
 def _scalar(value):
     """One float from an observation channel ((1,) array) or 0.0."""
     if value is None:
@@ -127,15 +142,19 @@ def _scalar(value):
     return float(np.asarray(value).reshape(-1)[0])
 
 
-def _draw_bev(cv2, frame, grid, dists, L, x0, outlines=None, centerline=None):
+def _draw_bev(cv2, frame, grid, dists, L, x0, outlines=None, centerline=None,
+              waypoints=None):
     """One BEV panel at column offset ``x0``: the grid resized to the panel
     (uint8 as-is, float scaled 0..1 -> 0..255) with the road surface edge
     outlines (``outlines``: (outline, active) tuples, outline a (row, col)
     polyline in grid units from the rig, active = the road surface the car is
     closest to - drawn bright, the other surfaces dim), the merged road
-    centerline (``centerline``: (row, col) points in grid units) and the beam
-    rays (``dists`` in metres, one per beam) drawn from the panel center, red
-    (near) to green (far)."""
+    centerline (``centerline``: (row, col) points in grid units), the route
+    waypoints (``waypoints``: a dict with "points" (row, col) gate positions
+    and "state" (0 = not crossed, 1 = passed toward the goal, -1 = passed the
+    other way), drawn as arrows pointing in the car's pointing direction)
+    and the beam rays (``dists`` in metres, one per
+    beam) drawn from the panel center, red (near) to green (far)."""
     if grid.ndim == 3:
         grid = grid[0]
     if grid.dtype != np.uint8:
@@ -162,6 +181,20 @@ def _draw_bev(cv2, frame, grid, dists, L, x0, outlines=None, centerline=None):
             xy = np.stack([x0 + pts[:, 1] * scale, pts[:, 0] * scale], axis=1)
             cv2.polylines(frame, [xy.astype(np.int32).reshape(-1, 1, 2)], False,
                           _CENTERLINE_COLOR, 2, cv2.LINE_AA)
+    if waypoints is not None:
+        pts = np.asarray(waypoints["points"], float)
+        if pts.shape[0]:
+            state = np.asarray(waypoints["state"], int)
+            xy = np.stack([x0 + pts[:, 1] * scale, pts[:, 0] * scale], axis=1)
+            for (x, y), st in zip(xy, state):
+                color = (_GATE_PASSED_COLOR if st > 0
+                         else _GATE_REVERSED_COLOR if st < 0
+                         else _WAYPOINT_COLOR)
+                # the arrow points in the car's pointing direction (up in
+                # the BEV: row 0 = forward = the car's -y local axis)
+                cv2.arrowedLine(frame, (int(x), int(y)),
+                                (int(x), int(y - 10.0)),
+                                color, 1, cv2.LINE_AA, tipLength=0.6)
     cx, cy = x0 + L.center[0], L.center[1]
     for ux, uy, dist in zip(L.beam_ux, L.beam_uy, dists):
         ex, ey = int(cx + ux * dist), int(cy + uy * dist)
@@ -222,6 +255,22 @@ def _draw_panel(cv2, frame, p, traces, L):
     or_text = ("yes" if onroad else "no") if onroad is not None else "---"
     or_color = ((0, 255, 0) if onroad else (0, 0, 255)) \
         if onroad is not None else (255, 255, 255)
+    atk = p.get("attack_angle")
+    atk_text = f"{atk:+6.1f} deg" if atk is not None else "   ---"
+    # the attack angle is green when aligned (near 0), red when facing back
+    # (near ±180)
+    atk_color = ((0, 255, 0) if atk is not None and abs(atk) < 45.0
+                 else (0, 0, 255) if atk is not None and abs(atk) > 135.0
+                 else (255, 255, 255))
+    tw = p.get("turn_windows")
+    if tw is None:
+        tw_text = "   ---   ---   ---"
+    else:
+        # the three route turn windows (1-2, 3-5 and 5-10 upcoming
+        # waypoints, see rig.route_turn_windows), NaN when there is no
+        # route (or fewer than two upcoming waypoints)
+        tw_text = " ".join(f"{w:6.1f}" if np.isfinite(w) else "   ---"
+                           for w in tw)
     lines = (
         (f"SPEED   {p['speed']:6.1f} kph", (255, 255, 255)),
         (f"ANGLE   {p['angle']:6.1f} deg", (255, 255, 255)),
@@ -233,6 +282,10 @@ def _draw_panel(cv2, frame, p, traces, L):
         (f"SHIFT   {shift:>6s}", (0, 200, 255) if shift == "yes" else (255, 255, 255)),
         (f"CENTER  {cl_text:>7s}", _CENTERLINE_COLOR),
         (f"ONROAD  {or_text:>4s}", or_color),
+        (f"ATTACK  {atk_text:>8s}", atk_color),
+        (f"TURNS   {tw_text:>20s}", (255, 255, 255)),
+        (f"CAR     {_pos_text(p.get('car_pos')):>21s}", (255, 255, 255)),
+        (f"NEXT    {_pos_text(p.get('next_wp_delta')):>21s}", (255, 255, 255)),
     )
     y = px(24)
     for text, color in lines:
@@ -273,9 +326,9 @@ def _draw_panel(cv2, frame, p, traces, L):
         _draw_steering(cv2, frame, float(a[0]), cx, cy, r, s)
 
     # telemetry traces: fill the remaining space below the text list / actions
-    # (the text list's last line, ONROAD, has its baseline at px(216), so the
+    # (the text list's last line, NEXT, has its baseline at px(312), so the
     # traces start below it to avoid overlapping the text)
-    trace_top = px(232)
+    trace_top = px(328)
     trace_bottom = L.height - px(16)
     n_traces = len(_TRACE_SPECS)
     trace_gap = px(8)
@@ -322,14 +375,16 @@ def _render_frame(cv2, p, traces, L):
         # ultrasonic beam overlay: one ray per beam to the first obstacle
         dists = bev_to_beams(p["bev"]) * LIDAR_MAX_DIST
         _draw_bev(cv2, frame, p["bev"], dists, L, 0, p.get("road_outlines"),
-                  p.get("centerline"))
+                  p.get("centerline"), p.get("waypoints"))
         _label(cv2, frame, "LiDAR BEV", 0, L)
     _draw_panel(cv2, frame, p, traces, L)
     return frame
 
 
 def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
-                  centerline_dist=None, on_road=None):
+                  centerline_dist=None, on_road=None, waypoints=None,
+                  attack_angle=None, turn_windows=None, car_pos=None,
+                  next_wp_delta=None):
     """The frame payload dict for one update (the display thread renders it).
     ``outlines``: the road surface edge outlines in BEV grid (row, col) units,
     as (outline, active) tuples (active = the road surface the car is closest
@@ -337,7 +392,19 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
     rig / navigraph). ``centerline``: the merged road centerline in BEV grid
     (row, col) units (None when there is no road); ``centerline_dist``: the
     distance from the car to it, in metres. ``on_road``: whether the car is on
-    the road (a bool, see rig.on_road; None when unknown)."""
+    the road (a bool, see rig.on_road; None when unknown). ``waypoints``: the
+    route waypoints (gates) in BEV grid (row, col) units, as a dict with
+    "points" / "state" (see route_waypoints; None when there is no
+    route). ``attack_angle``: the attack angle on the route centerline in
+    degrees (see rig.route_attack_angle; None when there is no
+    route). ``turn_windows``: the route turn windows in degrees, as a (3,)
+    list of the raw (unwrapped) signed sums (see
+    rig.route_turn_windows(normalize=False); shown non-normalized in the
+    telemetry panel; None when the env has no rig). ``car_pos``: the car's
+    world position (x, y, z) (see rig.car_position; None when
+    unavailable). ``next_wp_delta``: the delta (x, y, z) from the car to the
+    next route waypoint (see rig.next_waypoint_delta; a NaN vector when
+    there is no route, None when the env has no rig)."""
     if bev is None:
         bev = obs.get("bev")
     return {
@@ -352,6 +419,19 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
                             if centerline_dist is not None
                             and np.isfinite(centerline_dist) else None),
         "on_road": (bool(on_road) if on_road is not None else None),
+        "waypoints": (
+            {"points": np.asarray(to_cpu(waypoints["points"]), float),
+             "state": np.asarray(to_cpu(waypoints["state"]), np.int8)}
+            if waypoints is not None and len(waypoints["points"]) else None),
+        "attack_angle": (float(attack_angle)
+                         if attack_angle is not None
+                         and np.isfinite(attack_angle) else None),
+        "turn_windows": ([float(w) for w in turn_windows]
+                         if turn_windows is not None else None),
+        "car_pos": ([float(v) for v in car_pos]
+                    if car_pos is not None else None),
+        "next_wp_delta": ([float(v) for v in next_wp_delta]
+                          if next_wp_delta is not None else None),
         "speed": _scalar(obs.get("airspeed")) * AIRSPEED_MAX_KPH,
         "angle": _scalar(obs.get("drift_angle")) * 180.0,
         "rpm": _scalar(obs.get("rpm")),
@@ -384,7 +464,9 @@ class DebugWindow:
         self._thread.start()
 
     def update(self, obs, action=None, reward=0.0, bev=None, outlines=None,
-               centerline=None, centerline_dist=None, on_road=None):
+               centerline=None, centerline_dist=None, on_road=None,
+               waypoints=None, attack_angle=None, turn_windows=None,
+               car_pos=None, next_wp_delta=None):
         """Queue one frame for the display thread (non-blocking, drop-oldest).
 
         obs: the env's Dict observation (missing channels show as 0).
@@ -401,12 +483,31 @@ class DebugWindow:
         to it, in metres (shown in the telemetry panel).
         on_road: whether the car is on the road (a bool, see rig.on_road;
         shown in the telemetry panel; None when unknown).
+        waypoints: the route waypoints (gates) in BEV grid (row, col) units,
+        as a dict with "points" / "state" (see route_waypoints; drawn as
+        arrows pointing in the car's pointing direction on the BEV panel,
+        green when passed toward the goal, red when passed the other way;
+        None when there is no route).
+        attack_angle: the attack angle on the route centerline in degrees
+        (see rig.route_attack_angle; shown in the telemetry panel, green when
+        aligned, red when facing back; None when there is no route).
+        turn_windows: the route turn windows in degrees, as a (3,) list of
+        the raw (unwrapped) signed sums (see
+        rig.route_turn_windows(normalize=False); shown non-normalized in the
+        telemetry panel, --- per window when the env has no rig).
+        car_pos: the car's world position (x, y, z) (see rig.car_position;
+        shown in the telemetry panel; None when unavailable).
+        next_wp_delta: the delta (x, y, z) from the car to the next route
+        waypoint (see rig.next_waypoint_delta; shown in the telemetry panel
+        as coordinates, --- when there is no route or the env has no rig).
         """
         if self._closed.is_set():
             return
         enqueue_latest(self._queue,
                        _payload_from(obs, action, reward, bev, outlines,
-                                     centerline, centerline_dist, on_road))
+                                     centerline, centerline_dist, on_road,
+                                     waypoints, attack_angle, turn_windows,
+                                     car_pos, next_wp_delta))
 
     def close(self):
         """Stop the display thread and destroy the window (idempotent)."""
@@ -474,17 +575,25 @@ class DebugWindowWrapper(gym.Wrapper):
         self.window = DebugWindow(**window_kwargs)
 
     def _extras(self, obs):
-        """The BEV, road surface outlines, merged road centerline, and on-road
-        flag for the window: from the observation when it carries the BEV,
-        else from the raw env's rig (the obs went through BeamsWrapper; the
-        rig keeps the last BEV it rendered and derives the outlines/
-        centerline/on-road flag from its cached navigraph). All extras are
-        None when the env has no rig (e.g. a replay-free dummy env)."""
+        """The BEV, road surface outlines, merged road centerline, route
+        waypoints, attack angle, on-road flag, route turn windows, the car's
+        world position, and the delta to the next waypoint for the window:
+        from the observation when it carries the BEV, else from the raw
+        env's rig (the obs went through BeamsWrapper; the rig keeps the last
+        BEV it rendered and derives the outlines/centerline/waypoints/attack
+        angle/on-road flag/turn windows/position/delta from its cached
+        navigraph, route and vehicle state). All extras are None when the
+        env has no rig (e.g. a replay-free dummy env)."""
         bev = obs.get("bev")
         outlines = None
         centerline = None
         centerline_dist = None
         on_road = None
+        waypoints = None
+        attack_angle = None
+        turn_windows = None
+        car_pos = None
+        next_wp_delta = None
         rig = getattr(self.env.unwrapped, "rig", None)
         if rig is not None:
             if bev is None:
@@ -495,31 +604,60 @@ class DebugWindowWrapper(gym.Wrapper):
             fn = getattr(rig, "road_centerline", None)
             if fn is not None:
                 centerline, centerline_dist = fn()
+            fn = getattr(rig, "route_waypoints", None)
+            if fn is not None:
+                wps = fn()
+                waypoints = wps if wps is not None else None
+            fn = getattr(rig, "route_attack_angle", None)
+            if fn is not None:
+                attack_angle = fn()
             fn = getattr(rig, "on_road", None)
             if fn is not None:
                 # reuse the centerline distance just computed above (the
                 # fast-track needs it; NaN/None falls back to computing it)
                 on_road = fn(centerline_dist=centerline_dist)
-        return bev, outlines, centerline, centerline_dist, on_road
+            fn = getattr(rig, "route_turn_windows", None)
+            if fn is not None:
+                # the raw (unwrapped) sums: the panel shows them
+                # non-normalized
+                turn_windows = fn(normalize=False)
+            fn = getattr(rig, "car_position", None)
+            if fn is not None:
+                # the raw world position: the panel shows metres
+                car_pos = fn(normalize=False)
+            fn = getattr(rig, "next_waypoint_delta", None)
+            if fn is not None:
+                # the raw world-coordinate delta: the panel shows metres
+                next_wp_delta = fn(normalize=False)
+        return (bev, outlines, centerline, centerline_dist, on_road,
+                waypoints, attack_angle, turn_windows, car_pos, next_wp_delta)
 
     def reset(self, seed=None, options=None):
         # bring the window back if it was closed (e.g. Esc) - a hosted env is
         # reused across runs, so the window must not stay dead
         self.window.reopen()
         obs, info = super().reset(seed=seed, options=options)
-        bev, outlines, centerline, centerline_dist, on_road = self._extras(obs)
+        bev, outlines, centerline, centerline_dist, on_road, waypoints, \
+            attack_angle, turn_windows, car_pos, next_wp_delta = \
+            self._extras(obs)
         self.window.update(obs, bev=bev, outlines=outlines,
                            centerline=centerline, centerline_dist=centerline_dist,
-                           on_road=on_road)
+                           on_road=on_road, waypoints=waypoints,
+                           attack_angle=attack_angle, turn_windows=turn_windows,
+                           car_pos=car_pos, next_wp_delta=next_wp_delta)
         return obs, info
 
     def step(self, action):
         obs, reward, terminated, truncated, info = super().step(action)
-        bev, outlines, centerline, centerline_dist, on_road = self._extras(obs)
+        bev, outlines, centerline, centerline_dist, on_road, waypoints, \
+            attack_angle, turn_windows, car_pos, next_wp_delta = \
+            self._extras(obs)
         self.window.update(obs, action=action, reward=reward,
                            bev=bev, outlines=outlines,
                            centerline=centerline, centerline_dist=centerline_dist,
-                           on_road=on_road)
+                           on_road=on_road, waypoints=waypoints,
+                           attack_angle=attack_angle, turn_windows=turn_windows,
+                           car_pos=car_pos, next_wp_delta=next_wp_delta)
         return obs, reward, terminated, truncated, info
 
     def close(self):

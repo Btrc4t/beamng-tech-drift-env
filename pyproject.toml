@@ -26,11 +26,9 @@ dev = [
   "pre-commit",
 ]
 # live debug window (beamng_tech_env.debug); cv2 is imported lazily, so the
-# env works without it until DebugWindow is used. scipy is likewise lazy
-# (the road centerline's Gaussian blur, core.roads.road_centerline).
+# env works without it until DebugWindow is used.
 debug = [
   "opencv-python",
-  "scipy",
 ]
 
 [tool.pytest.ini_options]

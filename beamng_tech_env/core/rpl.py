@@ -85,6 +85,69 @@ def quat_to_axes(q):
     return forward, left, up
 
 
+def _quat_from_dir_up(direction, up):
+    """A (x, y, z, w) quaternion in the add_vehicle convention for the car
+    facing ``direction`` with ``up``: the rotation matrix's rows are the
+    car's [left, back, up] axes in world space (forward = -row 1), the
+    rpl / vehicle-frame convention (BeamNG vehicle axes: +X left, +Y back,
+    +Z up, forward = -Y). This is what ``scenario.add_vehicle`` (rot_quat)
+    expects - the game's handleSpawnVehicle applies quat(-y, x, w, -z) (a
+    180 deg turn about the vertical, self-inverse) to reach the engine
+    object frame (rows [right, forward, up], forward = row 1), so the
+    result places the car facing ``direction``. The env uses it to build
+    spawn quats from a direction and up vector (e.g. facing a route gate);
+    quat_to_axes reads it back as (forward, left, up)."""
+    d = np.asarray(direction, float)
+    d /= np.linalg.norm(d)
+    u = np.asarray(up, float)
+    u /= np.linalg.norm(u)
+    l = np.cross(u, d)
+    l /= np.linalg.norm(l)
+    R = np.stack([l, -d, u], axis=0)  # rows [left, back, up]
+    m00, m01, m02 = R[0, 0], R[0, 1], R[0, 2]
+    m10, m11, m12 = R[1, 0], R[1, 1], R[1, 2]
+    m20, m21, m22 = R[2, 0], R[2, 1], R[2, 2]
+    trace = m00 + m11 + m22
+    if trace > 0.0:
+        s = 0.5 / np.sqrt(trace + 1.0)
+        w = 0.25 / s
+        x = (m21 - m12) * s
+        y = (m02 - m20) * s
+        z = (m10 - m01) * s
+    elif m00 > m11 and m00 > m22:
+        s = 2.0 * np.sqrt(1.0 + m00 - m11 - m22)
+        w = (m21 - m12) / s
+        x = 0.25 * s
+        y = (m01 + m10) / s
+        z = (m02 + m20) / s
+    elif m11 > m22:
+        s = 2.0 * np.sqrt(1.0 + m11 - m00 - m22)
+        w = (m02 - m20) / s
+        x = (m01 + m10) / s
+        y = 0.25 * s
+        z = (m12 + m21) / s
+    else:
+        s = 2.0 * np.sqrt(1.0 + m22 - m00 - m11)
+        w = (m10 - m01) / s
+        x = (m02 + m20) / s
+        y = (m12 + m21) / s
+        z = 0.25 * s
+    return (float(x), float(y), float(z), float(w))
+
+
+def _scene_to_add_vehicle(q):
+    """An engine object-frame quaternion (rows [right, forward, up], forward
+    = row 1; what object:getRotation returns, so a waypoint's ``.rot``) ->
+    the add_vehicle convention (rows [left, back, up], forward = -row 1; the
+    rpl / vehicle-frame convention). This is the game's handleSpawnVehicle
+    transform quat(-y, x, w, -z) (a 180 deg turn about the vertical,
+    self-inverse) applied object-frame -> add_vehicle, so an object-frame
+    quaternion (e.g. a waypoint's ``.rot``) can be handed to ``add_vehicle``
+    and place the car facing the same direction."""
+    x, y, z, w = q
+    return (-y, x, w, -z)
+
+
 def frames(path):
     """Yield (t, pos, quat, electrics) for every replay frame.
 

@@ -34,23 +34,50 @@ from beamng_tech_env.core.constants import (
     LIDAR_V_ANGLE,
     MAX_GEAR,
     ON_ROAD_FAST_TRACK_DIST,
+    ROAD_BEV_Z_TOL,
     ROAD_MERGE_MARGIN,
 )
 from beamng_tech_env.core.obs import (
     bev_to_obs,
-    car_rotation,
+    car_bev_rotation,
     derive_imu,
     drift_from_state,
     lidar_bev,
     state_snapshot,
+    wheel_plane_normal,
 )
 from beamng_tech_env.core.roads import (
     car_grid_axes,
     get_navigraph,
-    road_centerline,
-    road_centerline_segments,
 )
-from beamng_tech_env.core import ros2_bridge
+
+# the (virtual) steering-wheel force (hydros.forceAtDriverNorm, see read_ffb)
+# and the 4 wheel-hub positions (the local road surface the wheels sit on), in
+# one lua chunk: "ffb" or "ffb;x,y,z,...,x,y,z" (12 wheel coords, 4 wheels x 3,
+# in the car's local frame); the wheel part is omitted when a wheel is missing.
+# The wheels are 0-indexed in v.data.wheels and each wheel's hub is the node
+# w[i].node1 (its position is v.data.nodes[id].pos). The wheel-plane normal
+# (the BEV's up axis, see VehicleRig._bev_up) is derived from the wheel part.
+FFB_WHEEL_LUA = (
+    "local ffb = 0\n"
+    "if hydros and hydros.forceAtDriverNorm then\n"
+    "  ffb = hydros.forceAtDriverNorm\n"
+    "end\n"
+    "local w = v.data.wheels\n"
+    "local p = nil\n"
+    "if w then\n"
+    "  p = {}\n"
+    "  for i = 0, 3 do\n"
+    "    local n = v.data.nodes[w[i].node1]\n"
+    "    if not n or not n.pos then p = nil break end\n"
+    "    p[#p+1] = n.pos.x\n"
+    "    p[#p+1] = n.pos.y\n"
+    "    p[#p+1] = n.pos.z\n"
+    "  end\n"
+    "end\n"
+    "if p then return tostring(ffb) .. ';' .. table.concat(p, ',') end\n"
+    "return tostring(ffb)"
+)
 
 
 class VehicleRig:
@@ -69,10 +96,6 @@ class VehicleRig:
         self.electrics = None
         self.damage = None
         self.lidar = None
-        # the ROS2 bridge (transport="ros2"); None on the shmem path. Owns the
-        # in-game LiDAR when active (the bridge creates it), so remove_lidar /
-        # reset also tear it down (see below).
-        self.ros2 = None
         # State snapshot from the previous step, for the derived IMU
         self._prev_state = None
         # derived IMU channels for the current step (see update_imu)
@@ -84,8 +107,31 @@ class VehicleRig:
         self._last_road_bev = None
         # the full navigraph, fetched once and cached (core.roads.get_navigraph)
         self._navigraph = None
-        # in-flight FFB lua response (see send_ffb_request)
-        self._ffb_resp = None
+        # the route planned with the game's own pathfinding (core.roads.Route);
+        # None when there is no route (see set_route)
+        self._route = None
+        # in-flight merged FFB + wheel-position lua response (see
+        # send_ffb_wheel_request)
+        self._ffb_wheel_resp = None
+        # True once the current step's FFB + wheel response has been received
+        # (read_ffb / read_wheel_data then read the caches, no round trip)
+        self._ffb_wheel_received = False
+        # the steering-wheel force of the last read (see read_ffb), clamped to
+        # [-1, 1]
+        self._ffb_value = 0.0
+        # the 4 wheel-center world positions of the last read (see
+        # read_wheel_data); (4, 3) or None. Feeds the wheel-plane normal
+        # (the BEV's up axis, see _bev_up).
+        self._wheel_pos = None
+        # per-step cache (keyed on the State's time, see _state_time): the
+        # on-road determination and the nearby-segment mask are each computed
+        # once per step and shared by on_road / _bev_up / _remove_road_surface
+        # / _road_bev, which would otherwise each re-run the same navigraph
+        # query (a GPU sync each)
+        self._on_road_step = None
+        self._on_road_value = None
+        self._nearby_step = None
+        self._nearby_value = None
         # in-flight sensor request responses (see send_sensor_request)
         self._sensor_engine_resp = None
         self._sensor_vehicle_resp = None
@@ -118,12 +164,6 @@ class VehicleRig:
         leaks one simulated LiDAR and the game's main loop slows down in
         proportion to the number of resets.
         """
-        # ROS2 transport: stop the bridge (stopRos) to remove its ROS2 node
-        # and sensor stream. The LiDAR is the beamngpy one (shared memory),
-        # removed below - the bridge does not create its own LiDAR.
-        if self.ros2 is not None:
-            self.ros2.stop()
-            self.ros2 = None
         lidar = self.lidar
         if lidar is None:
             return
@@ -139,19 +179,13 @@ class VehicleRig:
                 except Exception:
                     pass
 
-    def attach(self, vehicle, beamng, human_mode=False, connect=True,
-               transport="ros2"):
+    def attach(self, vehicle, beamng, human_mode=False, connect=True):
         """Attach the sensor suite to ``vehicle`` and (optionally) connect it.
 
         The vehicle must already exist in the running game (spawned for the
-        drive env, created by the replay playback for the replay env).
-
-        ``transport`` selects the sensor/control path: "ros2" (default) reads
-        the sensor stream from the C++ bridge's ROS2 topics (control is
-        published to the bridge and the LiDAR is created by it); "shmem" uses
-        the BeamNGpy socket + shared memory (the legacy path). If ROS2 is not
-        available or the bridge fails to start, "ros2" falls back to the shmem
-        path (with a warning), so the env still runs.
+        drive env, created by the replay playback for the replay env). The
+        sensor stream and the control go over the BeamNGpy socket; the LiDAR
+        point cloud is read from shared memory.
         """
         # defensive: if the caller did not remove the previous LiDAR while
         # its vehicle still existed, do it now (a no-op once the vehicle is
@@ -182,8 +216,7 @@ class VehicleRig:
         if not human_mode:
             vehicle.queue_lua_command("hydros.enableVirtualWheel(true)")
 
-        # Sensors (State is auto-attached by beamngpy; the ROS2 bridge
-        # repopulates it from its topic, so it is attached either way)
+        # Sensors (State is auto-attached by beamngpy)
         self.electrics = Electrics()
         self.damage = Damage()
         vehicle.sensors.attach("electrics", self.electrics)
@@ -192,28 +225,8 @@ class VehicleRig:
         # no AdvancedIMU: acc/angvel are derived from the State sensor in
         # update_imu, which saves one blocking round trip per step
 
-        if transport == "ros2" and ros2_bridge._HAS_RCLPY:
-            # start the C++ bridge (the ROS2 node + the State/Electrics/Time
-            # sensor stream + the control topic). The bridge does NOT create
-            # the LiDAR: the env reads it from shared memory (the direct,
-            # zero-hop path), created below. If the bridge fails, fall back to
-            # the shmem transport (socket for the sensor stream).
-            try:
-                self.ros2 = ros2_bridge.Ros2Bridge(vehicle, beamng)
-                self.ros2.start(create_lidar=False)
-            except Exception as err:
-                print(f"[rig] ROS2 bridge failed to start ({err!r}); "
-                      f"falling back to the shmem transport", flush=True)
-                if self.ros2 is not None:
-                    try:
-                        self.ros2.stop()
-                    except Exception:
-                        pass
-                    self.ros2 = None
-
-        # Both transports read the LiDAR from shared memory (the game writes
-        # the point cloud to /dev/shm, read in poll_lidar_points). The ROS2
-        # bridge does not create its own LiDAR, so this is the only one.
+        # The LiDAR point cloud is read from shared memory (the game writes it
+        # to /dev/shm, read in poll_lidar_points).
         self.lidar = Lidar(
             "roof",
             beamng,
@@ -239,14 +252,23 @@ class VehicleRig:
         self.electrics = None
         self.damage = None
         self.lidar = None
-        self.ros2 = None
         self._prev_state = None
         self._imu_acc = np.zeros(3, dtype=np.float32)
         self._imu_angvel = np.zeros(3, dtype=np.float32)
         self._last_bev = None
         self._last_road_bev = None
         self._navigraph = None
-        self._ffb_resp = None
+        # clear the per-step caches (keyed on the State time): a stale key
+        # would otherwise survive the reset and, if the sim time happened not
+        # to advance across it, serve a one-step stale value
+        self._on_road_step = None
+        self._on_road_value = None
+        self._nearby_step = None
+        self._nearby_value = None
+        self._ffb_wheel_resp = None
+        self._ffb_wheel_received = False
+        self._ffb_value = 0.0
+        self._wheel_pos = None
         self._sensor_engine_resp = None
         self._sensor_vehicle_resp = None
 
@@ -254,14 +276,17 @@ class VehicleRig:
         self._prev_state = None
         self._imu_acc = np.zeros(3, dtype=np.float32)
         self._imu_angvel = np.zeros(3, dtype=np.float32)
-        if self._ffb_resp is not None:
+        if self._ffb_wheel_resp is not None:
             # drain a response that was queued but never read (e.g. the step
             # was interrupted), so it does not sit in the socket buffer
             try:
-                self._ffb_resp.recv("ExecutedLuaChunkVE")
+                self._ffb_wheel_resp.recv("ExecutedLuaChunkVE")
             except Exception:
                 pass
-            self._ffb_resp = None
+            self._ffb_wheel_resp = None
+        self._ffb_wheel_received = False
+        self._ffb_value = 0.0
+        self._wheel_pos = None
 
     # -- sensor polling -----------------------------------------------------
     def send_sensor_request(self):
@@ -275,12 +300,6 @@ class VehicleRig:
 
     def recv_sensor_data(self):
         """Receive and decode a previously sent sensor request (recv half of poll)."""
-        # ROS2 transport: the sensor data comes from the bridge's topics (no
-        # socket round trip); the tick-pacing (wait_for_tick) is done in the
-        # step loop before this is called
-        if self.ros2 is not None:
-            self.ros2.populate_sensors()
-            return
         sensor_data = dict()
         if self._sensor_engine_resp is not None:
             sensor_data.update(self._sensor_engine_resp.recv("SensorData")["data"])
@@ -294,11 +313,6 @@ class VehicleRig:
 
     def poll_sensors(self):
         """Blocking sensor poll; off the hot path (reset, stale-read fallback)."""
-        # ROS2 transport: the sensor data comes from the bridge's topics (no
-        # socket request/response)
-        if self.ros2 is not None:
-            self.ros2.populate_sensors()
-            return
         self.send_sensor_request()
         self.recv_sensor_data()
 
@@ -310,13 +324,7 @@ class VehicleRig:
         read into a numpy array (the shared memory is a CPU buffer) and then
         moved to the active backend (the GPU when cupy is used) with to_gpu.
         """
-        # The LiDAR is read from shared memory in both transports (the direct,
-        # zero-hop path); the ROS2 bridge does not create its own LiDAR.
         if self.lidar is None:
-            # Defensive: no shmem LiDAR. Fall back to the bridge's topic if it
-            # is active and created one.
-            if self.ros2 is not None:
-                return self.ros2.read_lidar()
             return to_gpu(_numpy.empty((0, 3), dtype=_numpy.float32))
         shmem = self.lidar.point_cloud_shmem
         buf = _numpy.frombuffer(shmem.read(self.lidar.point_cloud_shmem_size),
@@ -326,17 +334,57 @@ class VehicleRig:
             return to_gpu(_numpy.empty((0, 3), dtype=_numpy.float32))
         return to_gpu(buf[: 3 * n].reshape(-1, 3).copy())
 
-    def send_ffb_request(self):
-        """Queue the FFB read without waiting (send half of read_ffb).
+    def send_ffb_wheel_request(self):
+        """Queue the merged FFB + wheel-position read without waiting (send
+        half of read_ffb / read_wheel_data).
 
         Called in the same batch as the Step so the game processes the tick
-        first and the lua command right after: the returned force is the
-        post-tick value and the read costs no extra round trip.
+        first and the lua command right after: the returned values are the
+        post-tick ones and the read costs no extra round trip. Merging the two
+        reads into one QueueLuaCommandVE saves a socket message and a lua
+        execution per step (both were already pipelined, so the gain is small,
+        but the step now sends one fewer message).
         """
-        self._ffb_resp = self.vehicle._send(dict(
+        self._ffb_wheel_resp = self.vehicle._send(dict(
             type="QueueLuaCommandVE",
-            chunk="return hydros.forceAtDriverNorm",
+            chunk=FFB_WHEEL_LUA,
             resp=True))
+        self._ffb_wheel_received = False
+
+    def _recv_ffb_wheel(self):
+        """Receive and parse the merged FFB + wheel response once per step.
+
+        If a request was queued via send_ffb_wheel_request (the step batch),
+        this only receives the already-sent response; otherwise it does a full
+        blocking round trip. The parsed values are cached (self._ffb_value,
+        self._wheel_pos) and read_ffb / read_wheel_data read the caches, so a
+        second call in the same step is a no-op.
+        """
+        if self._ffb_wheel_received:
+            return
+        if self._ffb_wheel_resp is not None:
+            resp = self._ffb_wheel_resp.recv("ExecutedLuaChunkVE")["resp"]
+            self._ffb_wheel_resp = None
+        else:
+            resp = self.vehicle.queue_lua_command(FFB_WHEEL_LUA, response=True)
+        self._ffb_wheel_received = True
+        try:
+            # the lua returns "ffb" or "ffb;x,y,z,...,x,y,z" (12 wheel coords,
+            # 4 wheels x 3, in the car's local frame); the wheel part is
+            # omitted when a wheel is missing
+            s = str(resp)
+            if ";" in s:
+                ffb_s, wheel_s = s.split(";", 1)
+                values = [float(v) for v in wheel_s.split(",")]
+                self._wheel_pos = (np.asarray(values, float).reshape(4, 3)
+                                   if len(values) == 12 else None)
+            else:
+                ffb_s = s
+                self._wheel_pos = None
+            self._ffb_value = max(-1.0, min(1.0, float(ffb_s)))
+        except (TypeError, ValueError):
+            self._ffb_value = 0.0
+            self._wheel_pos = None
 
     def read_ffb(self):
         """Read the (virtual) steering-wheel force feedback from the game's
@@ -346,21 +394,49 @@ class VehicleRig:
         FFB without any physical wheel hardware; the value is the torque the
         wheel would apply to the driver (hydros.forceAtDriverNorm).
 
-        If a request was queued via send_ffb_request (the step batch), this
-        only receives the already-sent response; otherwise it does a full
-        blocking round trip.
+        The read is merged with the wheel-position read (see
+        send_ffb_wheel_request / _recv_ffb_wheel); if a request was queued in
+        the step batch this only receives the already-sent response, otherwise
+        it does a full blocking round trip.
         """
-        try:
-            if self._ffb_resp is not None:
-                resp = self._ffb_resp.recv("ExecutedLuaChunkVE")["resp"]
-                self._ffb_resp = None
-            else:
-                resp = self.vehicle.queue_lua_command(
-                    "return hydros.forceAtDriverNorm", response=True)
-            return max(-1.0, min(1.0, float(resp)))
-        except (TypeError, ValueError, KeyError):
-            self._ffb_resp = None
-            return 0.0
+        self._recv_ffb_wheel()
+        return self._ffb_value
+
+    def read_wheel_data(self):
+        """Read the 4 wheel-hub positions (merged with the FFB read, see
+        send_ffb_wheel_request) and cache them for _bev_up. Returns a (4, 3)
+        array (in the car's local frame), or None on a failed read.
+
+        If a request was queued in the step batch this only receives the
+        already-sent response, otherwise it does a full blocking round trip.
+        """
+        self._recv_ffb_wheel()
+        return self._wheel_pos
+
+    def _local_to_world(self, v_local):
+        """Rotate a vector from the car's local frame (X=left, Y=back, Z=up) to
+        the world frame, using the car's orientation (the State sensor's dir
+        and up). The columns of the rotation are the world-space left, back and
+        up axes."""
+        state = self.vehicle.state
+        d = np.asarray(state["dir"], float)
+        d = d / np.linalg.norm(d)
+        u = np.asarray(state["up"], float)
+        u = u / np.linalg.norm(u)
+        left = np.cross(u, d)
+        left = left / np.linalg.norm(left)
+        R = np.stack([left, -d, u], axis=1)
+        return R @ np.asarray(v_local, float)
+
+    def _wheel_plane_normal(self):
+        """The local road normal from the cached wheel positions (the plane
+        through the 4 wheel hubs, the surface the wheels sit on), rotated from
+        the car's local frame to the world frame, or None when the wheel data
+        is missing or degenerate (see obs.wheel_plane_normal)."""
+        n = wheel_plane_normal(self._wheel_pos)
+        if n is None:
+            return None
+        return self._local_to_world(n)
 
     def update_imu(self, state):
         """Refresh the derived IMU channels from a fresh State snapshot.
@@ -385,7 +461,7 @@ class VehicleRig:
             return 0
 
     # -- observation --------------------------------------------------------
-    def _road_bev(self):
+    def _road_bev(self, drift=None):
         """The merged road BEV (1.0 = drivable) around the car, rasterized from
         the full navigraph (fetched once and cached - core.roads.get_navigraph).
         The surfaces are merged (each half-width grown by ROAD_MERGE_MARGIN) so
@@ -393,6 +469,9 @@ class VehicleRig:
         navigraph is in memory and the pose is the cached State, so no game
         round trip per step. Returns (BEV_N, BEV_N) or None on any failure (no
         vehicle / no connection yet).
+
+        ``drift`` (a drift_from_state reading) is passed by get_obs (which
+        already computes one) so car_grid_axes does not recompute it.
 
         The mask is no longer used to correct the LiDAR BEV (the point cloud
         does the road-surface masking now, see _remove_road_surface); it is
@@ -405,94 +484,440 @@ class VehicleRig:
                 self._navigraph = get_navigraph(self.beamng)
             state = self.vehicle.state
             pos = np.asarray(state["pos"], float)
-            fwd, left = car_grid_axes(state, self._gear())
+            fwd, left = car_grid_axes(state, self._gear(), drift=drift)
             mask = self._navigraph.to_bev(pos, fwd=fwd, left=left,
-                                          merge_margin=ROAD_MERGE_MARGIN)
+                                          merge_margin=ROAD_MERGE_MARGIN,
+                                          sel=self._nearby_sel())
             self._last_road_mask = mask
             return mask
         except Exception:
             return None
 
+    def _bev_up(self):
+        """The BEV's up axis (obs.car_bev_rotation's ``up``): the local road
+        surface normal at the car's position when on-road, so the BEV's z-axis
+        follows the road's slope and bank (a sloped road reads flat) while
+        staying independent of the car's body roll; the world up (0, 0, 1) when
+        off-road or the navigraph is unavailable (no road to align to - the raw
+        terrain height is shown, measured against gravity).
+
+        The on-road normal is the wheel-plane normal (the plane through the 4
+        wheel centers, the local road surface the wheels sit on - measured
+        where the car actually is and independent of body roll/pitch) when the
+        wheel data is valid; otherwise it falls back to the navigraph road
+        normal (a coarse average of the road graph's node normals). The
+        on-road determination is the per-step cache (see _on_road_cached,
+        filled by on_road before get_obs)."""
+        up = np.array([0.0, 0.0, 1.0])
+        try:
+            if self.vehicle is None or self._navigraph is None:
+                return up
+            if not self._on_road_cached():
+                return up
+            pos = np.asarray(self.vehicle.state["pos"], float)
+            self.read_wheel_data()
+            n = self._wheel_plane_normal()
+            if n is None:
+                n = self._navigraph.road_normal_at(pos, sel=self._nearby_sel())
+            if n is not None:
+                up = np.asarray(n, float)
+        except Exception:
+            pass   # fall back to the world up
+        return up
+
     def _remove_road_surface(self, pc, rot=None):
-        """The point cloud with the car body and the road surface removed, in
-        one pass: the returns in the car's body box (the car frame, the same
-        box obs.lidar_bev uses) and the returns within ROAD_SURFACE_TOL of the
-        road surface (the nearby navigraph segments' ribbons,
-        core.roads.Navigraph.road_surface_mask) are dropped, so the BEV reads
-        the road as empty (road level) and only the obstacles (returns above
-        the road) as returns. Pure computation: the navigraph is cached (like
-        _road_bev) and the pose is the cached State, so no game round trip.
-        The point cloud is returned unchanged when the navigraph is
-        unavailable (no vehicle / no connection yet) or on any failure."""
-        if pc.shape[0] == 0:
+        """The point cloud in the BEV frame (obs.car_bev_rotation, the
+        road-normal up when on-road, the world up off-road - see _bev_up) with
+        the car body and - on-road - the road surface removed, in one pass: the
+        returns in the car's body box (the same box obs.lidar_bev uses) are
+        always dropped, and when the car is on the road the returns within
+        ROAD_SURFACE_TOL of the road surface (the nearby navigraph segments'
+        ribbons, core.roads.Navigraph.road_surface_mask) are dropped too, so the
+        BEV reads the road as empty (road level) and only the obstacles (returns
+        above the road) as returns. Off-road the road-surface drop is skipped
+        (there is no road to flatten to), so the BEV shows the raw terrain
+        height. The BEV frame's z-axis is the road surface normal when on-road
+        (a sloped road reads flat) and the world up off-road, never the car's
+        up, so body roll does not tilt the height axis. Pure computation: the
+        navigraph is cached (like _road_bev) and the pose is the cached State, so
+        no game round trip. Returns the BEV-frame filtered points, so lidar_bev
+        (in_car_frame) skips the transform and the car-body mask; the point
+        cloud is returned unchanged (world frame) only when there is no
+        vehicle."""
+        if pc.shape[0] == 0 or self.vehicle is None:
             return pc
-        try:
-            if self.vehicle is None or self.beamng is None:
-                return pc
-            state = self.vehicle.state
-            pos = np.asarray(state["pos"], float)
-            # the car's own body returns (the car frame, the same box
-            # obs.lidar_bev uses) - grouped with the road-surface removal
-            R = rot if rot is not None else car_rotation(state)
-            p_car = (pc - pos) @ R
-            x, y, z = p_car[:, 0], p_car[:, 1], p_car[:, 2]
-            in_car = ((np.abs(x) <= CAR_LEN / 2) & (np.abs(y) <= CAR_WID / 2)
-                      & (z >= CAR_Z_LO) & (z <= CAR_Z_HI))
-            if self._navigraph is None:
-                self._navigraph = get_navigraph(self.beamng)
-            road = self._navigraph.road_surface_mask(pc, pos)
-            keep = ~(in_car | road)
-            return pc[keep]
-        except Exception:
-            return pc
+        state = self.vehicle.state
+        pos = np.asarray(state["pos"], float)
+        # the car's own body returns (the BEV frame, the same box
+        # obs.lidar_bev uses) - grouped with the road-surface removal
+        R = (rot if rot is not None
+             else car_bev_rotation(state, up=self._bev_up()))
+        p_car = (pc - pos) @ R
+        x, y, z = p_car[:, 0], p_car[:, 1], p_car[:, 2]
+        in_car = ((np.abs(x) <= CAR_LEN / 2) & (np.abs(y) <= CAR_WID / 2)
+                & (z >= CAR_Z_LO) & (z <= CAR_Z_HI))
+        keep = ~in_car
+        if self.beamng is not None:
+            try:
+                if self._navigraph is None:
+                    self._navigraph = get_navigraph(self.beamng)
+                # skip the road-surface flattening off-road: there is no road to
+                # flatten to, so the BEV shows the raw terrain height (the
+                # determination is the per-step cache, see _on_road_cached)
+                if self._on_road_cached():
+                    road = self._navigraph.road_surface_mask(
+                        pc, pos, sel=self._nearby_sel())
+                    keep = keep & ~road
+            except Exception:
+                pass   # keep the car-body-only mask
+        return p_car[keep]
 
-    def road_centerline(self):
-        """The centerline of the road surface the car is closest to for the
-        current pose (see roads.road_centerline_segments: the closest surface's
-        navigraph segment centerlines, tracked one point per row from the car
-        outward - pinned to the surface the car is on, not the middle of a
-        merged multi-surface road), in BEV grid (row, col) units, and the
-        distance from the car to it (metres). Falls back to the merged-mask
-        center of mass (roads.road_centerline) when the segment geometry is
-        unavailable (no navigraph / vehicle / no nearby segments); ([], NaN)
-        when the rig has no road mask yet. Called by the debug window, so it
-        only runs while a window is open."""
-        try:
-            if self._navigraph is not None and self.vehicle is not None:
-                state = self.vehicle.state
-                pos = np.asarray(state["pos"], float)
-                fwd, left = car_grid_axes(state, self._gear())
-                centerline, dist = road_centerline_segments(
-                    self._navigraph, pos, fwd=fwd, left=left)
-                if centerline.size:
-                    return centerline, dist
-        except Exception:
-            pass
-        mask = getattr(self, "_last_road_mask", None)
-        if mask is None:
-            return [], float("nan")
-        return road_centerline(mask)
+    def set_route(self, route):
+        """Set the route planned with the game's own pathfinding
+        (core.roads.Route) that provides the route-based centerline and
+        waypoints; None clears it (the centerline is then empty and the
+        distance NaN - there is no fallback to a road-surface centerline).
+        The env sets a fresh one per reset (see BeamngTechEnv._plan_route)."""
+        self._route = route
 
-    def road_centerline_dist(self):
-        """The distance (metres) from the car to the road centerline of the
-        surface it is closest to, for the current pose (see
-        roads.road_centerline_segments). The navigraph is fetched once and
-        cached (like _road_bev), so this is a pure in-memory computation. NaN
-        when the vehicle / navigraph is unavailable or there is no road
-        nearby (off-road). Used by the reward to scale the progress term."""
+    @property
+    def route(self):
+        """The current route (core.roads.Route) or None (see set_route)."""
+        return self._route
+
+    def _route_centerline_grid(self, pos, fwd, left, n=BEV_N,
+                               range_m=LIDAR_MAX_DIST):
+        """The route centerline in BEV grid (row, col) units for the car at
+        world position ``pos`` with car axes ``fwd`` / ``left`` (see
+        car_grid_axes), and the distance from the car to it (metres): pure
+        in-memory array math on the route's precomputed centerline. None
+        when there is no route."""
+        route = self._route
+        if route is None:
+            return None
+        centerline = route.centerline
+        if centerline is None:
+            return None
+        # the route's arrays are numpy; keep the math on the CPU (the grid
+        # is small and the display path copies to the CPU anyway)
+        d = to_cpu(centerline) - to_cpu(pos)
+        cell = 2.0 * range_m / n
+        row = (range_m - d @ to_cpu(fwd)) / cell
+        col = (range_m - d @ to_cpu(left)) / cell
+        return _numpy.stack([row, col], axis=1), \
+            float(_numpy.linalg.norm(d, axis=1).min())
+
+    def route_waypoints(self, n=BEV_N, range_m=LIDAR_MAX_DIST):
+        """The route waypoints (gates) in BEV grid (row, col) units for the
+        current pose, for the debug window to draw them as arrows (see
+        _route_centerline_grid): a dict with "points" (the (M, 2) gate
+        positions) and "state" (the (M,) gate state: 0 = not crossed yet,
+        1 = crossed toward the goal, -1 = crossed away from it). Only the
+        next gates are returned (Route.active_gates: the gates ahead of the
+        car within WAYPOINT_DEBUG_MAX_DIST of route distance, not yet
+        cleared), so the window draws the near future of the route, not the
+        whole thing. Also updates the gate states from the car's position
+        (route.update_gates). The arrows point in the car's pointing
+        direction (up in the BEV: row 0 = forward), so no per-gate direction
+        is carried. None when there is no route or the vehicle state is
+        unavailable."""
         try:
-            if self.vehicle is None or self.beamng is None:
-                return float("nan")
-            if self._navigraph is None:
-                self._navigraph = get_navigraph(self.beamng)
+            if self.vehicle is None:
+                return None
             state = self.vehicle.state
             pos = np.asarray(state["pos"], float)
             fwd, left = car_grid_axes(state, self._gear())
-            _, dist = road_centerline_segments(self._navigraph, pos,
-                                               fwd=fwd, left=left)
-            return float(dist)
+            route = self._route
+            if route is None:
+                return None
+            route.update_gates(pos)
+            waypoints = route.waypoints
+            if waypoints is None:
+                return None
+            # only the next ~100 m of the route: drop the cleared gates
+            # (already passed) and the far gates (see Route.active_gates)
+            mask = route.active_gates(pos)
+            waypoints = waypoints[mask]
+            states = route.gate_states[mask]
+            d = to_cpu(waypoints) - to_cpu(pos)
+            cell = 2.0 * range_m / n
+            row = (range_m - d @ to_cpu(fwd)) / cell
+            col = (range_m - d @ to_cpu(left)) / cell
+            return {"points": _numpy.stack([row, col], axis=1),
+                    "state": to_cpu(states)}
         except Exception:
-            return float("nan")
+            return None
+
+    def road_centerline(self):
+        """The route centerline for the current pose when a route is set
+        (core.roads.Route: the planned route's dense centerline, precomputed
+        for fast live queries), in BEV grid (row, col) units, and the
+        distance from the car to it (metres). ([], NaN) when there is no
+        route (or the vehicle state is unavailable) - there is no fallback
+        to a road-surface centerline. Called by the debug window, so it only
+        runs while a window is open."""
+        try:
+            if self.vehicle is not None and self._route is not None:
+                state = self.vehicle.state
+                pos = np.asarray(state["pos"], float)
+                fwd, left = car_grid_axes(state, self._gear())
+                rc = self._route_centerline_grid(pos, fwd, left)
+                if rc is not None:
+                    return rc
+        except Exception:
+            pass
+        return [], float("nan")
+
+    def road_centerline_dist(self):
+        """The distance (metres) from the car to the route centerline when a
+        route is set (core.roads.Route). NaN when there is no route (or the
+        vehicle state is unavailable) - there is no fallback to a
+        road-surface centerline. Used by the on-road determination (fast
+        track) and the debug window."""
+        try:
+            if self.vehicle is not None and self._route is not None:
+                state = self.vehicle.state
+                pos = np.asarray(state["pos"], float)
+                fwd, left = car_grid_axes(state, self._gear())
+                rc = self._route_centerline_grid(pos, fwd, left)
+                if rc is not None:
+                    return float(rc[1])
+        except Exception:
+            pass
+        return float("nan")
+
+    def next_waypoint_dist(self):
+        """The distance (metres) from the car to the nearest route waypoint
+        (gate) when a route is set (core.roads.Route.next_waypoint). NaN when
+        there is no route (or the vehicle state is unavailable) - there is no
+        fallback. Shown in the debug window; the reward uses route_progress
+        instead (the distance to the nearest gate oscillates as the car passes
+        between gates, so it is not a clean progress potential)."""
+        try:
+            if self.vehicle is not None and self._route is not None:
+                state = self.vehicle.state
+                pos = np.asarray(state["pos"], float)
+                wp = self._route.next_waypoint(pos)
+                if wp is not None:
+                    return float(wp["distance"])
+        except Exception:
+            pass
+        return float("nan")
+
+    def route_progress(self):
+        """The arc length (metres) along the route of the point on the route
+        polyline nearest the car (core.roads.Route.progress): 0 at the route
+        start, route.length at the end. NaN when there is no route (or the
+        vehicle state is unavailable). The env stores it per step and rewards
+        the signed change (positive when the car progresses forward along the
+        route). Unlike next_waypoint_dist, the progress is monotonic while the
+        car stays on the route, so it is a clean progress potential: driving
+        forward always increases it (no per-gate oscillation)."""
+        try:
+            if self.vehicle is not None and self._route is not None:
+                state = self.vehicle.state
+                pos = np.asarray(state["pos"], float)
+                return float(self._route.progress(pos))
+        except Exception:
+            pass
+        return float("nan")
+
+    def route_attack_angle(self):
+        """The attack angle on the route centerline (degrees): the signed
+        angle between the car's heading and the route's direction at the
+        car's position (Route.tangent), in the horizontal plane. 0 when
+        aligned (facing along the route), ±180 when facing back from the
+        route direction, ±90 when perpendicular (positive = the car is
+        rotated left / counter-clockwise of the route). NaN when there is no
+        route (or the vehicle state is unavailable). Shown in the debug
+        window."""
+        try:
+            if self.vehicle is not None and self._route is not None:
+                state = self.vehicle.state
+                pos = np.asarray(state["pos"], float)
+                fwd = np.asarray(state["dir"], float)
+                n = float(np.linalg.norm(fwd))
+                if n < 1e-9:
+                    return float("nan")
+                fwd = fwd / n
+                t = self._route.tangent(pos)
+                if t is None:
+                    return float("nan")
+                t = np.asarray(t, float)
+                # the signed angle from the route direction to the car's
+                # heading (horizontal plane): atan2 of the cross (z) over the
+                # dot, so 0 when aligned and ±180 when facing back
+                cross = float(t[0] * fwd[1] - t[1] * fwd[0])
+                dot = float(t[0] * fwd[0] + t[1] * fwd[1])
+                return float(np.degrees(np.arctan2(cross, dot)))
+        except Exception:
+            pass
+        return float("nan")
+
+    def route_turn_windows(self, normalize=True):
+        """TODO use in observation space. The cumulative angle change
+        (degrees, signed: positive = a net left / counter-clockwise turn,
+        negative = a net right turn) of the route over three lookahead
+        windows of the upcoming waypoints (the gates ahead of the car's
+        progress, in route order): the next 2 waypoints, waypoints 3-5 and
+        waypoints 5-10. Each window sums the signed change in the route's
+        heading (horizontal plane) between consecutive waypoints in the
+        window, starting from the direction of the route segment into the
+        first upcoming waypoint (the last cleared gate), so the result
+        depends on the car's position only through which waypoints are
+        cleared (a left-right chicane cancels: the net turn is 0). With
+        normalize (the default) each window sum is wrapped to [-180, 180];
+        with normalize=False the raw (unwrapped) sums are returned (shown
+        in the debug window). [0, 0, 0] when there is no route (or the
+        vehicle state is unavailable) or fewer than two upcoming waypoints."""
+        try:
+            if self.vehicle is None or self._route is None:
+                return [0.0, 0.0, 0.0]
+            state = self.vehicle.state
+            pos = np.asarray(state["pos"], float)
+            i0 = self._route.next_waypoint_index(pos)
+            if i0 is None:
+                return [0.0, 0.0, 0.0]
+            wps = to_cpu(self._route.waypoints[i0 - 1:i0 + 10])
+            if wps.shape[0] < 3:
+                return [0.0, 0.0, 0.0]
+            # the segment into the first upcoming waypoint (the last
+            # cleared gate) anchors the first window; the horizontal plane
+            # only (steering is planar)
+            pts = wps[:, :2]
+            d = np.diff(pts, axis=0)
+            n = np.linalg.norm(d, axis=1)
+            if (n < 1e-9).any():
+                return [0.0, 0.0, 0.0]
+            d = d / n[:, None]
+            cross = d[:-1, 0] * d[1:, 1] - d[:-1, 1] * d[1:, 0]
+            dot = d[:-1, 0] * d[1:, 0] + d[:-1, 1] * d[1:, 1]
+            # turns[k] is the signed heading change at pts[k + 1] (the
+            # (k + 1)th upcoming waypoint, 1-based): the angle between the
+            # segments into and out of it
+            turns = np.degrees(np.arctan2(cross, dot))
+            # the windows (1-based upcoming-waypoint numbers) 1-2, 3-5 and
+            # 5-10: the turn at waypoint k is turns[k - 1], so a window
+            # (a, b) sums turns[a - 1:b] (truncated when the route ends
+            # before b)
+            sums = [float(turns[0:2].sum()),
+                    float(turns[2:5].sum()),
+                    float(turns[4:10].sum())]
+            if normalize:
+                sums = [((s + 180.0) % 360.0) - 180.0 for s in sums]
+            return sums
+        except Exception:
+            return [0.0, 0.0, 0.0]
+
+    def car_position(self, normalize=True):
+        """TODO use in observation space. The car's world position (x, y, z)
+        from the latest State snapshot: normalized to [-1, 1] per axis by
+        the road network's world span (Navigraph.normalize_world) when
+        normalize (the default); the raw world position with
+        normalize=False (shown in the debug window) or when the navigraph
+        is not cached yet. None when the vehicle state is unavailable."""
+        try:
+            if self.vehicle is None:
+                return None
+            pos = to_cpu(np.asarray(self.vehicle.state["pos"], float))
+            if normalize and self._navigraph is not None:
+                return self._navigraph.normalize_world(pos)
+            return pos.tolist()
+        except Exception:
+            return None
+
+    def next_waypoint_delta(self, normalize=True):
+        """TODO use in observation space. The delta (x, y, z) from the
+        car's world position to the next route waypoint (the first gate
+        ahead of the car's progress, see Route.next_waypoint_index): the
+        next waypoint's world position minus the car's. Normalized to
+        [-1, 1] per axis by the road network's world span
+        (Navigraph.normalize_world, scale only - it is a displacement, not
+        a position) when normalize (the default); the raw world-coordinate
+        delta with normalize=False (shown in the debug window) or when the
+        navigraph is not cached yet. [NaN, NaN, NaN] when there is no route
+        (or the vehicle state is unavailable) or the car is at/past the
+        route end (no gates ahead). Unlike next_waypoint_dist (the nearest
+        gate by distance), this is the gate the car reaches next while
+        following the route."""
+        try:
+            if self.vehicle is None or self._route is None:
+                return [float("nan")] * 3
+            state = self.vehicle.state
+            pos = np.asarray(state["pos"], float)
+            i = self._route.next_waypoint_index(pos)
+            if i is None:
+                return [float("nan")] * 3
+            delta = to_cpu(self._route.waypoints[i]) - to_cpu(pos)
+            if normalize and self._navigraph is not None:
+                return self._navigraph.normalize_world(delta, center=False)
+            return [float(v) for v in delta]
+        except Exception:
+            return [float("nan")] * 3
+
+    def _state_time(self):
+        """The State sensor's sim time (float), the per-step cache key: the
+        State snapshot is refreshed once per step (before get_obs), so every
+        call within one step sees the same time and the same pose. A CPU
+        scalar, no GPU sync. None when the vehicle / read is unavailable."""
+        try:
+            return float(self.vehicle.state["time"])
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+
+    def _set_on_road(self, value):
+        """Store the on-road determination for the current step (see
+        _on_road_cached)."""
+        self._on_road_step = self._state_time()
+        self._on_road_value = value
+
+    def _on_road_cached(self):
+        """The on-road determination (a plain bool) for the current step,
+        computed once and shared by _bev_up / _remove_road_surface (each would
+        otherwise re-run the same strict navigraph check - a GPU sync).
+
+        on_road (the env's per-step call, which runs before get_obs) stores
+        its result here; a stale key (a different State time - e.g. a call
+        before the first poll, or after a reset) recomputes, so the result is
+        never older than the pose. None when the vehicle / navigraph is
+        unavailable (treated as off-road by the callers)."""
+        key = self._state_time()
+        if key is not None and self._on_road_step == key:
+            return self._on_road_value
+        value = None
+        try:
+            if self.vehicle is not None and self.beamng is not None:
+                if self._navigraph is None:
+                    self._navigraph = get_navigraph(self.beamng)
+                if self._navigraph is not None:
+                    pos = np.asarray(self.vehicle.state["pos"], float)
+                    value = bool(self._navigraph.is_on_road(
+                        pos, sel=self._nearby_sel()))
+        except Exception:
+            value = None
+        self._set_on_road(value)
+        return value
+
+    def _nearby_sel(self):
+        """The nearby-segment mask (Navigraph.nearby, the LIDAR_MAX_DIST /
+        ROAD_BEV_Z_TOL filter) for the current step, computed once and shared
+        by _on_road_cached / _remove_road_surface / _road_bev (each would
+        otherwise re-run the same query - a GPU sync). None when the vehicle
+        / navigraph is unavailable (the callers then compute it themselves)."""
+        key = self._state_time()
+        if key is not None and self._nearby_step == key:
+            return self._nearby_value
+        value = None
+        try:
+            if self.vehicle is not None and self._navigraph is not None:
+                pos = np.asarray(self.vehicle.state["pos"], float)
+                value = self._navigraph.nearby(pos, LIDAR_MAX_DIST,
+                                               ROAD_BEV_Z_TOL)
+        except Exception:
+            value = None
+        self._nearby_step = key
+        self._nearby_value = value
+        return value
 
     def on_road(self, fast_track=True, centerline_dist=None):
         """Whether the car is on the road (a bool) for the current pose.
@@ -507,7 +932,9 @@ class VehicleRig:
         roads.Navigraph.is_on_road). The navigraph is fetched once and cached
         (like _road_bev), so this is a pure in-memory computation. None when
         the vehicle / navigraph is unavailable or the read fails. Shown in the
-        debug window.
+        debug window. The result is cached per step (see _on_road_cached), so
+        _bev_up and _remove_road_surface reuse it instead of re-running the
+        same check.
         TODO: expose as an observation channel ("on_road") - not part of the
         observation yet."""
         try:
@@ -521,10 +948,13 @@ class VehicleRig:
                 # NaN (no road nearby / no navigraph) compares False and falls
                 # through to the strict check
                 if centerline_dist < ON_ROAD_FAST_TRACK_DIST:
+                    self._set_on_road(True)
                     return True
             state = self.vehicle.state
             pos = np.asarray(state["pos"], float)
-            return bool(self._navigraph.is_on_road(pos))
+            value = bool(self._navigraph.is_on_road(pos, sel=self._nearby_sel()))
+            self._set_on_road(value)
+            return value
         except Exception:
             return None
 
@@ -570,20 +1000,25 @@ class VehicleRig:
         # streams are synced before the results are read back to the CPU.
         use_device()
         with (self._pc_stream or nullcontext()):
-            # the car-frame rotation, computed once and shared by the road-
-            # surface removal and the LiDAR BEV (both transform the point cloud
-            # into the car frame; car_rotation does H2D copies of the State
-            # vectors, so computing it twice per step is wasteful)
-            rot = car_rotation(self.vehicle.state)
+            # the BEV-frame rotation (the road-normal up when on-road, the
+            # world up off-road - see _bev_up), computed once and shared by the
+            # road-surface removal and the LiDAR BEV (both transform the point
+            # cloud into the BEV frame; car_bev_rotation does H2D copies of the
+            # State vectors, so computing it twice per step is wasteful)
+            rot = car_bev_rotation(self.vehicle.state, up=self._bev_up())
             # the LiDAR point cloud with the road surface removed (the returns
-            # within ROAD_SURFACE_TOL of the road surface are dropped), so the
-            # BEV reads the road as empty (road level) and only the obstacles
-            # (returns above the road) as returns
+            # within ROAD_SURFACE_TOL of the road surface are dropped on-road),
+            # so the BEV reads the road as empty (road level) and only the
+            # obstacles (returns above the road) as returns; off-road the
+            # road-surface drop is skipped (raw terrain height). It returns the
+            # BEV-frame points, so lidar_bev skips the transform and the
+            # car-body mask
             pc = self._remove_road_surface(self.poll_lidar_points(), rot)
             bev = bev_to_obs(lidar_bev(pc, self.vehicle.state, drift, n=BEV_N,
-                                       rot=rot, gear=self._gear()))
+                                       rot=rot, gear=self._gear(),
+                                       in_car_frame=True))
         with (self._road_stream or nullcontext()):
-            road = self._road_bev()
+            road = self._road_bev(drift)
         for stream in (self._pc_stream, self._road_stream):
             if stream is not None:
                 stream.synchronize()

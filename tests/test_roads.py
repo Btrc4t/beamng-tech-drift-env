@@ -7,23 +7,27 @@ a grid; ``road_bev_to_beams`` raycasts the distance to the road edge per
 beam; ``car_grid_axes`` gives the world vectors for the grid axes.
 """
 import numpy as np
+import pytest
 
 from beamng_tech_env.core.array import to_cpu
 from beamng_tech_env.core.constants import (
     BEV_N,
     LIDAR_MAX_DIST,
     TRAVEL_ALIGN_MIN_KPH,
+    WAYPOINT_DEBUG_MAX_DIST,
+    WAYPOINT_MERGE_DIST,
 )
 from beamng_tech_env.core.obs import drift_from_state
 from beamng_tech_env.core.roads import (
     Navigraph,
     RoadNetwork,
+    Route,
     _rasterize_centerline,
     car_grid_axes,
+    display_route_game,
     nearby_road_edges,
+    plan_route_game,
     road_bev_to_beams,
-    road_centerline,
-    road_centerline_segments,
     road_edge_arrays,
     roads_to_bev,
     roadsensor_polylines,
@@ -392,26 +396,35 @@ def test_car_grid_axes_drift_aligns_with_travel():
 # -- Navigraph (the full cached network) ------------------------------------
 
 def _navigraph_data(segments, normals=None):
-    """Synthetic full-navigraph data from a list of (a, b, hw) segments (a, b
-    are (x, y, z) endpoints, hw the half-width). Each segment is one
-    undirected edge (two directed entries sharing an eId, as the real
-    navigraph does). ``normals``: an optional dict node -> (x, y, z) surface
-    normal (the real navigraph carries one per node; absent here unless
-    given, so the flat normal is the fallback)."""
+    """Synthetic full-navigraph data from a list of segments. Each segment
+    is (a, b, hw) (a, b are (x, y, z) endpoints, hw the half-width), or
+    (a, b, hw, name_a, name_b) to name the endpoints explicitly (so adjacent
+    segments can share a node and connect), or (a, b, hw, name_a, name_b,
+    one_way) to mark the edge one-way (a -> b the allowed direction). Each
+    segment is one undirected edge: one data table (eId, len, oneWay,
+    inNode/outNode, inPos/outPos) stored in both directions, as the real
+    navigraph's graphpath bidiEdge does. ``normals``: an optional dict node
+    -> (x, y, z) surface normal (the real navigraph carries one per node;
+    absent here unless given, so the flat normal is the fallback)."""
     graph, coords, widths = {}, {}, {}
-    for i, (a, b, hw) in enumerate(segments):
-        na, nb = f"n{i}a", f"n{i}b"
+    for i, seg in enumerate(segments):
+        a, b, hw = seg[0], seg[1], seg[2]
+        if len(seg) >= 5:
+            na, nb = seg[3], seg[4]
+        else:
+            na, nb = f"n{i}a", f"n{i}b"
+        one_way = bool(seg[5]) if len(seg) >= 6 else False
         coords[na] = list(a); coords[nb] = list(b)
         widths[na] = hw; widths[nb] = hw
-        ea = {"eId": i, "inNode": na, "outNode": nb,
-              "inPos": {"x": a[0], "y": a[1], "z": a[2]},
-              "outPos": {"x": b[0], "y": b[1], "z": b[2]},
-              "inRadius": hw, "outRadius": hw}
-        eb = dict(ea, inNode=nb, outNode=na,
-                  inPos={"x": b[0], "y": b[1], "z": b[2]},
-                  outPos={"x": a[0], "y": a[1], "z": a[2]})
-        graph[na] = {nb: ea}
-        graph[nb] = {na: eb}
+        e = {"eId": i, "inNode": na, "outNode": nb,
+             "len": float(np.linalg.norm(np.asarray(b, float)
+                                         - np.asarray(a, float))),
+             "oneWay": one_way,
+             "inPos": {"x": a[0], "y": a[1], "z": a[2]},
+             "outPos": {"x": b[0], "y": b[1], "z": b[2]},
+             "inRadius": hw, "outRadius": hw}
+        graph.setdefault(na, {})[nb] = e
+        graph.setdefault(nb, {})[na] = e
     data = {"graph": graph, "coords": coords, "widths": widths}
     if normals is not None:
         data["normals"] = normals
@@ -425,6 +438,40 @@ def test_navigraph_build_dedupes():
     assert np.allclose(nav.a[0][:2], (-50.0, 0.0))
     assert np.allclose(nav.b[0][:2], (50.0, 0.0))
     assert nav.max_hw == 4.0
+
+
+def test_navigraph_world_span_and_normalize():
+    # world_span is the per-axis span of the network (the segment endpoints
+    # extended by the max half-width), parsed once and cached;
+    # normalize_world maps it to [-1, 1] (positions centered, displacements
+    # scale-only)
+    nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)]))
+    lo, hi = nav.world_span()
+    assert np.allclose(lo, [-54.0, -4.0, -4.0])
+    assert np.allclose(hi, [54.0, 4.0, 4.0])
+    # cached: repeat calls return the same arrays
+    lo2, hi2 = nav.world_span()
+    assert lo2 is lo
+    assert hi2 is hi
+    # the network center maps to 0, the span edges to ±1
+    assert nav.normalize_world((0.0, 0.0, 0.0)) == \
+        pytest.approx([0.0, 0.0, 0.0])
+    assert nav.normalize_world((54.0, 4.0, 4.0)) == \
+        pytest.approx([1.0, 1.0, 1.0])
+    assert nav.normalize_world((-54.0, -4.0, -4.0)) == \
+        pytest.approx([-1.0, -1.0, -1.0])
+    # off the network: clamped to the edges
+    assert nav.normalize_world((100.0, 0.0, 0.0)) == \
+        pytest.approx([1.0, 0.0, 0.0])
+    # a displacement (center=False): the scale only, no centering
+    assert nav.normalize_world((54.0, 0.0, 0.0), center=False) == \
+        pytest.approx([1.0, 0.0, 0.0])
+    assert nav.normalize_world((-54.0, 0.0, 0.0), center=False) == \
+        pytest.approx([-1.0, 0.0, 0.0])
+    # an empty network: no span, all NaN
+    empty = Navigraph(_navigraph_data([]))
+    assert empty.world_span() is None
+    assert all(np.isnan(v) for v in empty.normalize_world((0.0, 0.0, 0.0)))
 
 
 def test_navigraph_to_bev():
@@ -793,6 +840,54 @@ def test_navigraph_is_on_road_height_filter():
     assert nav.is_on_road([0.0, 0.0, 4.0]) is False
 
 
+def test_navigraph_road_normal_at():
+    # the road surface normal at the car's position (the nearest on-road
+    # segment's normal, the same segment is_on_road tests): on-road returns the
+    # segment's normal (the banked normal when the navigraph carries node
+    # normals, the flat cross-product normal otherwise), off-road returns None
+    # (no segment within the tolerance)
+    nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)]))
+    # flat road along X: the flat normal is (0, 0, 1)
+    assert np.allclose(nav.road_normal_at([0.0, 0.0, 0.5]), [0.0, 0.0, 1.0])
+    # off-road (20 m from the centerline, past the 4 m half-width + 1 m tol)
+    assert nav.road_normal_at([0.0, 20.0, 0.5]) is None
+    # banked road: the node normals are used (the banked normal, not the flat)
+    bank = np.deg2rad(10.0)
+    n = np.array([0.0, np.sin(bank), np.cos(bank)])
+    nav2 = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)],
+                                     normals={"n0a": list(n), "n0b": list(n)}))
+    assert np.allclose(nav2.road_normal_at([0.0, 0.0, 0.5]), n)
+
+
+def test_remove_road_surface_skipped_off_road():
+    # the road-surface flattening is skipped off-road: on-road the road-surface
+    # returns are dropped (the BEV reads the road as empty), off-road they are
+    # kept (the BEV shows the raw terrain height). The points are outside the
+    # car body box (x = 10 > CAR_LEN / 2 = 3), so only the road-surface drop
+    # distinguishes the two cases.
+    from types import SimpleNamespace
+
+    from beamng_tech_env.core.array import np as bnp
+    from beamng_tech_env.core.rig import VehicleRig
+
+    nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)]))
+    state = {"pos": [0.0, 0.0, 0.0], "dir": [1.0, 0.0, 0.0],
+             "up": [0.0, 0.0, 1.0]}
+    # a road-surface return (z = 0) and an obstacle return (z = 1) ahead
+    pc = bnp.array([[10.0, 0.0, 0.0], [10.0, 0.0, 1.0]], bnp.float32)
+    rig = VehicleRig()
+    rig.beamng = object()
+    rig._navigraph = nav
+    # on-road: the road-surface return is dropped, the obstacle is kept
+    rig.vehicle = SimpleNamespace(state=state)
+    out = rig._remove_road_surface(pc.copy())
+    assert out.shape[0] == 1 and bnp.allclose(out[0], [10.0, 0.0, 1.0])
+    # off-road (20 m from the centerline): the flattening is skipped, both kept
+    rig.vehicle = SimpleNamespace(state=dict(state, pos=[0.0, 20.0, 0.0]))
+    out = rig._remove_road_surface(pc.copy())
+    assert out.shape[0] == 2
+
+
 def test_navigraph_save_load(tmp_path):
     nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0),
                                      ((0, -30, 0), (0, 30, 0), 3.0)]))
@@ -855,71 +950,370 @@ def test_navigraph_to_bev_merge_margin_fills_gap():
     assert _bev_cell(merged, 5, 0) == 1.0
 
 
-# -- road_centerline (Gaussian-blur centerline of a merged mask) -----------
+# -- Route planning (the game's own pathfinding) -----------------------------
 
-def test_road_centerline_middle_of_road():
-    # a full-width strip centered on the car: the centerline sits at the
-    # road's middle (center of mass, not an edge), a hair from the car
-    bev = np.zeros((BEV_N, BEV_N), float)
-    bev[:, 30:34] = 1.0   # cols 30..33, middle 31.5
-    centerline, dist = road_centerline(bev)
-    assert centerline.shape == (BEV_N, 2)
-    assert np.allclose(centerline[:, 1], 31.5, atol=1.0)
-    assert dist < 1.0
-
-
-def test_road_centerline_off_center():
-    # a strip 10.5 cells left of the car: the distance to the centerline
-    # reflects the lateral offset
-    bev = np.zeros((BEV_N, BEV_N), float)
-    bev[:, 20:24] = 1.0   # cols 20..23, middle 21.5
-    centerline, dist = road_centerline(bev)
-    assert np.allclose(centerline[:, 1], 21.5, atol=1.0)
-    assert dist > 10.0
-
-
-def test_road_centerline_no_road():
-    centerline, dist = road_centerline(np.zeros((BEV_N, BEV_N), float))
-    assert centerline.shape == (0, 2)
-    assert np.isnan(dist)
-
-
-def test_road_centerline_segments_straight():
-    # a straight road along X, half-width 4, the car at the origin on the
-    # centerline (y=0); fwd=[1,0,0] (row = forward), left=[0,1,0] (col = left
-    # = +Y). The centerline sits at the road's middle (col 32) and does not
-    # wobble row to row.
-    nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)]))
-    centerline, dist = road_centerline_segments(
-        nav, [0, 0, 0], fwd=[1, 0, 0], left=[0, 1, 0])
-    assert centerline.shape == (BEV_N, 2)
-    assert np.allclose(centerline[:, 1], 32.0, atol=1.0)
-    assert centerline[:, 1].max() - centerline[:, 1].min() < 1.0
-    assert dist < 1.0
-
-
-def test_road_centerline_segments_follows_car_surface():
-    # two parallel roads (y=-5 and y=+5), the car on the y=-5 one. The grid is
-    # centered on the car, so the car's road is at col 32 (the center) and the
-    # other road at col 24; the middle between the roads (y=0) would be col 28.
-    # The centerline follows the car's road (col 32), not the middle (col 28).
+def test_navigraph_plan_route():
+    # two connected segments: (0,0,0) -> (100,0,0) -> (100,100,0); the
+    # endpoints snap to their nearest graph nodes (A and B), and the route
+    # connects the actual start (10,0,0) and goal (100,90,0) to them:
+    # (10,0,0) -> A -> J -> B -> (100,90,0), 220 m
     nav = Navigraph(_navigraph_data([
-        ((-50, -5, 0), (50, -5, 0), 4.0),
-        ((-50, 5, 0), (50, 5, 0), 4.0),
-    ]))
-    centerline, dist = road_centerline_segments(
-        nav, [0, -5, 0], fwd=[1, 0, 0], left=[0, 1, 0])
-    assert centerline.shape == (BEV_N, 2)
-    assert np.allclose(centerline[:, 1], 32.0, atol=1.0)
-    assert np.all(centerline[:, 1] > 30.0)   # not the middle (col 28)
-    assert dist < 1.0
+        ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
+        ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
+    route = nav.plan_route((10, 0, 0), (100, 90, 0))
+    assert route is not None
+    assert [nav._route_nodes[i] for i in route.node_path] == ["A", "J", "B"]
+    assert route.length == pytest.approx(220.0, abs=0.01)
+    # the dense centerline: the polyline resampled every metre, starting at
+    # the car (on the road it is on) and ending at the goal
+    assert route.centerline.shape == (221, 3)
+    assert np.allclose(route.centerline[0], (10.0, 0.0, 0.0))
+    assert np.allclose(route.centerline[-1], (100.0, 90.0, 0.0))
+    # the waypoints: a target every 10 m (0..220 -> 23; the node boundaries
+    # at 10 / 110 / 210 m already lie on the grid)
+    assert route.waypoints.shape == (23, 3)
+    # next_waypoint measures in world coordinates
+    nxt = route.next_waypoint((52, 0, 0))
+    assert nxt["index"] == 6
+    assert np.allclose(nxt["waypoint"], (50.0, 0.0, 0.0))
+    assert nxt["distance"] == pytest.approx(2.0, abs=1e-6)
 
 
-def test_road_centerline_segments_no_road():
-    # a segment 100 m away (beyond LIDAR_MAX_DIST): no nearby segment, so an
-    # empty centerline and a NaN distance.
-    nav = Navigraph(_navigraph_data([((100, 0, 0), (120, 0, 0), 4.0)]))
-    centerline, dist = road_centerline_segments(
-        nav, [0, 0, 0], fwd=[1, 0, 0], left=[0, 1, 0])
-    assert centerline.shape == (0, 2)
+def test_route_waypoints_merged_at_center():
+    # a node boundary within WAYPOINT_MERGE_DIST of a 10 m grid target is
+    # merged with it at the midpoint: the start 8.5 m from node A puts the A
+    # boundary at s=8.5, 1.5 m off the s=10 target (J and B the same), so all
+    # three boundaries merge with their grid neighbours
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
+        ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
+    route = nav.plan_route((8.5, 0, 0), (100, 90, 0))
+    wps = route.waypoints
+    # 26 targets (the 0..210 m grid + the 218.5 m end + 3 boundaries) minus
+    # the 3 merges
+    assert wps.shape == (23, 3)
+    # each merged pair sits at its midpoint (mean arc length); the route
+    # ends by running back from B toward (100, 90, 0), so the s=210 target is
+    # at (100, 98.5, 0)
+    assert np.allclose(wps[1], (0.75, 0.0, 0.0))
+    assert np.allclose(wps[11], (100.0, 0.75, 0.0))
+    assert np.allclose(wps[21], (100.0, 99.25, 0.0))
+    assert route._gate_s[1] == pytest.approx(9.25)
+    assert route._gate_s[11] == pytest.approx(109.25)
+    assert route._gate_s[21] == pytest.approx(209.25)
+    # no two consecutive waypoints are closer than the merge distance
+    d = np.linalg.norm(np.diff(wps, axis=0), axis=1)
+    assert d.min() >= WAYPOINT_MERGE_DIST
+
+
+def test_route_gates():
+    # the waypoints are gates: green when the car's progress along the route
+    # passes them toward the goal, red when it passes them the other way
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
+        ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
+    route = nav.plan_route((10, 0, 0), (100, 90, 0))
+    # the first call only records the progress (nothing is marked)
+    route.update_gates((10, 0, 0))
+    assert (route.gate_states == 0).all()
+    # drive forward to (60, 0, 0): progress 0 -> 70 m, gates 10..70 m green
+    route.update_gates((60, 0, 0))
+    s = route.gate_states
+    assert (s[1:8] == 1).all()
+    assert (s[8:] == 0).all()
+    # reverse to (30, 0, 0): progress 70 -> 40 m, gates 50..70 m red
+    route.update_gates((30, 0, 0))
+    s = route.gate_states
+    assert (s[1:5] == 1).all()
+    assert (s[5:8] == -1).all()
+    assert (s[8:] == 0).all()
+
+
+def test_route_active_gates():
+    # active_gates is the debug window's mask: the next gates ahead of the
+    # car within WAYPOINT_DEBUG_MAX_DIST of route distance, not yet cleared;
+    # the cleared gates (behind) and the far gates (beyond the max) are
+    # dropped, so the window draws the near future of the route, not all of it
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
+        ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
+    route = nav.plan_route((10, 0, 0), (100, 90, 0))
+    s = route._gate_s
+    # at the start (progress 0): the next gates within the max, none cleared
+    route.update_gates((10, 0, 0))
+    mask = route.active_gates((10, 0, 0))
+    assert not mask[0]  # the start gate is not "ahead" of the car
+    assert mask.any()
+    assert (s[mask] > 0).all()  # every active gate is ahead
+    assert ((s[mask] - 0) <= WAYPOINT_DEBUG_MAX_DIST).all()  # within the max
+    # drive to (60, 0, 0) (progress 70 m): the cleared gates (10..70 m) are
+    # dropped, only the next gates (80..170 m) are active
+    route.update_gates((60, 0, 0))
+    mask = route.active_gates((60, 0, 0))
+    assert (s[mask] > 70).all()  # ahead of the car
+    assert ((s[mask] - 70) <= WAYPOINT_DEBUG_MAX_DIST).all()  # within the max
+    assert (route.gate_states[mask] == 0).all()  # none cleared
+    assert mask.sum() < route.waypoints.shape[0]  # a subset, not the whole route
+
+
+def test_route_tangent():
+    # the tangent is the unit direction of the route segment containing the
+    # car's progress (progress): the attack angle
+    # (VehicleRig.route_attack_angle) is measured against it
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
+        ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
+    route = nav.plan_route((10, 0, 0), (100, 90, 0))
+    # the car at (55, 0, 0) sits on the A -> J segment (along +x)
+    assert np.allclose(route.tangent((55, 0, 0)), (1.0, 0.0, 0.0))
+    # the car at (100, 45, 0) sits on the J -> B segment (along +y)
+    assert np.allclose(route.tangent((100, 45, 0)), (0.0, 1.0, 0.0))
+    # a single-point route (start == end == the node) has no direction
+    a = nav._route_nodes.index("A")
+    assert Route(nav, (0, 0, 0), [a], (0, 0, 0)).tangent((0, 0, 0)) is None
+
+
+def test_route_next_waypoint_index():
+    # next_waypoint_index is the first gate ahead of the car's progress
+    # (the lookahead anchor for VehicleRig.route_turn_windows): unlike
+    # next_waypoint (the nearest gate by distance), it follows the route
+    # order
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
+        ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
+    route = nav.plan_route((10, 0, 0), (100, 90, 0))
+    s = route._gate_s
+    # at the start (progress 0): the start gate itself is not ahead
+    i = route.next_waypoint_index((10, 0, 0))
+    assert s[i] > 0
+    assert (s[:i] <= 0).all()
+    # drive to (60, 0, 0) (progress 70 m): the first gate past 70 m
+    i = route.next_waypoint_index((60, 0, 0))
+    assert s[i] > 70
+    assert (s[:i] <= 70).all()
+    # at the route end (a goal at a node, so the progress projection is
+    # unambiguous): no gates ahead
+    route2 = nav.plan_route((10, 0, 0), (100, 100, 0))
+    assert route2.next_waypoint_index((100, 100, 0)) is None
+
+
+def test_navigraph_plan_route_no_path():
+    # two disconnected segments (no shared node): no path exists
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (10, 0, 0), 3.5),
+        ((50, 0, 0), (60, 0, 0), 3.5)]))
+    assert nav.plan_route((0, 0, 0), (60, 0, 0)) is None
+
+
+def test_navigraph_plan_route_one_way():
+    # the game's one-way direction penalty (graphpath.getPath's dirMult):
+    # with dir_mult=10, B -> A takes the two-way detour via C (~22.4 m)
+    # rather than the one-way edge against its direction (10 m * 10 = 100)
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (10, 0, 0), 3.5, "A", "B", True),
+        ((0, 0, 0), (5, 10, 0), 3.5, "A", "C"),
+        ((10, 0, 0), (5, 10, 0), 3.5, "B", "C")]))
+    route = nav.plan_route((10, 0, 0), (0, 0, 0), dir_mult=10.0)
+    assert [nav._route_nodes[i] for i in route.node_path] == ["B", "C", "A"]
+    # with the game's default (no penalty) the direct edge wins both ways
+    assert nav.plan_route((10, 0, 0), (0, 0, 0)).node_path == \
+        nav.plan_route((0, 0, 0), (10, 0, 0)).node_path[::-1]
+
+
+def test_navigraph_save_load_routing(tmp_path):
+    # the routing graph is persisted with the network: a loaded network
+    # plans the same route
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
+        ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
+    npz = tmp_path / "nav.npz"
+    nav.save(npz)
+    nav2 = Navigraph.load(npz)
+    route = nav2.plan_route((10, 0, 0), (100, 90, 0))
+    assert route is not None
+    assert route.length == pytest.approx(220.0, abs=0.01)
+
+
+def test_route_from_points_matches_node_path():
+    # Route.from_points (the game-deferred construction) builds the same
+    # centerline / waypoints / length as the node-index construction when
+    # given the same node positions
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
+        ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
+    route = nav.plan_route((10, 0, 0), (100, 90, 0))
+    pts = [tuple(nav._route_coords[i]) for i in route.node_path]
+    route2 = Route.from_points(nav, (10, 0, 0), pts, (100, 90, 0))
+    assert route2.length == pytest.approx(route.length, abs=1e-6)
+    assert np.allclose(route2.centerline, route.centerline)
+    assert np.allclose(route2.waypoints, route.waypoints)
+    assert route2.node_path == []
+
+
+def test_route_tail_drops_leading_segment():
+    # Route.tail drops the leading segment: the tail route starts at the
+    # requested waypoint (progress / centerline / gates restart there, the
+    # dropped segment counts as already passed); index 0 keeps the whole
+    # route, out-of-range indices and a cut at the route end yield None.
+    # (The goal (100, 40, 0) snaps to node J, so the route does not fold
+    # back on itself: progress of a point is unambiguous.)
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
+        ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
+    route = nav.plan_route((10, 0, 0), (100, 40, 0))
+    i = 3
+    tail = route.tail(i)
+    assert tail is not None
+    assert np.allclose(tail.waypoints[0], route.waypoints[i], atol=1e-6)
+    assert tail.length == pytest.approx(
+        route.length - route._gate_s[i], abs=1e-6)
+    # progress restarts at the cut: 0 at the tail start, full at the end
+    assert tail.progress(tuple(tail.waypoints[0])) == pytest.approx(
+        0.0, abs=1e-6)
+    assert tail.progress(tuple(tail.waypoints[-1])) == pytest.approx(
+        tail.length, abs=1e-6)
+    # the tail's centerline runs from the cut to the goal
+    assert np.allclose(tail.centerline[0], route.waypoints[i], atol=1e-6)
+    assert np.allclose(tail.centerline[-1], route.waypoints[-1], atol=1e-6)
+    assert route.tail(0).length == pytest.approx(route.length, abs=1e-6)
+    assert route.tail(-1) is None
+    assert route.tail(route.waypoints.shape[0]) is None
+    assert route.tail(route.waypoints.shape[0] - 1) is None
+
+
+def _fake_bng():
+    class _Bng:
+        connection = object()
+    return _Bng()
+
+
+def test_plan_route_game(monkeypatch):
+    # plan_route_game defers the pathfinding to the game: it sends a
+    # QueueLuaCommandGE running map.getPointToPointPath with the game's
+    # parameters and builds a Route from the returned node positions
+    from beamngpy.connection.comm_base import CommBase
+    captured = {}
+
+    def fake_send_recv(connection, rtype, **kwargs):
+        captured["type"] = rtype
+        captured["chunk"] = kwargs["chunk"]
+        captured["resp"] = kwargs["resp"]
+        return {"resp": "0.0,0.0,0.0;100.0,0.0,0.0;100.0,100.0,0.0"}
+
+    monkeypatch.setattr(CommBase, "_send_recv", staticmethod(fake_send_recv))
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
+        ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
+    route = plan_route_game(_fake_bng(), nav, (10, 0, 0), (100, 90, 0))
+    assert route is not None
+    assert captured["type"] == "QueueLuaCommandGE"
+    assert captured["resp"] is True
+    assert "map.getPointToPointPath" in captured["chunk"]
+    # the game's parameters (one-way penalty 1e3, height bias 4)
+    assert "1000.0" in captured["chunk"]
+    assert route.length == pytest.approx(220.0, abs=0.01)
+    assert np.allclose(route.centerline[0], (10.0, 0.0, 0.0))
+    assert np.allclose(route.centerline[-1], (100.0, 90.0, 0.0))
+
+
+def test_plan_route_game_no_path(monkeypatch):
+    # an empty game response (no path) yields None
+    from beamngpy.connection.comm_base import CommBase
+    monkeypatch.setattr(CommBase, "_send_recv", staticmethod(
+        lambda connection, rtype, **kwargs: {"resp": ""}))
+    nav = Navigraph(_navigraph_data([((0, 0, 0), (10, 0, 0), 3.5)]))
+    assert plan_route_game(_fake_bng(), nav, (0, 0, 0), (60, 0, 0)) is None
+
+
+def test_display_route_game(monkeypatch):
+    # display_route_game sends a QueueLuaCommandGE that calls the game's own
+    # navigation (core_groundMarkers.setPath) with the goal and the game's
+    # one-way penalty
+    from beamngpy.connection.comm_base import CommBase
+    captured = {}
+
+    def fake_send_recv(connection, rtype, **kwargs):
+        captured["type"] = rtype
+        captured["chunk"] = kwargs["chunk"]
+        return {"resp": "true"}
+
+    monkeypatch.setattr(CommBase, "_send_recv", staticmethod(fake_send_recv))
+    display_route_game(_fake_bng(), (100.0, 90.0, 5.0))
+    assert captured["type"] == "QueueLuaCommandGE"
+    assert "core_groundMarkers.setPath" in captured["chunk"]
+    assert "vec3(100.0, 90.0, 5.0)" in captured["chunk"]
+    assert "1000.0" in captured["chunk"]
+
+
+def test_rig_route_centerline_and_waypoints():
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
+        ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
+    route = nav.plan_route((10, 0, 0), (100, 90, 0))
+    from beamng_tech_env.core.rig import VehicleRig
+
+    class FakeVehicle:
+        state = {"pos": [55.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0],
+                 "dir": [1.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0]}
+
+    rig = VehicleRig()
+    rig.vehicle = FakeVehicle()
+    rig.set_route(route)
+    # the route centerline is served from the in-memory route (no navigraph
+    # / beamng needed); the car at (55, 0, 0) sits on the line
+    centerline, dist = rig.road_centerline()
+    assert centerline.shape[1] == 2
+    assert dist == pytest.approx(0.0, abs=0.05)
+    assert rig.road_centerline_dist() == pytest.approx(0.0, abs=0.05)
+    # the route waypoints (gates) in BEV grid units for the debug window:
+    # only the next ~100 m of the route (the cleared and far gates are
+    # dropped by Route.active_gates), with the gate state per gate. The car
+    # at (55, 0, 0) is at progress 65 m, so the active gates are the next
+    # ~100 m (70..165 m) - a proper subset of the 23 total gates.
+    wps = rig.route_waypoints()
+    assert 0 < wps["points"].shape[0] < 23
+    assert wps["state"].shape == (wps["points"].shape[0],)
+    assert (wps["state"] == 0).all()  # the first call only records progress
+    rig.set_route(None)
+    assert rig.route_waypoints() is None
+    # no route: no centerline (never a road-surface fallback), NaN distance
+    centerline, dist = rig.road_centerline()
+    assert len(centerline) == 0
     assert np.isnan(dist)
+    assert np.isnan(rig.road_centerline_dist())
+
+
+def test_route_attack_angle():
+    # the attack angle on the route centerline: the signed angle between the
+    # car's heading and the route direction at the car's position
+    # (Route.tangent), 0 when aligned, ±180 when facing back
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
+        ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
+    route = nav.plan_route((10, 0, 0), (100, 90, 0))
+    from beamng_tech_env.core.rig import VehicleRig
+
+    class FakeVehicle:
+        state = {"pos": [55.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0],
+                 "dir": [1.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0]}
+
+    rig = VehicleRig()
+    rig.vehicle = FakeVehicle()
+    rig.set_route(route)
+    # the car at (55, 0, 0) sits on the A -> J segment: the route direction
+    # is +x, so the angle is measured against +x
+    state = rig.vehicle.state
+    state["dir"] = [1.0, 0.0, 0.0]
+    assert rig.route_attack_angle() == pytest.approx(0.0)
+    state["dir"] = [-1.0, 0.0, 0.0]
+    assert rig.route_attack_angle() == pytest.approx(180.0)
+    state["dir"] = [0.0, 1.0, 0.0]
+    assert rig.route_attack_angle() == pytest.approx(90.0)  # facing left
+    state["dir"] = [0.0, -1.0, 0.0]
+    assert rig.route_attack_angle() == pytest.approx(-90.0)  # facing right
+    s = 0.5 ** 0.5
+    state["dir"] = [s, s, 0.0]
+    assert rig.route_attack_angle() == pytest.approx(45.0)
+    # no route: NaN
+    rig.set_route(None)
+    assert np.isnan(rig.route_attack_angle())

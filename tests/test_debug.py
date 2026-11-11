@@ -124,7 +124,7 @@ def _trace_band(L, index):
     def px(v):
         return max(1, int(round(v * s)))
 
-    trace_top, trace_bottom = px(232), L.height - px(16)
+    trace_top, trace_bottom = px(328), L.height - px(16)
     gap = px(8)
     trace_h = (trace_bottom - trace_top - 2 * gap) // 3
     y0 = trace_top + index * (trace_h + gap)
@@ -176,6 +176,37 @@ def test_payload_from_on_road():
     assert p["on_road"] is False
     p = _payload_from(_obs(bev=None), None, 0.0, None)
     assert p["on_road"] is None
+
+
+def test_payload_from_route_extras():
+    # the route turn windows, the car position and the delta to the next
+    # waypoint pass through the payload (lists of floats, or None)
+    p = _payload_from(_obs(bev=None), None, 0.0, None,
+                      turn_windows=[1.0, 2.0, 3.0], car_pos=[1.0, 2.0, 3.0],
+                      next_wp_delta=[4.0, 5.0, 6.0])
+    assert p["turn_windows"] == [1.0, 2.0, 3.0]
+    assert p["car_pos"] == [1.0, 2.0, 3.0]
+    assert p["next_wp_delta"] == [4.0, 5.0, 6.0]
+    p = _payload_from(_obs(bev=None), None, 0.0, None)
+    assert p["turn_windows"] is None
+    assert p["car_pos"] is None
+    assert p["next_wp_delta"] is None
+
+
+def test_render_frame_route_extras():
+    # the route turn windows, the car position and the delta to the next
+    # waypoint render in the telemetry panel (values and --- placeholders)
+    L = make_layout(960)
+    bev = np.full((BEV_N, BEV_N), 128, np.uint8)
+    for tw, car, nxt in (
+            ([90.0, 0.0, 0.0], [1.0, 2.0, 3.0], [11.0, 12.0, 13.0]),
+            ([float("nan")] * 3, None, [float("nan")] * 3),
+            (None, None, None)):
+        frame = _render_frame(cv2,
+                              _payload(bev=bev, turn_windows=tw, car_pos=car,
+                                       next_wp_delta=nxt),
+                              make_traces(), L)
+        assert frame.shape == (L.height, L.width, 3)
 
 
 def test_update_never_blocks():
@@ -342,8 +373,26 @@ def test_wrapper_extras_use_rig():
         def road_centerline(self):
             return np.array([[10.0, 20.0], [30.0, 40.0]]), 1.5
 
+        def route_waypoints(self):
+            return {"points": np.array([[10.0, 20.0], [30.0, 40.0]]),
+                    "state": np.array([0, 1], np.int8)}
+
+        def route_attack_angle(self):
+            return 12.5
+
         def on_road(self, fast_track=True, centerline_dist=None):
             return True
+
+        def route_turn_windows(self, normalize=True):
+            return [90.0, 0.0, 0.0]
+
+        def car_position(self, normalize=True):
+            # the wrapper asks for the raw world position (normalize=False)
+            return [1.0, 2.0, 3.0] if not normalize else [0.1, 0.2, 0.3]
+
+        def next_waypoint_delta(self, normalize=True):
+            return [11.0, 12.0, 13.0] if not normalize else \
+                [0.11, 0.12, 0.13]
 
     env = _FakeEnv()
     env.rig = _Rig()
@@ -352,16 +401,24 @@ def test_wrapper_extras_use_rig():
         # an obs without a BEV: the BEV, outlines, centerline and on-road
         # flag come from the rig
         obs = {k: v for k, v in env._obs().items() if k != "bev"}
-        bev, outlines, centerline, cl_dist, on_road = wrapped._extras(obs)
+        bev, outlines, centerline, cl_dist, on_road, waypoints, atk, \
+            turn_windows, car_pos, next_wp_delta = wrapped._extras(obs)
         assert bev is env.rig._last_bev
         assert outlines is not None and len(outlines) == 1
         assert outlines[0][1] is True
         assert centerline is not None and centerline.shape == (2, 2)
         assert cl_dist == 1.5
         assert on_road is True
+        assert waypoints is not None
+        assert waypoints["points"].shape == (2, 2)
+        assert waypoints["state"].shape == (2,)
+        assert atk == 12.5
+        assert turn_windows == [90.0, 0.0, 0.0]
+        assert car_pos == [1.0, 2.0, 3.0]
+        assert next_wp_delta == [11.0, 12.0, 13.0]
         # an obs that carries the BEV: the BEV from the obs, the rest from the rig
-        bev2, outlines2, centerline2, cl_dist2, on_road2 = \
-            wrapped._extras(env._obs())
+        bev2, outlines2, centerline2, cl_dist2, on_road2, waypoints2, atk2, \
+            turn_windows2, car_pos2, next_wp_delta2 = wrapped._extras(env._obs())
         assert bev2 is not None
         assert len(outlines2) == len(outlines)
         np.testing.assert_allclose(outlines2[0][0], outlines[0][0])
@@ -369,5 +426,13 @@ def test_wrapper_extras_use_rig():
         np.testing.assert_allclose(centerline2, centerline)
         assert cl_dist2 == cl_dist
         assert on_road2 is True
+        np.testing.assert_allclose(waypoints2["points"],
+                                   waypoints["points"])
+        np.testing.assert_array_equal(waypoints2["state"],
+                                      waypoints["state"])
+        assert atk2 == atk
+        assert turn_windows2 == turn_windows
+        assert car_pos2 == car_pos
+        assert next_wp_delta2 == next_wp_delta
     finally:
         wrapped.close()

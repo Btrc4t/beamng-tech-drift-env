@@ -6,6 +6,7 @@ well above the car) must be dropped so they don't read as obstacles, while real
 low obstacles (walls, curbs) and the road must be kept.
 """
 import numpy as np
+import pytest
 
 from beamng_tech_env.core.constants import (
     BEV_MAX_HEIGHT,
@@ -200,3 +201,263 @@ def test_bev_reversing_stays_aligned_with_heading():
 
     assert obstacle_row(10.0) < center   # front of the car -> top
     assert obstacle_row(-10.0) > center  # rear of the car -> bottom
+
+
+# -- BEV up axis (road normal on-road, world up off-road) --------------------
+
+def test_car_bev_rotation_pins_z_to_world_up():
+    # the BEV rotation pins z to the world up (gravity) by default: a rolled
+    # car still has up = (0, 0, 1), so body roll does not tilt the height axis;
+    # the forward is the heading projected onto the horizontal plane. The full
+    # 3-D car_rotation, by contrast, tilts the z-axis with the roll.
+    from beamng_tech_env.core.array import np as bnp
+    from beamng_tech_env.core.obs import car_bev_rotation, car_rotation
+    a = np.deg2rad(30.0)
+    state = {"pos": [0.0, 0.0, 0.0], "dir": [1.0, 0.0, 0.0],
+             "up": [0.0, np.sin(a), np.cos(a)]}
+    R = bnp.asarray(car_bev_rotation(state), float)
+    assert bnp.allclose(R[:, 2], [0.0, 0.0, 1.0])   # z = world up
+    assert bnp.allclose(R[:, 0], [1.0, 0.0, 0.0])   # fwd = heading
+    R_full = bnp.asarray(car_rotation(state), float)
+    assert not bnp.allclose(R_full[:, 2], [0.0, 0.0, 1.0])
+
+
+def test_bev_height_is_independent_of_roll():
+    # a fixed obstacle keeps the same BEV height whether the car is level or
+    # rolled: the world-up rotation measures the return's height relative to
+    # the ground, not the (rolling) car. The heading is 45 deg so the rotation
+    # is non-trivial (not the identity).
+    a = np.deg2rad(45.0)
+    roll = np.deg2rad(25.0)
+    fwd = [np.cos(a), np.sin(a), 0.0]
+    level = {"pos": [0.0, 0.0, 0.0], "dir": fwd, "up": [0.0, 0.0, 1.0]}
+    rolled = {"pos": [0.0, 0.0, 0.0], "dir": fwd,
+              "up": [0.0, np.sin(roll), np.cos(roll)]}
+    pts = np.array([[10.0, 0.0, 1.0]], np.float32)
+    bev_level = bev_to_obs(lidar_bev(pts, level, DRIFT))[0]
+    bev_rolled = bev_to_obs(lidar_bev(pts, rolled, DRIFT))[0]
+    assert np.array_equal(bev_level, bev_rolled)
+
+
+def test_car_bev_rotation_uses_road_normal_up():
+    # passing a road surface normal as the up pins the BEV's z-axis to the
+    # road (not the world up), so a sloped road reads flat; the forward is the
+    # heading projected onto the road surface plane. The default (no up) still
+    # pins z to the world up.
+    from beamng_tech_env.core.array import np as bnp
+    from beamng_tech_env.core.obs import car_bev_rotation
+    slope = np.deg2rad(15.0)
+    n = bnp.array([-np.sin(slope), 0.0, np.cos(slope)])   # road up in +X
+    state = {"pos": [0.0, 0.0, 0.0], "dir": [1.0, 0.0, 0.0], "up": n}
+    R = bnp.asarray(car_bev_rotation(state, up=n), float)
+    assert bnp.allclose(R[:, 2], n)                       # z = road normal
+    # the forward is the heading projected onto the road surface plane
+    assert bnp.allclose(R[:, 0], [np.cos(slope), 0.0, np.sin(slope)])
+    # the default (no up) still pins z to the world up
+    R_world = bnp.asarray(car_bev_rotation(state), float)
+    assert bnp.allclose(R_world[:, 2], [0.0, 0.0, 1.0])
+
+
+def test_bev_road_normal_makes_sloped_road_flat():
+    # a road sloping up in +X at 15 deg: the road surface normal is
+    # (-sin(15), 0, cos(15)). A point on the road surface ahead of the car
+    # (10 m up the grade) has zero height along the road normal, so the
+    # road-normal BEV reads it as road level; the world-up BEV reads it as a
+    # tall obstacle (10*tan(15) above the car).
+    from beamng_tech_env.core.array import np as bnp
+    from beamng_tech_env.core.obs import car_bev_rotation
+    slope = np.deg2rad(15.0)
+    n = bnp.array([-np.sin(slope), 0.0, np.cos(slope)])
+    state = {"pos": [0.0, 0.0, 0.0], "dir": [1.0, 0.0, 0.0], "up": n}
+    pts = bnp.array([[10.0, 0.0, 10.0 * np.tan(slope)]], bnp.float32)
+    rel = pts - bnp.asarray(state["pos"], float)
+    # road-normal up: the point is on the road surface -> z = 0 -> road level
+    R_road = bnp.asarray(car_bev_rotation(state, up=n), float)
+    z_road = rel @ R_road
+    # world-up default: the point is 10*tan(15) above the car -> z > 0
+    R_world = bnp.asarray(car_bev_rotation(state), float)
+    z_world = rel @ R_world
+    assert bnp.allclose(z_road[:, 2], 0.0, atol=1e-3)
+    assert float(z_world[0, 2]) > 1.0
+
+
+# -- wheel-plane normal (the BEV's on-road up axis) -------------------------
+#
+# The BEV's up axis on-road is the wheel-plane normal: the normal of the plane
+# through the 4 wheel centers (the local road surface the wheels sit on). It is
+# measured where the car actually is and is independent of body roll/pitch, so
+# it is a better road-surface estimate than the coarse navigraph normal.
+
+def _wheels(z):
+    """4 wheel centers (FL, FR, RL, RR) at a fixed x/y footprint with the given
+    per-wheel z heights (a (4,) array)."""
+    z = np.asarray(z, float)
+    return np.array([
+        [-1.0, -1.0, z[0]],
+        [1.0, -1.0, z[1]],
+        [-1.0, 1.0, z[2]],
+        [1.0, 1.0, z[3]],
+    ])
+
+
+def test_wheel_plane_normal_flat_is_world_up():
+    from beamng_tech_env.core.obs import wheel_plane_normal
+    n = wheel_plane_normal(_wheels([0.0, 0.0, 0.0, 0.0]))
+    assert n is not None
+    assert np.allclose(n, [0.0, 0.0, 1.0])
+
+
+def test_wheel_plane_normal_sloped():
+    # a road sloping up in +X at 15 deg (z = x*tan(15)): the plane normal is
+    # the road normal (-sin(15), 0, cos(15))
+    from beamng_tech_env.core.obs import wheel_plane_normal
+    slope = np.deg2rad(15.0)
+    t = np.tan(slope)
+    n = wheel_plane_normal(_wheels([-t, t, -t, t]))
+    assert n is not None
+    assert np.allclose(n, [-np.sin(slope), 0.0, np.cos(slope)])
+
+
+def test_wheel_plane_normal_banked():
+    # a road banked (sloping up in +Y at 10 deg, z = y*tan(10)): the plane
+    # normal tilts toward the lower side (-Y), (0, -sin(10), cos(10))
+    from beamng_tech_env.core.obs import wheel_plane_normal
+    bank = np.deg2rad(10.0)
+    t = np.tan(bank)
+    n = wheel_plane_normal(_wheels([-t, -t, t, t]))
+    assert n is not None
+    assert np.allclose(n, [0.0, -np.sin(bank), np.cos(bank)])
+
+
+def test_wheel_plane_normal_points_up():
+    # the SVD normal can come back pointing down; the function must flip it so
+    # it points up (positive z)
+    from beamng_tech_env.core.obs import wheel_plane_normal
+    n = wheel_plane_normal(_wheels([0.0, 0.0, 0.0, 0.0]))
+    assert n is not None and n[2] > 0
+
+
+def test_wheel_plane_normal_degenerate_is_none():
+    from beamng_tech_env.core.obs import wheel_plane_normal
+    assert wheel_plane_normal(None) is None
+    assert wheel_plane_normal(np.zeros((4, 3))) is None   # all coincident
+    assert wheel_plane_normal(np.zeros((3, 3))) is None   # wrong shape
+
+
+def test_bev_wheel_plane_normal_makes_sloped_road_flat():
+    # a road sloping up in +X at 15 deg: the wheel-plane normal is
+    # (-sin(15), 0, cos(15)). A point on the road surface ahead of the car has
+    # zero height along it, so the BEV reads it as road level (the world-up BEV
+    # would read it as a tall obstacle).
+    from beamng_tech_env.core.array import np as bnp
+    from beamng_tech_env.core.obs import car_bev_rotation, wheel_plane_normal
+    slope = np.deg2rad(15.0)
+    t = np.tan(slope)
+    up = wheel_plane_normal(_wheels([-t, t, -t, t]))
+    state = {"pos": [0.0, 0.0, 0.0], "dir": [1.0, 0.0, 0.0], "up": up}
+    R = bnp.asarray(car_bev_rotation(state, up=up), float)
+    pts = bnp.array([[10.0, 0.0, 10.0 * t]], bnp.float32)
+    rel = pts - bnp.asarray(state["pos"], float)
+    assert bnp.allclose((rel @ R)[:, 2], 0.0, atol=1e-3)
+
+
+# -- VehicleRig._bev_up (wheel-plane normal, road-normal, world-up fallback) --
+
+class _MockVehicle:
+    def __init__(self, pos, dir=(1.0, 0.0, 0.0), up=(0.0, 0.0, 1.0)):
+        self.state = {"pos": list(pos), "dir": list(dir), "up": list(up)}
+
+
+class _MockNavigraph:
+    def __init__(self, on_road, normal):
+        self._on_road = on_road
+        self._normal = normal
+
+    def is_on_road(self, pos):
+        return self._on_road
+
+    def road_normal_at(self, pos):
+        return self._normal if self._on_road else None
+
+
+class _MockWheelResp:
+    def __init__(self, resp):
+        self._resp = resp
+
+    def recv(self, type):
+        return {"resp": self._resp}
+
+
+def _wheel_str(wheels, ffb=0.0):
+    # the merged lua returns "ffb" or "ffb;x,y,z,...,x,y,z" (the 12 wheel-hub
+    # coords after the ';')
+    return f"{ffb};" + ",".join(repr(float(v)) for v in np.asarray(wheels).ravel())
+
+
+def _rig(on_road, road_normal, wheel_resp, dir=(1.0, 0.0, 0.0),
+         up=(0.0, 0.0, 1.0)):
+    from beamng_tech_env.core.rig import VehicleRig
+    rig = VehicleRig()
+    rig.vehicle = _MockVehicle([0.0, 0.0, 0.0], dir, up)
+    rig._navigraph = _MockNavigraph(on_road, road_normal)
+    if wheel_resp is not ...:
+        rig._ffb_wheel_resp = _MockWheelResp(wheel_resp)
+    return rig
+
+
+def test_local_to_world():
+    # the car's local frame is X=left, Y=back, Z=up; rotating a local vector to
+    # the world frame uses the car's orientation (dir and up)
+    rig = _rig(True, None, None)
+    # local up (0, 0, 1) -> world up (0, 0, 1)
+    assert np.allclose(rig._local_to_world([0.0, 0.0, 1.0]), [0.0, 0.0, 1.0])
+    # local left (1, 0, 0) -> world left (0, 1, 0)
+    assert np.allclose(rig._local_to_world([1.0, 0.0, 0.0]), [0.0, 1.0, 0.0])
+    # local back (0, 1, 0) -> world back (-1, 0, 0)
+    assert np.allclose(rig._local_to_world([0.0, 1.0, 0.0]), [-1.0, 0.0, 0.0])
+
+
+def test_bev_up_uses_wheel_plane_normal_on_road():
+    # on-road with valid wheel data: the BEV up is the wheel-plane normal (the
+    # local road surface), not the (coarse) navigraph normal. The wheels are on
+    # a flat plane in the local frame and the car has no roll/pitch, so the
+    # world-frame normal is the world up - distinct from the road normal.
+    wheels = _wheels([0.0, 0.0, 0.0, 0.0])
+    rig = _rig(True, [0.1, 0.0, 0.99], _wheel_str(wheels))
+    up = rig._bev_up()
+    assert np.allclose(up, [0.0, 0.0, 1.0])
+
+
+def test_bev_up_falls_back_to_road_normal_when_wheel_data_invalid():
+    # on-road but the wheel read failed (nil): fall back to the navigraph road
+    # normal
+    rig = _rig(True, [0.0, 0.0, 1.0], None)
+    up = rig._bev_up()
+    assert np.allclose(up, [0.0, 0.0, 1.0])
+
+
+def test_bev_up_world_up_off_road():
+    # off-road: the world up (the raw terrain height, measured against
+    # gravity), regardless of the wheel data
+    wheels = _wheels([0.0, 0.0, 0.0, 0.0])
+    rig = _rig(False, None, _wheel_str(wheels))
+    up = rig._bev_up()
+    assert np.allclose(up, [0.0, 0.0, 1.0])
+
+
+@pytest.mark.game
+def test_wheel_positions_read_from_game(env):
+    # the wheel-plane normal is read from the game via a lua command (the 4
+    # wheel-center world positions, rig.FFB_WHEEL_LUA); after a step the
+    # rig must have them (the lua API v.data.wheels[i].node.pos is live)
+    env.reset(seed=0)
+    env.step(env.action_space.sample())
+    rig = env.unwrapped.rig
+    assert rig._wheel_pos is not None, "wheel positions were not read"
+    assert rig._wheel_pos.shape == (4, 3)
+    # the wheel-plane normal is a valid up axis (points up, unit length)
+    from beamng_tech_env.core.obs import wheel_plane_normal
+    n = wheel_plane_normal(rig._wheel_pos)
+    assert n is not None
+    assert abs(float(np.linalg.norm(n)) - 1.0) < 1e-3
+    assert n[2] > 0

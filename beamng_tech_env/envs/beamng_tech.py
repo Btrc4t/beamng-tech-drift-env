@@ -30,6 +30,9 @@ from beamng_tech_env.core.constants import (
     PROGRESS_MIN_DISTANCE,
     RENDER_FPS,
     RESET_TIMEOUT,
+    ROUTE_MIN_LENGTH,
+    ROUTE_PLAN_ATTEMPTS,
+    ROUTE_SKIP_WAYPOINTS,
     SETUP_TIMEOUT,
     STEP_TIMEOUT,
     TCOM_PORT,
@@ -38,7 +41,20 @@ from beamng_tech_env.core.constants import (
 )
 from beamng_tech_env.core.game import _dbg
 from beamng_tech_env.core.obs import reset_is_eval
+from beamng_tech_env.core.roads import (
+    GAME_DIR_MULT, display_route_game, get_navigraph, plan_route_game,
+)
+from beamng_tech_env.core.rpl import (
+    _quat_from_dir_up,
+    _scene_to_add_vehicle,
+)
 from beamng_tech_env.envs.base import BeamNGBaseEnv
+
+
+class _RoutePlanningFailed(Exception):
+    """Route planning failed after all retries: the reset re-runs once (the
+    worst case) before proceeding without a route (no centerline, NaN
+    distance - never a fallback centerline)."""
 
 
 class BeamNGTechEnv(BeamNGBaseEnv):
@@ -57,16 +73,28 @@ class BeamNGTechEnv(BeamNGBaseEnv):
 
     def __init__(self, render_mode=None, human_mode=False, ai_mode=False,
                  ai_speed=None, ai_aggression=0.3, host="localhost",
-                 tcom_port=TCOM_PORT, launch=True, transport="ros2"):
+                 tcom_port=TCOM_PORT, launch=True):
         super().__init__(render_mode=render_mode, human_mode=human_mode,
                          ai_mode=ai_mode, host=host, tcom_port=tcom_port,
-                         launch=launch, transport=transport)
-        # AI mode settings (beamngpy's Vehicle.ai): True means the default
-        # "span" mode (drive the whole road network); a string selects a
-        # specific mode ("random", "traffic", ...)
+                         launch=launch)
+        # AI mode settings (beamngpy's Vehicle.ai): True means the "span"
+        # mode (drive the whole road network); a string selects a specific
+        # mode ("route" - drive the env's planned route, "random", "traffic",
+        # "span")
         self._ai_mode_name = "span" if ai_mode is True else ai_mode
         self._ai_speed = ai_speed
         self._ai_aggression = ai_aggression
+        # guard for the re-reset on route-planning failure (see reset):
+        # True while a re-run of the reset is in flight, so a second planning
+        # failure in the same reset() proceeds without a route instead of
+        # re-resetting again
+        self._route_rereset_pending = False
+        # the route's goal position (set by _plan_route); used to show the
+        # route in-game after the spawn (display_route_game)
+        self._route_goal = None
+        # True while a re-reset (route-planning failure) should force a fresh
+        # navigraph fetch on its first _plan_route attempt (consumed there)
+        self._nav_refresh_pending = False
 
     # -- reset --------------------------------------------------------------
     def _first_time_setup(self):
@@ -76,14 +104,17 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         if not self.driver.reuse_scenario("west_coast_usa", "Gymnasium"):
             self.driver.load_scenario("west_coast_usa", "Gymnasium")
 
-        # done in reset (the actual spawn); pick a waypoint and a vehicle
+        # done in reset (the actual spawn); pick a waypoint and a vehicle.
+        # The waypoint's .rot is in the scene convention, so convert it to the
+        # add_vehicle convention (see _scene_to_add_vehicle).
         car = FIXED_CAR
         self.key = random.choice(list(self.driver.waypoints.keys()))
         self.ego = Vehicle("ego", license="DRIFT", color="Red", **car)
         self.driver.scenario.add_vehicle(
             self.ego,
             pos=self.driver.waypoints[self.key].pos,
-            rot_quat=self.driver.waypoints[self.key].rot,
+            rot_quat=_scene_to_add_vehicle(
+                self.driver.waypoints[self.key].rot),
         )
         self.driver.start_scenario()
 
@@ -100,14 +131,20 @@ class BeamNGTechEnv(BeamNGBaseEnv):
 
     def _reset_running_game(self, options):
         options = options or {}
-        r_control = self.ego._send(dict(
-            type="Control",
-            steering=0.0,
-            throttle=0.0,
-            brake=0.0,
-            parkingbrake=1.0
-        ))
-        r_control.recv("Controlled")
+        # park the old ego before removing it; a re-reset after a failed
+        # route planning (planning runs before the spawn) may find it
+        # already removed, so a dead ego is not an error here
+        try:
+            r_control = self.ego._send(dict(
+                type="Control",
+                steering=0.0,
+                throttle=0.0,
+                brake=0.0,
+                parkingbrake=1.0
+            ))
+            r_control.recv("Controlled")
+        except Exception:
+            pass
         # unpause physics / time
         self.driver.resume()
         time.sleep(0.5)
@@ -136,6 +173,10 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         # on eval switch the spawn point
         # human mode resumes from the saved end pose (crash/termination); AI
         # mode and a human with no saved pose spawn at a random waypoint
+        # a waypoint's .rot is in the scene convention (object:getRotation),
+        # so convert it to the add_vehicle convention; the checkpoint/resume
+        # quats come from the State sensor's rotation, which _quat_from_dir_up
+        # already builds in the add_vehicle convention
         if self.free_driving:
             if self.human_mode and self._resume_pose is not None:
                 spawn_pos, spawn_quat = self._resume_pose
@@ -143,15 +184,30 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                 self.key = "resume"
             else:
                 spawn_pos = self.driver.waypoints[self.key].pos
-                spawn_quat = self.driver.waypoints[self.key].rot
+                spawn_quat = _scene_to_add_vehicle(
+                    self.driver.waypoints[self.key].rot)
                 spawn_desc = f"waypoint {self.key}"
         elif ("eval" not in options or options["eval"] is False) and self._checkpoint is not None:
             spawn_pos, spawn_quat = self._checkpoint
             spawn_desc = "checkpoint"
         else:
             spawn_pos = self.driver.waypoints[self.key].pos
-            spawn_quat = self.driver.waypoints[self.key].rot
+            spawn_quat = _scene_to_add_vehicle(
+                self.driver.waypoints[self.key].rot)
             spawn_desc = f"waypoint {self.key}"
+        # plan the route before spawning, skip its leading segment (the
+        # game's pathfinding can start backwards from the spawn, see
+        # _apply_route_skip), then re-orient the spawn to face the second
+        # route waypoint (see _orient_to_route): the car sits on the first
+        # route waypoint (the route starts at the spawn) and faces the
+        # second one, whatever the checkpoint/waypoint's own orientation
+        # was. A missing route keeps the (already add_vehicle-convention)
+        # pose.
+        self._plan_route(spawn_pos)
+        spawn_pos, route_skipped = self._apply_route_skip(spawn_pos)
+        if route_skipped:
+            spawn_desc += f" +route{ROUTE_SKIP_WAYPOINTS}"
+        spawn_quat = self._orient_to_route(spawn_pos, spawn_quat)
         # remember where this episode spawned from, for the TB callback
         self._reset_spawn = spawn_desc
         self.ego = Vehicle("ego", license="DRIFT", color="Red", **car)
@@ -160,8 +216,9 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         )
         _dbg(f"setup: vehicle added {car} at {spawn_desc} {tuple(round(c, 1) for c in spawn_pos)}")
 
-        self.rig.attach(self.ego, self.beamng, self.human_mode,
-                        transport=self.transport)
+        self._show_route_in_game()
+
+        self.rig.attach(self.ego, self.beamng, self.human_mode)
         _dbg("reset: sensors set up")
 
         # Human and AI mode let the game run freely (not paused): the FFB
@@ -189,6 +246,202 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                                     brake=0.0, parkingbrake=0.0, gear=0))
             r.recv("Controlled")
         time.sleep(1)
+        if not self.free_driving:
+            self.driver.pause()
+
+    def _orient_to_route(self, spawn_pos, spawn_quat):
+        """A spawn quaternion (add_vehicle convention) facing the second route
+        waypoint: the car is placed on the first route waypoint (the route
+        starts at the spawn position) and oriented toward the second one. The
+        quaternion is built from the waypoint direction (_quat_from_dir_up)
+        instead of read from the checkpoint/waypoint quaternion, so the
+        orientation is correct whatever the spawn's own orientation was. The
+        pose is kept as-is (already add_vehicle convention) when there is no
+        route (nothing to face), fewer than two waypoints, or a degenerate
+        direction."""
+        route = self.rig.route
+        if route is None:
+            return spawn_quat
+        wps = route.waypoints
+        if len(wps) < 2:
+            return spawn_quat
+        to_gate = np.asarray(wps[1], float) - np.asarray(wps[0], float)
+        if float(np.linalg.norm(to_gate)) < 1e-6:
+            return spawn_quat
+        return _quat_from_dir_up(to_gate, (0.0, 0.0, 1.0))
+
+    def _ranked_goals(self, spawn_pos, keys):
+        """The candidate goals (every waypoint except the spawn) sorted by
+        road distance from the spawn, farthest first: a single Dijkstra on
+        the cached navigraph (core.roads.Navigraph.road_distances, the same
+        graph and one-way costs the game's pathfinding uses) gives the
+        shortest road distance to every node, and each candidate is scored by
+        the distance to its nearest node. Always planning toward a far
+        waypoint keeps the route long (a short route is unlikely) and removes
+        the "retry with a fresh random goal" churn. None when the navigraph
+        is unavailable (the caller falls back to random goals)."""
+        try:
+            nav = get_navigraph(self.beamng)
+        except Exception as exc:
+            _dbg(f"reset: goal ranking failed (no navigraph): {exc}")
+            return None
+        if nav is None or nav._route_coords.shape[0] == 0:
+            return None
+        dist = nav.road_distances(spawn_pos, GAME_DIR_MULT)
+        scored = []
+        for k in keys:
+            pos = self.driver.waypoints[k].pos
+            d = float(dist[nav._nearest_node(pos)])
+            if d < float("inf"):
+                scored.append((-d, pos))
+        if not scored:
+            return None
+        scored.sort(key=lambda t: t[0])
+        return [pos for _, pos in scored]
+
+    def _plan_route(self, spawn_pos):
+        """Plan a route from the spawn point to a far other scenario waypoint,
+        deferring the pathfinding to the game (core.roads.plan_route_game
+        runs the game's own map.getPointToPointPath, the same function the
+        in-game route planner and navigation use, with the game's parameters)
+        and hand the result to the rig, which serves the live centerline /
+        waypoint / distance queries from it. Deferring to the game keeps the
+        route identical to the in-game navigation (our own Dijkstra used a
+        simpler cost model and node snapping, which could combine road
+        sections with different headings). The goal is the farthest candidate
+        waypoint by road distance (see _ranked_goals), so the route is long
+        and the "too short" retries are rare; a failed or too-short goal is
+        retried with the next farthest (a random goal when the navigraph is
+        unavailable). The route must also be long enough that a full episode
+        (EPISODE_TIMEOUT at the car's top speed) cannot traverse it: the car
+        drives the tail after the start skip (see _apply_route_skip), so the
+        length check applies to the tail; past ROUTE_PLAN_ATTEMPTS the
+        longest route found is kept (a short route still works, the episode
+        just ends at the goal). The navigraph is fetched once and cached
+        (core.roads.get_navigraph) for the route's geometry. If every attempt
+        fails, raise _RoutePlanningFailed so the reset re-runs once (the
+        worst case) before giving up - the rig then has no route (no
+        centerline, NaN distance), never a fallback centerline."""
+        keys = [k for k in self.driver.waypoints.keys() if k != self.key]
+        goals = self._ranked_goals(spawn_pos, keys)
+        best = None
+        failed = False
+        for attempt in range(ROUTE_PLAN_ATTEMPTS):
+            if attempt and failed:
+                time.sleep(1.0)
+            failed = False
+            try:
+                # a re-reset (route-planning failure) forces a fresh navigraph
+                # fetch on its first attempt (see reset's _RoutePlanningFailed
+                # handler); the flag is consumed here
+                refresh = attempt > 0 or self._nav_refresh_pending
+                self._nav_refresh_pending = False
+                nav = get_navigraph(self.beamng, refresh=refresh)
+                if goals is not None:
+                    goal = goals[attempt % len(goals)]
+                else:
+                    goal = self.driver.waypoints[
+                        keys[self.np_random.integers(len(keys))]].pos
+                route = plan_route_game(self.beamng, nav, spawn_pos, goal)
+            except Exception as exc:
+                _dbg(f"reset: route planning attempt {attempt + 1} "
+                     f"failed: {exc}")
+                failed = True
+                continue
+            if route is None:
+                _dbg(f"reset: route planning attempt {attempt + 1} "
+                     f"found no path (goal {goal})")
+                failed = True
+                continue
+            if best is None or route.length > best[0].length:
+                best = (route, goal)
+            # the car drives the tail after the start skip (see
+            # _apply_route_skip): a full episode must not fit in it
+            tail = route.tail(ROUTE_SKIP_WAYPOINTS)
+            drive_len = tail.length if tail is not None else route.length
+            if drive_len >= ROUTE_MIN_LENGTH:
+                break
+            _dbg(f"reset: route planning attempt {attempt + 1} too short "
+                 f"({drive_len:.0f} m < {ROUTE_MIN_LENGTH:.0f} m)")
+        if best is None:
+            self.rig.set_route(None)
+            self._route_goal = None
+            raise _RoutePlanningFailed("route planning failed after retries")
+        route, goal = best
+        self.rig.set_route(route)
+        self._route_goal = goal
+        _dbg(f"reset: route planned ({route.length:.0f} m, goal {goal})")
+
+    @staticmethod
+    def _differential_angle(wps, i):
+        """The rotation angle (degrees) at waypoint ``i``: the angle between
+        the incoming segment (wp[i-1] -> wp[i]) and the outgoing segment
+        (wp[i] -> wp[i+1]). 0 for a straight route, 180 for a U-turn. Used by
+        _apply_route_skip to find the end of the route's initial "align with
+        the road" segment (the first sharp turn). 0.0 for a degenerate
+        (zero-length) segment."""
+        a = np.asarray(wps[i], float) - np.asarray(wps[i - 1], float)
+        b = np.asarray(wps[i + 1], float) - np.asarray(wps[i], float)
+        na = float(np.linalg.norm(a))
+        nb = float(np.linalg.norm(b))
+        if na < 1e-9 or nb < 1e-9:
+            return 0.0
+        cos = float(np.clip(np.dot(a, b) / (na * nb), -1.0, 1.0))
+        return float(np.degrees(np.arccos(cos)))
+
+    def _apply_route_skip(self, spawn_pos):
+        """Skip the route's leading segment: the game's pathfinding can start
+        with a short "align with the road" segment that runs backwards from
+        the spawn (its start snap lands behind the car), so the car would
+        drive backwards through the first waypoints before heading to the
+        goal. The route is walked forward from the start and the waypoints
+        are treated as already passed up to the first sharp turn (the
+        differential angle between consecutive segments over 90 deg - the end
+        of that backwards segment), capped at ROUTE_SKIP_WAYPOINTS waypoints
+        (a straight route with no sharp turn skips the cap). The rig's route
+        is replaced by the tail (Route.tail - its progress, centerline and
+        gates restart at the cut) and the spawn moves to the cut waypoint; the
+        caller then re-orients the spawn to face the next one (see
+        _orient_to_route). A missing route, or a route with fewer than three
+        waypoints (too short to skip), is kept whole. Returns
+        (spawn_pos, skipped)."""
+        route = self.rig.route
+        if route is None:
+            return spawn_pos, False
+        wps = route.waypoints
+        m = wps.shape[0]
+        if m < 3:
+            return spawn_pos, False
+        cap = min(ROUTE_SKIP_WAYPOINTS, m - 2)
+        cut = cap
+        for i in range(1, cap + 1):
+            if self._differential_angle(wps, i) > 90.0:
+                cut = i
+                break
+        tail = route.tail(cut)
+        if tail is None:
+            return spawn_pos, False
+        self.rig.set_route(tail)
+        _dbg(f"reset: route skip: {cut} waypoints "
+             f"treated as passed (route {tail.length:.0f} m)")
+        return tuple(tail.waypoints[0]), True
+
+    def _show_route_in_game(self):
+        """Show the planned route in-game with the game's own navigation
+        (core.roads.display_route_game -> core_groundMarkers.setPath): it
+        plans from the player vehicle's position (the spawn) with the
+        game's parameters, matching the route the env planned, and renders
+        it as in-world ground decals that track the vehicle. Called after
+        the spawn (the display needs the player vehicle). Best-effort - a
+        failure only means no in-game display, the env's own route is
+        unaffected."""
+        if self._route_goal is None:
+            return
+        try:
+            display_route_game(self.beamng, self._route_goal)
+            _dbg("reset: route shown in-game")
+        except Exception as exc:
+            _dbg(f"reset: in-game route display failed: {exc}")
 
     def _save_resume_pose(self):
         """Human mode: remember the end pose so the next reset resumes here.
@@ -239,10 +492,15 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         Control is sent at all (a Control can reset the arcade gearbox, and
         the AI sends its own inputs once it starts driving), so step() reads
         the applied action back from the electrics sensor and the collector
-        records it as the episode's actions.
+        records it as the episode's actions. In ``route`` mode (the default)
+        the AI is handed the env's planned route to drive (_setup_ai_route);
+        the other modes (random/span/traffic) make it wander the network.
         """
         ai = self.ego.ai
-        ai.set_mode(self._ai_mode_name)
+        if self._ai_mode_name == "route":
+            self._setup_ai_route(ai)
+        else:
+            ai.set_mode(self._ai_mode_name)
         if self._ai_speed is not None:
             ai.set_speed(self._ai_speed)
         ai.set_aggression(self._ai_aggression)
@@ -273,9 +531,35 @@ class BeamNGTechEnv(BeamNGBaseEnv):
              f"speed={self._ai_speed}, aggression={self._ai_aggression}, "
              f"physics at real time)")
 
+    def _setup_ai_route(self, ai):
+        """AI route mode: drive the route the env planned (the rig's route,
+        set by _plan_route / _apply_route_skip - its centerline starts at
+        the spawn) instead of wandering the road network. The route's
+        centerline is handed to the AI as a line to follow (beamngpy's
+        Vehicle.ai.set_line -> the game's driveUsingPath with a script,
+        manual mode): the AI follows the drift line the env planned. The
+        line's z is the route's (the road surface), so no surface cling is
+        needed; the per-node speed is left unset so the AI uses its own
+        speed logic (cornering, the speed limit set by --ai-speed). Falls
+        back to span (wander the network) when there is no route (planning
+        failed)."""
+        route = self.rig.route
+        if route is None:
+            _dbg("reset: AI route mode: no route, falling back to span")
+            ai.set_mode("span")
+            return
+        centerline = np.asarray(route.centerline, float)
+        line = [{"pos": (float(p[0]), float(p[1]), float(p[2])),
+                 "speed": None} for p in centerline]
+        ai.set_line(line, cling=False)
+        _dbg(f"reset: AI route mode: driving the planned route "
+             f"({len(line)} line points, {route.length:.0f} m)")
+
     def reset(self, seed=None, options=None):
         # We need the following line to seed self.np_random
         super().reset(seed=seed)
+        # the re-reset guard is per reset() call (see _RoutePlanningFailed)
+        self._route_rereset_pending = False
         time = self.ego.state['time'] - self._t0 if self.ego is not None else 0
         dmg = self.ego.sensors["damage"] if self.ego is not None else None
         lowpressure = dmg.get("lowpressure", 0.0) if isinstance(dmg, dict) else 0.0
@@ -294,7 +578,30 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                     _dbg("reset: first_time_setup done")
                 if self._check_game_fd_budget():
                     continue
-                self._call_with_timeout(self._reset_running_game, RESET_TIMEOUT, options)
+                try:
+                    self._call_with_timeout(
+                        self._reset_running_game, RESET_TIMEOUT, options)
+                except _RoutePlanningFailed:
+                    # the route could not be planned even after the retries
+                    # (fresh goals, refetched navigraph): re-run the reset
+                    # once - a fresh spawn and navigraph fetch may succeed -
+                    # before giving up (the rig then has no route: no
+                    # centerline, NaN distance, never a fallback centerline)
+                    if self._route_rereset_pending:
+                        _dbg("reset: route planning failed again; "
+                             "continuing without a route")
+                    else:
+                        self._route_rereset_pending = True
+                        # make the re-run genuinely fresh: a new spawn
+                        # waypoint (waypoint-based spawns use it; resume and
+                        # checkpoint keep their own pose) and a refetched
+                        # navigraph (consumed by _plan_route's first attempt)
+                        self.key = random.choice(
+                            list(self.driver.waypoints.keys()))
+                        self._nav_refresh_pending = True
+                        _dbg("reset: route planning failed, re-running reset")
+                        continue
+                self._route_rereset_pending = False
                 self.driver.reset_hang_count()
                 return self._finish_reset()
             except (OSError, BNGError, BNGDisconnectedError, BNGValueError,
@@ -325,28 +632,14 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         # action is read back from the electrics sensor after the tick (see
         # step).
         if not self.free_driving:
-            if self.rig.ros2 is not None:
-                # ROS2 transport: publish control (fire-and-forget; the bridge
-                # applies it in onPhysicsStep when a new frame arrives and only
-                # shifts when the gear actually changed), fire the Step, wait
-                # for the tick to complete (tick-pacing off the bridge's Time
-                # topic - the ROS2 equivalent of the socket path's blocking
-                # sensor recv), then read the fresh sensors from the topics (no
-                # socket round trip).
-                self.rig.ros2.publish_control(
-                    steering, throttle, brake,
-                    0.0 if parkingbrake < 0.0 else parkingbrake,
-                    gear if gear is not None else self._last_sent_gear)
-                self.beamng._send(dict(type="Step", count=1, ack=False))
-                # queue the FFB read (socket; the bridge has no FFB topic) so
-                # it is processed while we wait for the tick (read in get_obs)
-                self.rig.send_ffb_request()
-                self.rig.ros2.wait_for_tick(self._last_step_time)
-                self.rig.recv_sensor_data()  # populates from the topics
-                return
             # Store the control input and wait for the game to accept
             # it. This must complete before the step so the tick runs with the
             # new input regardless of the order the game drains its sockets.
+            # (Sending it fire-and-forget instead makes the game drain the
+            # vehicle socket - control + sensor read - before the main socket's
+            # Step, so the state is read pre-tick and the stale-read repoll
+            # below fires every step: the round trip is cheaper than the
+            # repoll it would cause.)
             # gear is None when the requested gear did not change (see step):
             # omitting the field keeps the game's shift state machine from
             # restarting a shift that is already in progress.
@@ -369,10 +662,11 @@ class BeamNGTechEnv(BeamNGBaseEnv):
             # and re-polls once.
             self.beamng._send(dict(type="Step", count=1, ack=False))
             self.rig.send_sensor_request()
-            # queue the FFB read in the same batch: the game runs the tick
-            # first, then the lua command, so the force is the post-tick
-            # value and the read costs no extra round trip
-            self.rig.send_ffb_request()
+            # queue the merged FFB + wheel-position read in the same batch:
+            # the game runs the tick first, then the lua command, so the
+            # values are the post-tick ones and the read costs no extra round
+            # trip (read in get_obs' read_ffb / _bev_up)
+            self.rig.send_ffb_wheel_request()
             self.rig.recv_sensor_data()
             if self.ego.state["time"] - self._last_step_time < 0.04:
                 self.rig.poll_sensors()
@@ -380,13 +674,13 @@ class BeamNGTechEnv(BeamNGBaseEnv):
             # Free driving: the game runs freely, so the physics ticks on its
             # own. Wait for the sim time to advance by a full tick (this also
             # paces the loop to real time), then read the fresh state.
-            # Queue the FFB read first: the vehicle socket only drains at the
-            # vehicle's own update rate, so a blocking FFB round trip costs a
-            # full vehicle-lua period (~30 ms); queued now, it is processed
-            # while we wait for the tick and get_obs' read_ffb only receives
-            # the already-sent response (the force is a few ms stale, which
-            # is fine for a 50 ms tick).
-            self.rig.send_ffb_request()
+            # Queue the merged FFB + wheel-position read first: the vehicle
+            # socket only drains at the vehicle's own update rate, so a
+            # blocking round trip costs a full vehicle-lua period (~30 ms);
+            # queued now, it is processed while we wait for the tick and
+            # get_obs' read_ffb / _bev_up only receive the already-sent
+            # response (a few ms stale, which is fine for a 50 ms tick).
+            self.rig.send_ffb_wheel_request()
             for _ in range(20):
                 self.rig.poll_sensors()
                 if self.ego.state["time"] - self._last_step_time >= 0.04:

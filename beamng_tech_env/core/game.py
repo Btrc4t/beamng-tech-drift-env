@@ -38,20 +38,16 @@ class GameDriver:
         connects and fails fast if the game is not up.
     """
 
-    def __init__(self, host="localhost", tcom_port=TCOM_PORT, launch=True,
-                 ros2=False):
+    def __init__(self, host="localhost", tcom_port=TCOM_PORT, launch=True):
         self.host = host
         self.tcom_port = tcom_port
         self.launch = launch
-        # the ROS2 transport: the game must be launched with -disable-sandbox
-        # (the C++ bridge .so's constructor calls rclcpp::init) and inherit the
-        # ROS2 env of the process that launches it
-        self.ros2 = ros2
         self.beamng = None
         self.scenario = None
         self.waypoints = {}
         self.window = None
         self._hang_count = 0
+        self._fd_pid = None
 
     # -- connection / launch ------------------------------------------------
     def connect(self):
@@ -67,15 +63,7 @@ class GameDriver:
         os.dup2(devnull, 2)
         os.close(devnull)
         try:
-            # the ROS2 transport needs -disable-sandbox (the C++ bridge .so's
-            # constructor calls rclcpp::init, which needs the ROS2 env + an
-            # unsandboxed process); the game inherits this process's ROS2 env.
-            # Only relevant when we launch (a connected game keeps its flags).
-            if self.ros2:
-                self.beamng.open(None, "-disable-sandbox",
-                                 launch=self.launch)
-            else:
-                self.beamng.open(launch=self.launch)
+            self.beamng.open(launch=self.launch)
         finally:
             os.dup2(saved_stderr, 2)
             os.close(saved_stderr)
@@ -220,6 +208,7 @@ class GameDriver:
         return box["result"]
 
     def kill_game(self):
+        self._fd_pid = None
         proc = self.beamng.process if self.beamng is not None else None
         if proc is not None:
             if proc.poll() is None:
@@ -271,18 +260,25 @@ class GameDriver:
         """
         if self.beamng is not None and self.beamng.process is not None:
             pid = self.beamng.process.pid
+        elif self._fd_pid is not None:
+            pid = self._fd_pid
         else:
             # no process handle: the game was launched outside of us, find it
-            # by command line (the same match kill_game uses)
+            # by command line (the same match kill_game uses); cache the pid
+            # so the pgrep subprocess runs once, not on every call
             out = subprocess.run(["pgrep", "-f", "BeamNG.tech.x64"],
                                  capture_output=True, text=True)
             pids = out.stdout.split()
             if not pids:
                 return None
             pid = int(pids[0])
+            self._fd_pid = pid
         try:
             return len(os.listdir(f"/proc/{pid}/fd"))
         except OSError:
+            # the pid is gone (game restarted out-of-band); drop the cache so
+            # the next call re-resolves it
+            self._fd_pid = None
             return None
 
     def recover_from_hang(self, err):

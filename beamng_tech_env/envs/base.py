@@ -13,14 +13,13 @@ Subclasses provide the parts that differ: how a step advances the simulation
 physics tick) and how a vehicle is obtained (drive spawns one; replay attaches
 to the vehicle a replay spawns).
 """
-import time
+import math
 from collections import deque
 
 import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 from beamngpy.logging import BNGDisconnectedError, BNGError, BNGValueError
-from beamngpy.misc.quat import flip_y_axis
 
 from beamng_tech_env.core.constants import (
     ALLOWED_GEARS,
@@ -87,22 +86,16 @@ class BeamNGBaseEnv(gym.Env):
     metadata = {"render_modes": ["human"], "render_fps": FPS * FPS_FACTOR}
 
     def __init__(self, render_mode=None, human_mode=False, ai_mode=False,
-                 host="localhost", tcom_port=TCOM_PORT, launch=True,
-                 transport="ros2"):
+                 host="localhost", tcom_port=TCOM_PORT, launch=True):
         self.human_mode = human_mode
         # AI (synthetic) mode: the game's built-in AI drives the car instead
         # of a human or an agent (see the drive env's _setup_ai_mode)
         self.ai_mode = ai_mode
-        # the sensor/control transport: "ros2" (default) reads the sensor
-        # stream from the C++ bridge's ROS2 topics (control published to the
-        # bridge); "shmem" uses the BeamNGpy socket + shared memory
-        self.transport = transport
         # steering wheel lock (deg) of the current car, used to normalise the
         # wheel angle (electrics.steering) into the [-1, 1] action space
         self._steering_wheel_lock = DEFAULT_STEERING_WHEEL_LOCK
         # the reusable building blocks: the game driver and the vehicle rig
-        self.driver = GameDriver(host=host, tcom_port=tcom_port, launch=launch,
-                                 ros2=(transport == "ros2"))
+        self.driver = GameDriver(host=host, tcom_port=tcom_port, launch=launch)
         self.rig = VehicleRig()
         # the vehicle this env tracks (spawned for drive, discovered for
         # replay); None until the first reset
@@ -118,24 +111,26 @@ class BeamNGBaseEnv(gym.Env):
 
         # relevant information for a previous frame, for reward calculation
         self.previous = dict(
-            speed = 0.0,
-            score = 0.0,
-            damage = 0.0,
-            distance = 0.0,
-            centerline_dist = float("nan"),
-            on_road = None,
-            reversing = False,
+            speed=0.0,
+            score=0.0,
+            damage=0.0,
+            distance=0.0,
+            centerline_dist=float("nan"),
+            route_progress=float("nan"),
+            on_road=None,
+            reversing=False,
         )
 
         # relevant information for a current frame, for reward calculation
         self.current = dict(
-            speed = 0.0,
-            score = 0.0,
-            damage = 0.0,
-            distance = 0.0,
-            centerline_dist = float("nan"),
-            on_road = None,
-            reversing = False,
+            speed=0.0,
+            score=0.0,
+            damage=0.0,
+            distance=0.0,
+            centerline_dist=float("nan"),
+            route_progress=float("nan"),
+            on_road=None,
+            reversing=False,
         )
 
         # running total of the self-computed drift score for the episode
@@ -272,9 +267,16 @@ class BeamNGBaseEnv(gym.Env):
         self.current["distance"] = (float(np.linalg.norm(pos - self._prev_pos))
                                     if self._prev_pos is not None else 0.0)
         self._prev_pos = pos
-        # distance to the road centerline (m), scales the progress reward; NaN
-        # when there is no road nearby (off-road) or the navigraph is missing
+        # distance to the road centerline (m), for the on-road determination
+        # (fast track) and the debug window; NaN when there is no road nearby
+        # (off-road) or the navigraph is missing
         self.current["centerline_dist"] = self.rig.road_centerline_dist()
+        # arc length (m) along the route of the car's nearest point on the
+        # route (the progress potential for the signed distance reward): it
+        # increases monotonically while the car drives forward on the route,
+        # unlike the distance to the nearest gate (which oscillates per gate).
+        # NaN when there is no route
+        self.current["route_progress"] = self.rig.route_progress()
         # on-road determination: the fast-track reuses the centerline distance
         # just computed for the reward (within ON_ROAD_FAST_TRACK_DIST of the
         # centerline -> on road, no strict edge check); otherwise the strict
@@ -302,10 +304,12 @@ class BeamNGBaseEnv(gym.Env):
                 # saved spawn to a waypoint (None makes reset pick one)
                 self._checkpoint = None
             else:
-                # rotate the saved pose 180 deg about the vertical (z) axis so the
-                # car respawns facing the opposite direction
+                # save the pose as-is: the reset re-orients it to face the
+                # second route waypoint, because the route (and the direction
+                # to face) is only known at reset time (see
+                # BeamNGTechEnv._orient_to_route)
                 self._checkpoint = (tuple(self.ego.state["pos"]),
-                                    flip_y_axis(tuple(self.ego.state["rotation"])))
+                                    tuple(self.ego.state["rotation"]))
 
     def _check_failure(self):
         """Return (failed: bool, reason: str) from the Damage sensor poll."""
@@ -323,13 +327,26 @@ class BeamNGBaseEnv(gym.Env):
 
     def _compute_reward(self):
         """Return (total, components_dict). All values are floats."""
+        # signed change in the arc-length progress along the route this step
+        # (positive when the car advances forward along it); the progress is
+        # monotonic while the car stays on the route, so driving forward
+        # always rewards (the old distance-to-nearest-gate potential
+        # oscillated per gate and read as negative while the car moved away
+        # from the gate it had just passed); NaN on either side (no route)
+        # -> 0.0
+        prev_prog = self.previous["route_progress"]
+        curr_prog = self.current["route_progress"]
+        if math.isnan(prev_prog) or math.isnan(curr_prog):
+            wp_delta = 0.0
+        else:
+            wp_delta = curr_prog - prev_prog
         # off-road: the on_road determination is False (None = unknown, e.g.
         # no navigraph, counts as on-road); reversing: the drift data
         total, comps = compute_reward(
             self.current["distance"],
             self.current["score"] - self.previous["score"],
             self.current["damage"] - self.previous["damage"],
-            self.current["centerline_dist"],
+            wp_delta,
             offroad=self.current["on_road"] is False,
             reversing=self.current["reversing"])
         # copy, not a reference: _update_reward_state mutates self.current in
@@ -469,4 +486,10 @@ class BeamNGBaseEnv(gym.Env):
         return neutral_obs()
 
     def close(self):
+        # Tear down the rig before dropping the connection: the beamngpy
+        # LiDAR's shared memory is unlinked here (CloseLidar needs the
+        # connection alive). Without this, a connected (not owned) game keeps
+        # an open LiDAR shmem for every closed env, and the game slows down in
+        # proportion.
+        self.rig.remove_lidar()
         self.driver.close()

@@ -1,8 +1,8 @@
 # beamng-tech-drift-env
 
 A Gymnasium environment for drifting in BeamNG.tech (v0.39). It drives a
-spawned car through the `west_coast_usa` Gymnasium track, streams the
-sensors (LiDAR, IMU, electrics, force feedback) at the game's 120 Hz
+spawned car through the `west_coast_usa` scenario, provides an observation space of
+sensors (LiDAR, IMU, electrics, force feedback) at the game's
 physics rate, and exposes a normalized action space (throttle, steering,
 brake, gear selection).
 
@@ -15,7 +15,7 @@ offline training, and live driving.
 
 ## Installation
 
-You need Python 3.10 or newer and a copy of BeamNG.tech v0.39 on disk (the
+You need Python and a copy of BeamNG.tech v0.39 (licensed) on disk (the
 env reads its install path from the `BNG_HOME` environment variable).
 
 ```sh
@@ -44,23 +44,23 @@ The constructor takes:
 
 - `human_mode` - a person drives (wheel/pedals/keyboard); the env sends no
   control and reads the applied action back from the game
-- `ai_mode` - the game's built-in AI drives the car (synthetic mode;
+- `ai_mode` - the game's built-in AI drives the car (for data collection;
   `ai_speed` and `ai_aggression` tune it)
 - `host`, `tcom_port` - where the game's tcom server listens
   (default: `localhost`, the package's `TCOM_PORT`)
 - `launch` - launch the game if it is not running (default: true)
-- `transport` - `"ros2"` (default) reads the sensor stream from the C++
-  bridge's ROS2 topics; `"shmem"` uses the BeamNGpy socket + shared memory
 
 The action is a flat vector: `[throttle, steering, brake]` in `[-1, 1]`
-plus a one-hot gear selection over reverse and gears 1-4. The observation
+plus a vocabulary of gears - reverse and gears 1-4. The observation
 is a `Dict` with one key per sensor channel: `rpm`, `imu_acc`,
 `imu_angvel`, `drift_angle`, `airspeed`, `is_shifting`, `gear`, `ffb`
 (force feedback), `bev` (the LiDAR bird's-eye view, a 64x64 `uint8`
-image), and `road_bev` (the road network rasterized into the same grid).
+image), and `road_bev` (the road network rasterized into the same BEV grid).
 
 A second env id, `beamng_tech_env/BeamNGReplay-v0.39`, replays a recorded
-`.rpl` file through the same observation pipeline.
+`.rpl` file through the same observation pipeline (again for data collection).
+
+More details are available on the training project page: [BeamNG.tech Drift AI](https://btrc4t.github.io/beamng-tech-drift-ai/)
 
 ## GPU processing (cupy)
 

@@ -7,10 +7,11 @@ and reused by any environment that builds the same observation.
 """
 import inspect
 
-from beamng_tech_env.core.array import np
+import numpy as _numpy
+
+from beamng_tech_env.core.array import np, to_cpu
 from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
-    ANGLE_MAX,
     BEV_AGGRESSIVE_LEVEL,
     BEV_MAX_HEIGHT,
     BEV_N,
@@ -86,6 +87,78 @@ def car_rotation(state):
     return np.stack([d, l, u], axis=1)     # columns [fwd, left, up]
 
 
+def car_bev_rotation(state, up=None):
+    """Rotation matrix whose COLUMNS are the BEV's [forward, left, up] axes in
+    world space, with the up axis pinned to a fixed "up" instead of the car's
+    up. By default the up is the WORLD up (gravity); pass ``up`` (e.g. the
+    road surface normal at the car's position, see
+    roads.Navigraph.road_normal_at) to align the BEV's z-axis with the road
+    instead, so a sloped or banked road reads flat while body roll still does
+    not tilt the height axis (the road is fixed, independent of the car's
+    roll). The forward axis is the car's heading projected onto the plane
+    perpendicular to ``up`` (the horizontal heading, yaw only, for world-up);
+    the BEV grid rotation (the drift angle, see bev_rotation_angle) is applied
+    on top of this in lidar_bev, as before. car_rotation (the full 3-D body
+    rotation) is still used where the body frame is needed (derive_imu)."""
+    d = np.asarray(state["dir"], float)
+    u = (np.asarray(up, float) if up is not None
+         else np.array([0.0, 0.0, 1.0]))
+    un = float(np.linalg.norm(u))
+    u = u / un if un >= 1e-6 else np.array([0.0, 0.0, 1.0])
+    # the heading projected onto the plane perpendicular to up (for world-up
+    # this is the horizontal heading, yaw only); the car's pitch relative to
+    # the up is dropped
+    fwd = d - float(d @ u) * u
+    n = float(np.linalg.norm(fwd))
+    if n < 1e-6:
+        # heading (nearly) parallel to up: fall back to a fixed axis, then
+        # project it onto the plane (keeps the frame orthonormal)
+        ref = (np.array([1.0, 0.0, 0.0]) if abs(u[0]) < 0.9
+               else np.array([0.0, 1.0, 0.0]))
+        fwd = ref - float(ref @ u) * u
+        fwd /= np.linalg.norm(fwd)
+    else:
+        fwd /= n
+    left = np.cross(u, fwd)
+    left /= np.linalg.norm(left)
+    return np.stack([fwd, left, u], axis=1)
+
+
+def wheel_plane_normal(positions):
+    """The unit normal of the plane through the 4 wheel centers (the local
+    road surface the wheels sit on), pointing up (positive z), or None when the
+    positions are missing or the plane is degenerate.
+
+    The wheels stay on the road even as the body rolls or pitches, so this
+    normal is the local road normal - independent of body roll/pitch and
+    measured where the car actually is. It is a better estimate of the road
+    surface than the navigraph normal (a coarse average of the road graph's
+    node normals): it follows the real slope and bank at the car's position.
+
+    ``positions`` is a (4, 3) array of the wheel centers' world positions.
+
+    Runs on the CPU (numpy): the 4x3 SVD is tiny, and the cupy path cost a
+    round trip to the GPU plus a sync for every singular value read - far
+    more than the math itself.
+    """
+    w = _numpy.asarray(to_cpu(positions), float)
+    if w.shape != (4, 3):
+        return None
+    x = w - w.mean(axis=0)
+    try:
+        _, s, vt = _numpy.linalg.svd(x, full_matrices=False)
+    except _numpy.linalg.LinAlgError:
+        return None
+    # a degenerate plane (the wheels not on a common surface, e.g. airborne)
+    # has a large smallest singular value; reject it
+    if float(s[0]) < 1e-6 or float(s[-1]) > 0.5 * float(s[0]):
+        return None
+    n = vt[-1]
+    if float(n[2]) < 0:
+        n = -n
+    return n
+
+
 def drift_rotation(drift_angle_deg):
     """(cos, sin) of the grid->car-frame rotation at a drift angle: the BEV
     grid is aligned with the travel direction, so the car frame is rotated by
@@ -117,7 +190,7 @@ def bev_rotation_angle(drift, gear=0):
 
 
 def lidar_bev(pc, state, drift, n=BEV_N, range_m=LIDAR_MAX_DIST, rot=None,
-              gear=0):
+              gear=0, in_car_frame=False):
     """Bird's eye view height grid: the car is in the center, the grid spans
     [-range_m, +range_m] around it, values are the highest LiDAR return per
     cell clamped to [0, 1] (0.5 = road level). Returns higher than
@@ -139,15 +212,25 @@ def lidar_bev(pc, state, drift, n=BEV_N, range_m=LIDAR_MAX_DIST, rot=None,
     out = np.full((n, n), np.nan, np.float32)
     if pc.size == 0:
         return out
-    R = rot if rot is not None else car_rotation(state)
-    p = (pc - np.asarray(state["pos"], float)) @ R   # [fwd, left, up]
-    x, y, z = p[:, 0], p[:, 1], p[:, 2]
-    # drop the car's own body returns in the car frame: wide in x/y (covers
-    # the full LiDAR-visible body) but narrow in z (the body height), so the
-    # road and low obstacles just outside the box keep their points
-    in_car = ((np.abs(x) <= CAR_LEN / 2) & (np.abs(y) <= CAR_WID / 2)
-              & (z >= CAR_Z_LO) & (z <= CAR_Z_HI))
-    x, y, z = x[~in_car], y[~in_car], z[~in_car]
+    if in_car_frame:
+        # the points are already in the car frame and the car body is already
+        # removed (rig._remove_road_surface): skip the transform and the
+        # car-body mask
+        x, y, z = pc[:, 0], pc[:, 1], pc[:, 2]
+    else:
+        # the BEV rotation (world-up by default; the rig passes the road
+        # normal, see car_bev_rotation), so body roll does not tilt the
+        # height axis
+        R = rot if rot is not None else car_bev_rotation(state)
+        p = (pc - np.asarray(state["pos"], float)) @ R   # [fwd, left, up]
+        x, y, z = p[:, 0], p[:, 1], p[:, 2]
+        # drop the car's own body returns in the car frame: wide in x/y
+        # (covers the full LiDAR-visible body) but narrow in z (the body
+        # height), so the road and low obstacles just outside the box keep
+        # their points
+        in_car = ((np.abs(x) <= CAR_LEN / 2) & (np.abs(y) <= CAR_WID / 2)
+                  & (z >= CAR_Z_LO) & (z <= CAR_Z_HI))
+        x, y, z = x[~in_car], y[~in_car], z[~in_car]
     if x.size == 0:
         return out
     dx, dy = x * c - y * s, x * s + y * c

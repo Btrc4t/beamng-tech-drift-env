@@ -19,6 +19,21 @@ roads with sampled ``edges`` (left/middle/right cross-sections);
 The world frame is X/Y horizontal, Z up (the State sensor's spawn up is
 ``[0, 0, 1]``).
 
+Route planning defers to the game's own pathfinding: ``plan_route_game`` runs
+the game's ``map.getPointToPointPath`` (the same function the in-game route
+planner and navigation use, with the game's parameters) via a single
+``QueueLuaCommandGE`` round trip and builds a :class:`Route` from the planned
+node positions, so the route follows exactly the road sections the in-game
+navigation would. ``display_route_game`` shows that route in-game with the
+game's own navigation (``core_groundMarkers.setPath``).
+``Navigraph.plan_route`` is kept as a pure in-memory Dijkstra fallback on the
+cached graph (no game round trip); it uses a simpler cost model and node
+snapping, so its routes can differ from the in-game navigation. A
+:class:`Route` carries the graph nodes
+it passes through, its dense 3D centerline, its waypoints (evenly spaced
+targets plus one at every node), its length, and the distance from a world
+position to the nearest waypoint.
+
 All BEVs share one grid convention (matching the LiDAR BEV): row 0 = forward,
 col 0 = the car's left, 1.0 = drivable. Everything here is a function of plain
 data, so it can be unit-tested without launching BeamNG.tech. This is the
@@ -29,12 +44,15 @@ before leaving the drivable road). A beam that starts on a non-drivable cell
 (the car on a road divider) looks past it, up to ``BEAM_SKIP_MAX``, to the
 edge of the road it enters.
 """
+import heapq
+
 import numpy as _numpy
 
 from beamng_tech_env.core.array import USE_CUPY, np, to_cpu, to_gpu
 from beamng_tech_env.core.constants import (
     BEAM_ANGLES, BEAM_SKIP_MAX, BEV_N, LIDAR_MAX_DIST,
-    ON_ROAD_TOL, ROAD_BEV_Z_TOL, ROAD_CENTERLINE_SIGMA, ROAD_SURFACE_TOL,
+    ON_ROAD_TOL, ROAD_BEV_Z_TOL, ROAD_SURFACE_TOL, WAYPOINT_DEBUG_MAX_DIST,
+    WAYPOINT_MERGE_DIST,
 )
 from beamng_tech_env.core.obs import bev_rotation_angle, drift_from_state
 
@@ -79,19 +97,53 @@ if USE_CUPY:
     }
     """
     _RSM_KERNEL = np.RawKernel(_RSM_SRC, "road_surface_dist")
+    # fused CUDA kernel for the road-BEV rasterization (cupy only): one thread
+    # per grid cell takes the min over the samples of the squared gap to the
+    # sample's disk (a cell is drivable when that min is <= 0), so the pass
+    # writes only the (n, n) output (the sample centers/half-widths are read
+    # from L2) instead of the several (n, n, N) temporaries the vectorized
+    # form needs. None when cupy is not used (the vectorized form runs).
+    _RASTER_SRC = r"""
+    extern "C" __global__
+    void road_rasterize(const float* __restrict__ row0,
+                        const float* __restrict__ col0,
+                        const float* __restrict__ hws,
+                        float* __restrict__ out, int N, int n) {
+        int c = blockIdx.x * blockDim.x + threadIdx.x;
+        int r = blockIdx.y * blockDim.y + threadIdx.y;
+        if (r >= n || c >= n) return;
+        float min_gap = 1e30f;
+        for (int i = 0; i < N; i++) {
+            float dr = (float)r - row0[i];
+            float dc = (float)c - col0[i];
+            float gap = dr * dr + dc * dc - hws[i] * hws[i];
+            if (gap < min_gap) min_gap = gap;
+        }
+        out[r * n + c] = (min_gap <= 0.0f) ? 1.0f : 0.0f;
+    }
+    """
+    _RASTER_KERNEL = np.RawKernel(_RASTER_SRC, "road_rasterize")
 else:
     _RSM_KERNEL = None
+    _RASTER_KERNEL = None
 
 
-def car_grid_axes(state, gear=0):
+def car_grid_axes(state, gear=0, drift=None):
     """The world vectors for the road BEV's grid axes (fwd = grid "up",
     left = grid "right"), aligned the same way the LiDAR BEV is (travel
     direction, damped toward the heading below TRAVEL_ALIGN_MIN_KPH, the
-    heading when reversing in gear -1 - see obs.bev_rotation_angle)."""
+    heading when reversing in gear -1 - see obs.bev_rotation_angle).
+
+    ``drift`` (a drift_from_state reading) is passed by the per-step caller
+    (rig._road_bev, which already has one from get_obs) to skip a second
+    drift_from_state - that call does H2D copies of the State vectors and a
+    sync, so recomputing it here would double that cost."""
     dirv = np.asarray(state["dir"], float); dirv /= np.linalg.norm(dirv)
     up = np.asarray(state["up"], float); up /= np.linalg.norm(up)
     left = np.cross(up, dirv); left /= np.linalg.norm(left)
-    theta = np.deg2rad(bev_rotation_angle(drift_from_state(state), gear))
+    if drift is None:
+        drift = drift_from_state(state)
+    theta = np.deg2rad(bev_rotation_angle(drift, gear))
     fwd = np.cos(theta) * dirv + np.sin(theta) * left
     left_grid = np.cross(up, fwd); left_grid /= np.linalg.norm(left_grid)
     return fwd, left_grid
@@ -184,6 +236,11 @@ def road_edge_arrays(road):
     return left, middle, right
 
 
+# the (rows, cols) float32 meshgrid per grid size n, cached: the rasterizer
+# rebuilds it on every call, but it depends only on n
+_RASTER_GRIDS = {}
+
+
 def _rasterize_centerline(mids, hws, pos, n, range_m, fwd, left):
     """Rasterize centerline points (``mids``: (N, 2), ``hws``: (N,) local
     half-widths) onto an (n, n) grid centered on the car. A cell is drivable
@@ -218,13 +275,31 @@ def _rasterize_centerline(mids, hws, pos, n, range_m, fwd, left):
             & (col0 + R >= 0) & (col0 - R < n))
     if not keep.any():
         return np.zeros((n, n), float)
-    row0, col0, hws = row0[keep], col0[keep], hws[keep]
-    # the exact union test as one (n, n, N) pass: a cell is drivable when its
-    # center is within the half-width of any sample (the min over samples of
-    # the squared gap to the sample's disk is <= 0)
-    rows, cols = np.meshgrid(np.arange(n), np.arange(n), indexing="ij")
-    dr = rows.astype(float)[:, :, None] - row0[None, None, :]   # (n, n, N)
-    dc = cols.astype(float)[:, :, None] - col0[None, None, :]   # (n, n, N)
+    row0, col0, hws = (x.astype(np.float32) for x in
+                      (row0[keep], col0[keep], hws[keep]))
+    # the exact union test: a cell is drivable when its center is within the
+    # half-width of any sample (the min over samples of the squared gap to the
+    # sample's disk is <= 0). The fused kernel (cupy) does it with one thread
+    # per cell and no (n, n, N) temporaries (the sample data is read from L2);
+    # the vectorized (n, n, N) pass is the numpy fallback. Both run in float32
+    # (the grid units are small, so the precision loss is far below the cell
+    # size)
+    if _RASTER_KERNEL is not None:
+        # the half-widths in grid units (metres / cell): the kernel compares
+        # the cell's squared grid-unit distance to the sample's disk against
+        # this, so no per-cell scale factor is needed in the kernel
+        out = np.empty((n, n), np.float32)
+        _RASTER_KERNEL(((n + 7) // 8, (n + 7) // 8), (8, 8),
+                       (row0, col0, hws / cell, out, row0.shape[0], n))
+        return out
+    grid = _RASTER_GRIDS.get(n)
+    if grid is None:
+        grid = np.meshgrid(np.arange(n, dtype=np.float32),
+                           np.arange(n, dtype=np.float32), indexing="ij")
+        _RASTER_GRIDS[n] = grid
+    rows, cols = grid
+    dr = rows[:, :, None] - row0[None, None, :]   # (n, n, N)
+    dc = cols[:, :, None] - col0[None, None, :]   # (n, n, N)
     d2 = (dr * dr + dc * dc) * (cell * cell)                    # (n, n, N)
     ok = (d2 - (hws * hws)[None, None, :]).min(axis=2) <= 0.0   # (n, n)
     return ok.astype(float)
@@ -384,15 +459,22 @@ def roadsensor_to_bev(reading, pos, n=BEV_N, range_m=LIDAR_MAX_DIST,
     return _rasterize_centerline(mids, hws, pos, n, range_m, fwd, left)
 
 
-def _sample_segments(a, b, ha, hb, spacing):
+def _sample_segments(a, b, ha, hb, spacing, max_seglen=None):
     """Sample each segment (``a[i]`` -> ``b[i]``, half-width ``ha[i]`` ->
     ``hb[i]``) into a dense centerline + local half-width, ~``spacing`` arc
     length between points (the half-width varies linearly along the segment).
 
     Every segment is sampled at the densest rate needed (the ``max_k`` of the
-    longest segment), so short segments are over-sampled (harmless - the
-    rasterizer is accurate to the sampling spacing, well below the cell size)
-    and no per-segment Python loop or scalar sync is needed.
+    longest input segment), so shorter segments are over-sampled (harmless -
+    the rasterizer is accurate to the sampling spacing, well below the cell
+    size) and no per-segment Python loop is needed.
+
+    ``max_seglen`` (metres) is the longest segment's length; None (the
+    default) computes it from the inputs (one GPU sync). The per-step callers
+    pass None: the global network max would set the sampling density from the
+    longest road in the whole map (a 460 m highway) and over-sample the short
+    nearby segments 10x+ (3690 samples where 360 suffice), and the one sync is
+    far cheaper than that over-sampling.
 
     Returns ``(mids (N, 2), hws (N,))`` over all segments."""
     a = np.asarray(a, float)
@@ -401,8 +483,10 @@ def _sample_segments(a, b, ha, hb, spacing):
     hb = np.asarray(hb, float)
     if a.shape[0] == 0:
         return np.empty((0, 2), float), np.empty(0, float)
-    seglen = np.linalg.norm(b - a, axis=1)                       # (N,)
-    max_k = max(2, int(np.ceil(seglen.max() / spacing)) + 1)
+    if max_seglen is None:
+        seglen = np.linalg.norm(b - a, axis=1)                       # (N,)
+        max_seglen = float(seglen.max())
+    max_k = max(2, int(np.ceil(max_seglen / spacing)) + 1)
     t = np.linspace(0.0, 1.0, max_k)                             # (max_k,)
     mids = a[:, None, :2] + t[None, :, None] \
         * (b[:, None, :2] - a[:, None, :2])                    # (N, max_k, 2)
@@ -525,6 +609,41 @@ class Navigraph:
         # cached packed per-segment data for the road_surface_mask kernel
         # (see _seg_data_all); None until first use
         self._seg_cache = None
+        # the routing graph (the game's pathfinding input, see plan_route): a
+        # CSR adjacency over the graph's nodes, with the per-edge fields
+        # graphpath.getPath uses for its costs (len, oneWay, inNode)
+        node_names = sorted(coords)
+        node_index = {n: i for i, n in enumerate(node_names)}
+        self._route_nodes = node_names
+        self._route_coords = _numpy.array(
+            [coords[n] for n in node_names], float)
+        counts = _numpy.array(
+            [len(graph.get(n, ())) for n in node_names], _numpy.int64)
+        indptr = _numpy.concatenate(
+            ([0], _numpy.cumsum(counts))).astype(_numpy.int64)
+        ecount = int(indptr[-1])
+        indices = _numpy.empty(ecount, _numpy.int64)
+        edge_len = _numpy.empty(ecount, float)
+        edge_oneway = _numpy.empty(ecount, bool)
+        edge_innode = _numpy.empty(ecount, _numpy.int64)
+        cursor = indptr[:-1].copy()
+        for n in node_names:
+            i = node_index[n]
+            for j, e in graph.get(n, {}).items():
+                k = int(cursor[i])
+                cursor[i] = k + 1
+                indices[k] = node_index[j]
+                edge_len[k] = float(e.get("len", 0.0))
+                edge_oneway[k] = bool(e.get("oneWay"))
+                edge_innode[k] = node_index.get(e.get("inNode", n), i)
+        self._route_csr_indptr = indptr
+        self._route_csr_indices = indices
+        self._route_edge_len = edge_len
+        self._route_edge_oneway = edge_oneway
+        self._route_edge_innode = edge_innode
+        # the python-list form of the CSR, built lazily by _dijkstra (list
+        # indexing in the per-edge hot path beats numpy scalar indexing)
+        self._route_lists = None
 
     @staticmethod
     def _segment_normals(a, b, node_normals):
@@ -549,6 +668,42 @@ class Navigraph:
     def num_segments(self):
         """The number of undirected road segments in the network."""
         return int(self.a.shape[0])
+
+    def world_span(self):
+        """The world-coordinate span of the road network as per-axis
+        (min, max) tuples, parsed once from the segment endpoints and
+        cached: the min/max of all endpoints, extended by the network's max
+        half-width so the whole road surface (not just the centerlines)
+        lies inside the span. None when the network is empty."""
+        span = getattr(self, "_world_span", None)
+        if span is None:
+            if self.a.shape[0] == 0:
+                return None
+            a, b, _, _ = self._arrays()
+            lo = to_cpu(np.minimum(a, b).min(axis=0) - self.max_hw)
+            hi = to_cpu(np.maximum(a, b).max(axis=0) + self.max_hw)
+            span = (lo, hi)
+            self._world_span = span
+        return span
+
+    def normalize_world(self, vec, center=True):
+        """Normalize a world vector (x, y, z) to [-1, 1] per axis using the
+        cached world span (world_span): with center (the default, a
+        position) the network's center maps to 0 - (vec - center) /
+        half-span; without (a displacement, e.g. a delta between two
+        positions) the scale only - vec / half-span. Clipped to [-1, 1]
+        (a position off the network, or a displacement longer than the
+        half-span, clamps to the edge). [NaN, NaN, NaN] when the network is
+        empty (no span)."""
+        span = self.world_span()
+        if span is None:
+            return [float("nan")] * 3
+        lo, hi = span
+        vec = to_cpu(_numpy.asarray(vec, float))
+        half = _numpy.maximum((hi - lo) / 2.0, 1e-9)
+        if center:
+            vec = vec - (lo + hi) / 2.0
+        return _numpy.clip(vec / half, -1.0, 1.0).tolist()
 
     def _arrays(self):
         """The segment endpoint/half-width arrays on the active backend (the
@@ -621,7 +776,7 @@ class Navigraph:
         return seg
 
     def to_bev(self, pos, n=BEV_N, range_m=LIDAR_MAX_DIST, fwd=None, left=None,
-               z_tol=ROAD_BEV_Z_TOL, merge_margin=0.0):
+               z_tol=ROAD_BEV_Z_TOL, merge_margin=0.0, sel=None):
         """Rasterize the navigraph segments near the car onto an (n, n) grid.
 
         Same grid convention as ``roads_to_bev`` (row 0 = forward, col 0 = the
@@ -634,13 +789,18 @@ class Navigraph:
         ``merge_margin`` (metres) grows each surface's half-width before
         rasterizing, so surfaces less than ``2 * merge_margin`` apart merge
         into one (the lane dividers fill in); 0.0 (the default) rasterizes the
-        unmerged surfaces."""
+        unmerged surfaces.
+
+        ``sel`` is a precomputed nearby-segment mask (see :meth:`nearby`, the
+        same ``range_m`` / ``z_tol`` as here): the per-step callers share one
+        mask across their queries instead of recomputing it."""
         pos = np.asarray(pos, float)
         fwd = np.ones(3) if fwd is None else np.asarray(fwd, float)
         left = np.array([0.0, 1.0, 0.0]) if left is None else np.asarray(left, float)
         fwd = fwd / np.linalg.norm(fwd)
         left = left / np.linalg.norm(left)
-        sel = self.nearby(pos, range_m, z_tol)
+        if sel is None:
+            sel = self.nearby(pos, range_m, z_tol)
         if not sel.any():
             return np.zeros((n, n), float)
         spacing = range_m / n   # ~one cell between samples
@@ -721,7 +881,7 @@ class Navigraph:
         val = np.clip((dz / span_m + 1.0) * 127.5, 0.0, 255.0)
         return np.where(ok, val, 0.0)
 
-    def road_surface_mask(self, pc, pos, tol=ROAD_SURFACE_TOL):
+    def road_surface_mask(self, pc, pos, tol=ROAD_SURFACE_TOL, sel=None):
         """A boolean mask of the points of ``pc`` (N, 3, world coords) that are
         within ``tol`` of the road surface (the nearby segments' ribbons) - the
         LiDAR returns to drop from the point cloud so the BEV reads the road as
@@ -744,13 +904,19 @@ class Navigraph:
         (the flat unbanked ribbon when the navigraph lacks node normals). The
         mask is True for the points whose minimum distance over the nearby
         segments (see :meth:`nearby`) is <= ``tol``. All-False when the point
-        cloud is empty or no segment is nearby."""
+        cloud is empty or no segment is nearby.
+
+        ``sel`` is a precomputed nearby-segment mask (see :meth:`nearby`, the
+        same LIDAR_MAX_DIST / ROAD_BEV_Z_TOL filter as here): the per-step
+        callers share one mask across their queries instead of recomputing
+        it."""
         pc = np.ascontiguousarray(np.asarray(pc, dtype=np.float32))
         pos = np.asarray(pos, float)
         n = pc.shape[0]
         if n == 0 or self.a.shape[0] == 0:
             return np.zeros(n, bool)
-        sel = self.nearby(pos, LIDAR_MAX_DIST, ROAD_BEV_Z_TOL)
+        if sel is None:
+            sel = self.nearby(pos, LIDAR_MAX_DIST, ROAD_BEV_Z_TOL)
         if not sel.any():
             return np.zeros(n, bool)
         if _RSM_KERNEL is not None:
@@ -804,7 +970,7 @@ class Navigraph:
         dist = np.hypot(np.maximum(np.abs(d_lat) - hw, 0.0), d_perp)  # (N, M)
         return dist.min(axis=1) <= tol
 
-    def is_on_road(self, pos, tol=ON_ROAD_TOL):
+    def is_on_road(self, pos, tol=ON_ROAD_TOL, sel=None):
         """Whether ``pos`` is on the road (a plain bool): True when the car is
         on a street - the horizontal distance from ``pos`` to the nearest
         nearby segment's centerline minus that segment's local half-width is
@@ -820,13 +986,18 @@ class Navigraph:
 
         False when the network is empty or no segment is nearby (off-road).
         Pure in-memory computation (the navigraph is cached), one small sync.
+        ``sel`` is a precomputed nearby-segment mask (see :meth:`nearby`, the
+        same LIDAR_MAX_DIST / ROAD_BEV_Z_TOL filter as here): the per-step
+        callers share one mask across their queries instead of recomputing
+        it.
         TODO: expose as an observation channel ("on_road") - for now it is a
         debug window information point only (see rig.on_road).
         """
         pos = np.asarray(pos, float)
         if self.a.shape[0] == 0:
             return False
-        sel = self.nearby(pos, LIDAR_MAX_DIST, ROAD_BEV_Z_TOL)
+        if sel is None:
+            sel = self.nearby(pos, LIDAR_MAX_DIST, ROAD_BEV_Z_TOL)
         if not sel.any():
             return False
         a, b, ha, hb = self._arrays()
@@ -839,6 +1010,45 @@ class Navigraph:
         d = np.hypot(pos[0] - closest[:, 0], pos[1] - closest[:, 1])  # (M,)
         hw = ha + t * (hb - ha)                                       # (M,)
         return bool((d - hw).min() <= tol)
+
+    def road_normal_at(self, pos, tol=ON_ROAD_TOL, sel=None):
+        """The road surface normal at ``pos`` (the nearest on-road segment's
+        normal, the same segment :meth:`is_on_road` tests), or None when the
+        car is off-road (no segment within ``tol``) or the network is empty.
+
+        The normal is the navigraph's per-segment surface normal (the average
+        of the endpoint node normals, which captures the lateral bank on
+        curves; the flat cross-product normal when the navigraph lacks node
+        normals). It is the BEV's up axis when on-road (see
+        rig.VehicleRig._bev_up), so the BEV's z-axis follows the road's slope
+        and bank (a sloped road reads flat) while staying independent of the
+        car's body roll (the road is fixed, unlike the car's up).
+
+        ``sel`` is a precomputed nearby-segment mask (see :meth:`nearby`, the
+        same LIDAR_MAX_DIST / ROAD_BEV_Z_TOL filter as here): the per-step
+        callers share one mask across their queries instead of recomputing
+        it."""
+        pos = np.asarray(pos, float)
+        if self.a.shape[0] == 0:
+            return None
+        if sel is None:
+            sel = self.nearby(pos, LIDAR_MAX_DIST, ROAD_BEV_Z_TOL)
+        if not sel.any():
+            return None
+        a, b, ha, hb = self._arrays()
+        a, b, ha, hb = a[sel], b[sel], ha[sel], hb[sel]
+        ab = b - a
+        l2 = np.maximum((ab * ab).sum(axis=1), 1e-12)
+        t = np.clip(((pos[None, :2] - a[:, :2]) * ab[:, :2]).sum(axis=1)
+                    / l2, 0.0, 1.0)
+        closest = a[:, :2] + t[:, None] * ab[:, :2]
+        d = np.hypot(pos[0] - closest[:, 0], pos[1] - closest[:, 1])
+        hw = ha + t * (hb - ha)
+        gap = d - hw
+        i = int(np.argmin(gap))
+        if gap[i] > tol:
+            return None
+        return np.asarray(self.normal[sel][i], float)
 
     def surface_outlines(self, pos, fwd, left, n=BEV_N, range_m=LIDAR_MAX_DIST,
                          z_tol=ROAD_BEV_Z_TOL, node_tol=0.5):
@@ -944,18 +1154,140 @@ class Navigraph:
         mask = comp == comp[int(_numpy.argmin(dists))]
         return to_gpu(mask)
 
+    def plan_route(self, start, end, dir_mult=1.0):
+        """Plan a route from world position ``start`` to ``end`` with the
+        game's own pathfinding: Dijkstra on the navigraph graph, the same
+        graph and edge costs the game's AI routes on (see the game's
+        ``graphpath.getPath``), including its one-way direction penalty
+        (``dir_mult``; 1.0 is the game's default, no penalty). The endpoints
+        are snapped to their nearest graph node. Pure in-memory computation
+        on the cached graph (no game round trip). Returns a :class:`Route`,
+        or None when the graph is empty or no path exists."""
+        if self._route_coords.shape[0] == 0:
+            return None
+        path = self._dijkstra(
+            self._nearest_node(start), self._nearest_node(end), dir_mult
+        )
+        if path is None:
+            return None
+        return Route(self, start, path, end)
+
+    def _nearest_node(self, pos):
+        """The index of the graph node nearest world position ``pos`` (3D
+        distance, so a car on an overpass snaps to the overpass, not the
+        road below)."""
+        pos = _numpy.asarray(to_cpu(pos), float)
+        d2 = ((self._route_coords - pos) ** 2).sum(axis=1)
+        return int(_numpy.argmin(d2))
+
+    def _dijkstra(self, s, g, dir_mult):
+        """The game's pathfinding (``graphpath.getPath``) as Dijkstra on the
+        CSR routing graph: the node-index path from ``s`` to ``g``, or None
+        when unreachable. The per-edge cost mirrors the game: ``len``, times
+        ``dir_mult`` when traversing a oneWay edge against its
+        inNode->outNode direction."""
+        if self._route_lists is None:
+            self._route_lists = (
+                self._route_csr_indptr.tolist(),
+                self._route_csr_indices.tolist(),
+                self._route_edge_len.tolist(),
+                self._route_edge_oneway.tolist(),
+                self._route_edge_innode.tolist())
+        indptr, indices, lens, oneway, innode = self._route_lists
+        n = len(indptr) - 1
+        if not (0 <= s <= n and 0 <= g <= n):
+            return None
+        mult = float(dir_mult) if dir_mult else 1.0
+        dist = [float("inf")] * (n + 1)
+        parent = [-1] * (n + 1)
+        done = [False] * (n + 1)
+        dist[s] = 0.0
+        heap = [(0.0, s)]
+        while heap:
+            c, u = heapq.heappop(heap)
+            if done[u]:
+                continue
+            done[u] = True
+            if u == g:
+                break
+            for k in range(indptr[u], indptr[u + 1]):
+                v = indices[k]
+                if done[v]:
+                    continue
+                coeff = mult if (oneway[k] and innode[k] == v) else 1.0
+                nc = c + lens[k] * coeff
+                if nc < dist[v]:
+                    dist[v] = nc
+                    parent[v] = u
+                    heapq.heappush(heap, (nc, v))
+        if not done[g]:
+            return None
+        path = []
+        u = g
+        while u != -1:
+            path.append(u)
+            u = parent[u]
+        path.reverse()
+        return path
+
+    def road_distances(self, start, dir_mult=1.0):
+        """The shortest road distance (metres) from world position ``start``
+        to every graph node, as a (n,) float array (inf where unreachable): a
+        full Dijkstra on the CSR routing graph (no early exit), the same
+        per-edge costs as :meth:`plan_route`. ``start`` is snapped to its
+        nearest node. Used to rank candidate route goals by how far away they
+        are on the network, so the env always plans toward a far waypoint (a
+        short route is unlikely)."""
+        if self._route_coords.shape[0] == 0:
+            return _numpy.empty(0, float)
+        if self._route_lists is None:
+            self._route_lists = (
+                self._route_csr_indptr.tolist(),
+                self._route_csr_indices.tolist(),
+                self._route_edge_len.tolist(),
+                self._route_edge_oneway.tolist(),
+                self._route_edge_innode.tolist())
+        indptr, indices, lens, oneway, innode = self._route_lists
+        n = len(indptr) - 1
+        s = self._nearest_node(start)
+        mult = float(dir_mult) if dir_mult else 1.0
+        dist = [float("inf")] * (n + 1)
+        dist[s] = 0.0
+        heap = [(0.0, s)]
+        while heap:
+            c, u = heapq.heappop(heap)
+            if c > dist[u]:
+                continue
+            for k in range(indptr[u], indptr[u + 1]):
+                v = indices[k]
+                coeff = mult if (oneway[k] and innode[k] == v) else 1.0
+                nc = c + lens[k] * coeff
+                if nc < dist[v]:
+                    dist[v] = nc
+                    heapq.heappush(heap, (nc, v))
+        return _numpy.asarray(dist, float)
+
     def save(self, path):
-        """Persist the network to a compressed .npz (so it is fetched from the
-        game only once, even across processes)."""
+        """Persist the network (segments + routing graph) to a compressed
+        .npz (so it is fetched from the game only once, even across
+        processes)."""
         np.savez_compressed(path, a=self.a, b=self.b,
                             hw_a=self.hw_a, hw_b=self.hw_b,
-                            normal=self.normal)
+                            normal=self.normal,
+                            route_coords=self._route_coords,
+                            route_indptr=self._route_csr_indptr,
+                            route_indices=self._route_csr_indices,
+                            route_len=self._route_edge_len,
+                            route_oneway=self._route_edge_oneway,
+                            route_innode=self._route_edge_innode)
 
     @classmethod
     def load(cls, path):
         """Load a network saved by :meth:`save` (no game needed). A file saved
         before the surface normals were added (no "normal" key) loads with the
-        flat (unbanked) normals as the fallback."""
+        flat (unbanked) normals as the fallback; a file saved before the
+        routing graph was added loads with an empty one (plan_route returns
+        None)."""
         with np.load(path) as z:
             nav = cls.__new__(cls)
             nav.a = z["a"]
@@ -969,7 +1301,302 @@ class Navigraph:
             except KeyError:  # a file saved before the normals were added
                 nav.normal = _flat_normals(nav.a, nav.b)
             nav._seg_cache = None
+            try:
+                # the routing graph stays on the CPU (plan_route runs Dijkstra
+                # in plain python; np.load returns GPU arrays under cupy)
+                nav._route_coords = to_cpu(z["route_coords"])
+                nav._route_csr_indptr = to_cpu(z["route_indptr"])
+                nav._route_csr_indices = to_cpu(z["route_indices"])
+                nav._route_edge_len = to_cpu(z["route_len"])
+                nav._route_edge_oneway = to_cpu(z["route_oneway"])
+                nav._route_edge_innode = to_cpu(z["route_innode"])
+            except KeyError:  # saved before the routing graph was added
+                nav._route_coords = _numpy.empty((0, 3), float)
+                nav._route_csr_indptr = _numpy.empty(0, _numpy.int64)
+                nav._route_csr_indices = _numpy.empty(0, _numpy.int64)
+                nav._route_edge_len = _numpy.empty(0, float)
+                nav._route_edge_oneway = _numpy.empty(0, bool)
+                nav._route_edge_innode = _numpy.empty(0, _numpy.int64)
+            nav._route_nodes = [str(i) for i in range(
+                nav._route_coords.shape[0])]
+            nav._route_lists = None
             return nav
+
+
+class Route:
+    """A route planned by :meth:`Navigraph.plan_route` (the game's own
+    pathfinding): the graph nodes it passes through, its dense 3D centerline
+    (the node polyline resampled every metre, connected to the actual start
+    and goal positions so it starts at the car and ends at the goal), its
+    waypoints (targets evenly spaced along the route plus one at every node,
+    the route start and end always included), its length, and the distance
+    from a world position to the nearest waypoint. The waypoints double as
+    gates: update_gates marks each one green when the car's progress along
+    the route passes it toward the goal, red when it passes it the other
+    way. Everything is precomputed at planning time, so the rig's live
+    queries (centerline / waypoints / distance) are pure in-memory array
+    math."""
+
+    def __init__(self, nav, start, node_path, end):
+        self.node_path = list(node_path)
+        pts = _numpy.asarray(nav._route_coords[self.node_path], float)
+        self._init_from_points(nav, start, pts, end)
+
+    @classmethod
+    def from_points(cls, nav, start, points, end):
+        """Build a route from a dense list of 3D points (the game's planned
+        node positions, in order) instead of navigraph node indices: the
+        points are the route's node polyline (see _init_from_points). Used by
+        plan_route_game, which defers the pathfinding to the game, so the
+        route follows exactly the road sections the in-game navigation
+        would."""
+        self = cls.__new__(cls)
+        self.node_path = []
+        self._init_from_points(nav, start, _numpy.asarray(points, float), end)
+        return self
+
+    def _init_from_points(self, nav, start, pts, end):
+        self._nav = nav
+        # connect the actual endpoints to the first/last node, so the
+        # centerline starts at the car (on the road it is on) and ends at
+        # the goal, not at the nearest nodes (which can be far away)
+        start = _numpy.asarray(start, float)
+        end = _numpy.asarray(end, float)
+        if pts.shape[0] > 0:
+            if _numpy.linalg.norm(pts[0] - start) > 0.5:
+                pts = _numpy.vstack((start, pts))
+            if _numpy.linalg.norm(pts[-1] - end) > 0.5:
+                pts = _numpy.vstack((pts, end))
+        else:
+            pts = _numpy.vstack((start, end))
+        self._pts = pts
+        if pts.shape[0] > 1:
+            seg = _numpy.linalg.norm(_numpy.diff(pts, axis=0), axis=1)
+        else:
+            seg = _numpy.empty(0)
+        self._cum = _numpy.concatenate(([0.0], _numpy.cumsum(seg)))
+        self.length = float(self._cum[-1])
+        self._centerline, _ = self._resample(1.0)
+        self._waypoints, self._gate_s = self._resample(10.0,
+                                                       self._cum.tolist())
+        self._waypoints, self._gate_s = self._merge_close(self._waypoints,
+                                                          self._gate_s)
+        # the gate state per waypoint: 0 = not crossed yet, 1 = crossed
+        # toward the goal (green), -1 = crossed away from it (red); the last
+        # crossing wins (see update_gates)
+        self._gate_state = _numpy.zeros(self._waypoints.shape[0], _numpy.int8)
+        self._last_s = None
+        # cache the last progress query (position -> arc length): the step loop
+        # asks for the progress several times with the same position (route
+        # progress, the debug window's waypoints and attack angle), so caching it
+        # avoids re-running the O(N) projection
+        self._progress_pos = None
+        self._progress_val = 0.0
+
+    def _resample(self, spacing, extra=()):
+        """Points on the route polyline at arc-lengths 0, spacing,
+        2*spacing, ... up to the end, plus the ``extra`` arc-lengths (the
+        node boundaries); the route start and end are always included.
+        Returns the (N, 3) points and their arc-lengths."""
+        pts = self._pts
+        cum = self._cum
+        total = float(cum[-1])
+        targets = _numpy.unique(_numpy.concatenate((
+            _numpy.arange(0.0, total + 1e-9, spacing),
+            _numpy.asarray(list(extra) + [total], float))))
+        if pts.shape[0] == 1:
+            return _numpy.tile(pts, (targets.shape[0], 1)), targets
+        out = _numpy.empty((targets.shape[0], 3), float)
+        j = 0
+        for i, t in enumerate(targets):
+            t = min(max(float(t), 0.0), total)
+            while j < pts.shape[0] - 2 and cum[j + 1] < t:
+                j += 1
+            span = cum[j + 1] - cum[j]
+            f = 0.0 if span <= 1e-12 else (t - cum[j]) / span
+            out[i] = pts[j] + f * (pts[j + 1] - pts[j])
+        return out, targets
+
+    @staticmethod
+    def _merge_close(points, gate_s):
+        """Merge consecutive waypoints (already sorted by arc length) closer
+        than WAYPOINT_MERGE_DIST at their midpoint (mean arc length): a graph
+        node boundary can land within a couple of metres of a 10 m grid
+        target, and two nearly coincident gates are a degenerate target (and
+        a degenerate spawn orientation). The merge is transitive: a merged
+        point is re-checked against its successor."""
+        pts = [to_cpu(p).astype(float).tolist() for p in points]
+        s = [float(x) for x in to_cpu(gate_s)]
+        i = 1
+        while i < len(pts):
+            d = float(_numpy.linalg.norm(_numpy.asarray(pts[i])
+                                         - _numpy.asarray(pts[i - 1])))
+            if d < WAYPOINT_MERGE_DIST:
+                pts[i - 1] = [(a + b) / 2.0
+                              for a, b in zip(pts[i - 1], pts[i])]
+                s[i - 1] = (s[i - 1] + s[i]) / 2.0
+                del pts[i], s[i]
+                # keep i: re-check the merged point against its successor
+            else:
+                i += 1
+        return _numpy.asarray(pts, float), _numpy.asarray(s, float)
+
+    def progress(self, pos):
+        """The arc length (metres) along the route of the point on the route
+        polyline nearest world position ``pos``: 0 at the start, self.length
+        at the end. Feeds update_gates (the gate crossing detection). The
+        result is cached per position: the step loop queries it several times
+        with the same position (route progress, the debug window's waypoints
+        and attack angle), so a repeat query returns the cached value."""
+        pos = _numpy.asarray(to_cpu(pos), float)
+        pts = self._pts
+        if pts.shape[0] < 2:
+            return 0.0
+        if self._progress_pos is not None \
+                and _numpy.array_equal(pos, self._progress_pos):
+            return self._progress_val
+        d = pts[1:] - pts[:-1]
+        dd = (d * d).sum(axis=1)
+        dd = _numpy.where(dd <= 1e-12, 1e-12, dd)
+        t = _numpy.clip(((pos - pts[:-1]) * d).sum(axis=1) / dd, 0.0, 1.0)
+        closest = pts[:-1] + t[:, None] * d
+        i = int(_numpy.argmin(((closest - pos) ** 2).sum(axis=1)))
+        s = float(self._cum[i] + t[i] * (self._cum[i + 1] - self._cum[i]))
+        self._progress_pos = pos
+        self._progress_val = s
+        return s
+
+    def tangent(self, pos):
+        """The unit direction (3D) of the route at the point nearest world
+        position ``pos``: the direction of the route segment containing the
+        car's progress (progress). Feeds the attack angle (the signed angle
+        between the car's heading and this, see
+        VehicleRig.route_attack_angle): 0 when aligned, ±180 when facing back
+        from the route direction. None when the route has fewer than two
+        points or the segment is degenerate."""
+        pts = self._pts
+        if pts.shape[0] < 2:
+            return None
+        s = self.progress(pos)
+        cum = self._cum
+        i = int(_numpy.searchsorted(cum, s, side="right")) - 1
+        i = min(max(i, 0), pts.shape[0] - 2)
+        d = pts[i + 1] - pts[i]
+        n = float(_numpy.linalg.norm(d))
+        if n < 1e-9:
+            return None
+        return d / n
+
+    def update_gates(self, pos):
+        """Update the gate states (gate_states) from the car's world position
+        ``pos``: a gate turns green (1) when the car's progress along the
+        route (progress) passes it toward the goal, red (-1) when it passes
+        it the other way; the last crossing wins. The first call only
+        records the progress (nothing is marked)."""
+        s = self.progress(pos)
+        if self._last_s is not None:
+            if s > self._last_s:
+                crossed = (self._gate_s > self._last_s) & (self._gate_s <= s)
+                self._gate_state[crossed] = 1
+            elif s < self._last_s:
+                crossed = (self._gate_s > s) & (self._gate_s
+                                                <= self._last_s)
+                self._gate_state[crossed] = -1
+        self._last_s = s
+
+    def active_gates(self, pos, max_dist=WAYPOINT_DEBUG_MAX_DIST):
+        """A boolean (M,) mask of the gates the debug window should show:
+        the next gates ahead of the car (arc length past its progress),
+        within ``max_dist`` metres of route distance, that are not yet
+        cleared (gate state 0). The cleared gates (already passed) and the
+        far gates (beyond max_dist) are dropped, so the window draws the near
+        future of the route, not the whole thing. The progress is reused from
+        the last update_gates call (route_waypoints calls it first); it is
+        computed from ``pos`` when unavailable."""
+        s = self._last_s
+        if s is None:
+            s = self.progress(pos)
+        gate_s = self._gate_s
+        ahead = gate_s > s
+        within = (gate_s - s) <= max_dist
+        uncleared = self._gate_state == 0
+        return ahead & within & uncleared
+
+    @property
+    def centerline(self):
+        """The route's dense 3D centerline as a (N, 3) world-coordinate array
+        (resampled every metre, starting at the car's position and ending at
+        the goal's)."""
+        return self._centerline
+
+    @property
+    def waypoints(self):
+        """The route's waypoints (gates) as a (M, 3) world-coordinate array:
+        a target every 10 m plus one at every graph node (the start and end
+        always included)."""
+        return self._waypoints
+
+    @property
+    def gate_states(self):
+        """The gate state per waypoint as an (M,) int8 array: 0 = not crossed
+        yet, 1 = crossed toward the goal (green), -1 = crossed away from it
+        (red)."""
+        return self._gate_state
+
+    def next_waypoint(self, pos):
+        """The waypoint nearest world position ``pos`` and the distance
+        (metres) from ``pos`` to it, as a dict {"index", "waypoint",
+        "distance"}; None when the route has no waypoints."""
+        wps = self._waypoints
+        if wps.shape[0] == 0:
+            return None
+        pos = _numpy.asarray(to_cpu(pos), float)
+        d = _numpy.linalg.norm(wps - pos, axis=1)
+        i = int(_numpy.argmin(d))
+        return {"index": i, "waypoint": wps[i].tolist(),
+                "distance": float(d[i])}
+
+    def next_waypoint_index(self, pos):
+        """The 0-based index of the first waypoint (gate) ahead of the car's
+        route progress (progress): the first gate whose arc length is past
+        the car's position along the route. None when the route has no
+        waypoints or the car is at/past the route end (no gates ahead).
+        Unlike next_waypoint (the nearest gate by distance), this is the
+        gate the car reaches next while following the route: it anchors the
+        route lookahead (VehicleRig.route_turn_windows)."""
+        s = self.progress(pos)
+        ahead = _numpy.nonzero(self._gate_s > s)[0]
+        if ahead.shape[0] == 0:
+            return None
+        return int(ahead[0])
+
+    def tail(self, waypoint_index):
+        """A new route starting at waypoint ``waypoint_index`` (0-based):
+        the leading segment (the first ``waypoint_index`` waypoints) is
+        dropped and the remaining tail is rebuilt as a standalone route -
+        its start is the cut waypoint, and its progress, centerline and
+        gates restart there (the dropped segment counts as already
+        passed). Used by the env to skip the route's initial "align with
+        the road" segment, which the game's pathfinding can plan backwards
+        from the spawn (see ROUTE_SKIP_WAYPOINTS). None when the index is
+        out of range or the cut is at the route end (no tail)."""
+        if not 0 <= waypoint_index < self._waypoints.shape[0]:
+            return None
+        s = float(self._gate_s[waypoint_index])
+        cum = self._cum
+        if s >= float(cum[-1]) - 1e-6:
+            return None
+        pts = self._pts
+        i = int(_numpy.searchsorted(cum, s, side="right")) - 1
+        i = min(max(i, 0), pts.shape[0] - 2)
+        span = cum[i + 1] - cum[i]
+        f = 0.0 if span <= 1e-12 else (s - cum[i]) / span
+        cut = pts[i] + f * (pts[i + 1] - pts[i])
+        tail_pts = _numpy.vstack((cut, pts[i + 1:]))
+        if tail_pts.shape[0] < 2:
+            return None
+        return Route.from_points(self._nav, tail_pts[0], tail_pts,
+                                 tail_pts[-1])
 
 
 # the full navigraph, fetched once per (key) and kept in memory: the fetch is
@@ -978,16 +1605,90 @@ class Navigraph:
 _NAVIGRAPH_CACHE = {}
 
 
-def get_navigraph(bng, key="default"):
+def get_navigraph(bng, key="default", refresh=False):
     """The full navigraph (see :class:`Navigraph`), fetched once per ``key``
     and cached in memory. ``key`` distinguishes different networks (e.g. the
-    level name); the same key reuses the cached fetch. A disk cache can be
-    layered on with ``Navigraph.save`` / ``Navigraph.load``."""
+    level name); the same key reuses the cached fetch. ``refresh`` forces a
+    refetch from the game (the cache entry is replaced), for a retry after a
+    failed fetch or a stale graph. A disk cache can be layered on with
+    ``Navigraph.save`` / ``Navigraph.load``."""
     nav = _NAVIGRAPH_CACHE.get(key)
-    if nav is None:
+    if nav is None or refresh:
         nav = Navigraph.from_beamng(bng)
         _NAVIGRAPH_CACHE[key] = nav
     return nav
+
+
+# The game's in-game route planner parameters (see the game's
+# core_groundMarkers.setPath / routePlanner and map.getPointToPointPath): a
+# one-way direction penalty of 1e3 and a height bias of 4. Using the same
+# parameters keeps the env's routes identical to the in-game navigation.
+GAME_DIR_MULT = 1e3
+GAME_WZ = 4
+
+
+def plan_route_game(bng, nav, start, end):
+    """Plan a route from world position ``start`` to ``end`` with the game's
+    own pathfinding: a single ``QueueLuaCommandGE`` round trip runs the
+    game's ``map.getPointToPointPath`` (the same function the in-game route
+    planner and navigation use, with the game's parameters - see
+    GAME_DIR_MULT / GAME_WZ) and returns the planned node positions. The
+    route is built from those positions (Route.from_points), so it follows
+    exactly the road sections the in-game navigation would (unlike
+    Navigraph.plan_route's own Dijkstra, which uses a simpler cost model and
+    node snapping and can combine road sections with different headings).
+    Returns a :class:`Route`, or None when the game finds no path."""
+    from beamngpy.connection.comm_base import CommBase
+    sx, sy, sz = (float(c) for c in to_cpu(start))
+    ex, ey, ez = (float(c) for c in to_cpu(end))
+    chunk = (
+        "local p = map.getPointToPointPath("
+        f"vec3({sx}, {sy}, {sz}), vec3({ex}, {ey}, {ez}), "
+        f"nil, {GAME_DIR_MULT}, nil, nil, nil, {GAME_WZ})\n"
+        "if not p or #p == 0 then return '' end\n"
+        "local nodes = map.getMap().nodes\n"
+        "local out = {}\n"
+        "for _, n in ipairs(p) do\n"
+        "  if nodes[n] then\n"
+        "    local q = nodes[n].pos\n"
+        "    table.insert(out, string.format('%.6f,%.6f,%.6f',\n"
+        "      q.x, q.y, q.z))\n"
+        "  end\n"
+        "end\n"
+        "return table.concat(out, ';')\n"
+    )
+    resp = CommBase._send_recv(
+        bng.connection, "QueueLuaCommandGE", chunk=chunk, resp=True)
+    text = resp.get("resp", "")
+    if not text:
+        return None
+    pts = [tuple(float(v) for v in part.split(","))
+           for part in text.split(";") if part]
+    if len(pts) < 2:
+        return None
+    return Route.from_points(nav, start, pts, end)
+
+
+def display_route_game(bng, goal):
+    """Show the route to world position ``goal`` in-game using the game's own
+    navigation (``core_groundMarkers.setPath``): it plans from the player
+    vehicle's current position (the env's spawn) with the game's parameters
+    and renders the route as in-world ground decals that track the vehicle
+    (shortening as it progresses, recalculating when it deviates). A single
+    ``QueueLuaCommandGE`` round trip; best-effort - a failure only means no
+    in-game display, the env's own route is unaffected."""
+    from beamngpy.connection.comm_base import CommBase
+    gx, gy, gz = (float(c) for c in to_cpu(goal))
+    chunk = (
+        "if not core_groundMarkers then\n"
+        "  extensions.load('core_groundMarkers')\n"
+        "end\n"
+        f"core_groundMarkers.setPath({{vec3({gx}, {gy}, {gz})}}, "
+        f"{{dirMult = {GAME_DIR_MULT}}})\n"
+        "return true\n"
+    )
+    CommBase._send_recv(
+        bng.connection, "QueueLuaCommandGE", chunk=chunk, resp=True)
 
 
 def _beam_table(n, range_m, angles):
@@ -1047,174 +1748,3 @@ def road_bev_to_beams(grid, angles=BEAM_ANGLES, n=BEV_N, range_m=LIDAR_MAX_DIST,
                     np.where(any_after, radii[first_after], range_m),
                     0.0)
     return to_cpu((dist / range_m).astype(np.float32))
-
-
-def road_centerline(mask, n=BEV_N, range_m=LIDAR_MAX_DIST,
-                    sigma_m=ROAD_CENTERLINE_SIGMA):
-    """The centerline of a merged road mask, via a Gaussian blur.
-
-    The mask is blurred and the centerline is tracked as a continuous path from
-    the car (the grid center): at each row it is the center of mass of the road
-    blob closest to the previous point. On a single road this is the road's
-    middle (center of mass, not an edge - the blurred top is flat on wide
-    roads, where an argmax would pick an edge). Where the road diverges into
-    several branches (a Y fork) a row has several blobs; the path follows the
-    branch that continues it - the surface the car is closest to - instead of
-    the gap between the branches. The merge margin (ROAD_MERGE_MARGIN) keeps
-    close branches connected through the split, so the path stays continuous
-    there and only branches once the surfaces actually separate.
-
-    ``mask`` is a (n, n) road mask (1.0 = drivable, the BEV grid convention:
-    row 0 = forward, col 0 = left). Returns ``(centerline, dist)``:
-    - ``centerline``: a (K, 2) float array of grid (row, col) points, one per
-      row where the road is present (for drawing on the BEV panel); empty when
-      the mask has no road.
-    - ``dist``: the distance from the grid center (the car) to the nearest
-      centerline point, in metres (NaN when the mask has no road).
-    """
-    from scipy.ndimage import gaussian_filter
-    # The per-row tracking loop syncs on every iteration, so it runs on the CPU
-    # (numpy): the (n, n) mask is small, so the GPU transfer is not worth it.
-    mask_c = _numpy.asarray(to_cpu(mask), float)
-    if not (mask_c > 0.5).any():
-        return np.empty((0, 2), float), float("nan")
-    cell = 2.0 * range_m / n
-    blurred = gaussian_filter(mask_c, sigma=sigma_m / cell)
-    on = mask_c > 0.5
-
-    def row_centers(r):
-        """The column center of mass (weighted by the blurred mask) of each
-        road blob - a contiguous run of drivable cells - in row r."""
-        row_on = on[r]
-        if not row_on.any():
-            return []
-        centers = []
-        lo = 0
-        while lo < n:
-            if not row_on[lo]:
-                lo += 1
-                continue
-            hi = lo
-            while hi + 1 < n and row_on[hi + 1]:
-                hi += 1
-            w = blurred[r, lo:hi + 1]
-            cols = _numpy.arange(lo, hi + 1)
-            centers.append(float((w * cols).sum() / _numpy.maximum(w.sum(), 1e-9)))
-            lo = hi + 1
-        return centers
-
-    # track the path from the car (row n//2, the grid center) outward, both
-    # directions; at each row pick the blob center closest to the current point
-    # (continuity), so a fork follows the branch the car is on, not the gap
-    c0 = n // 2
-    path = _numpy.full(n, _numpy.nan)
-    start = row_centers(c0)
-    path[c0] = min(start, key=lambda c: abs(c - c0)) if start else float(c0)
-    for r in range(c0 - 1, -1, -1):
-        centers = row_centers(r)
-        if centers:
-            path[r] = min(centers, key=lambda c: abs(c - path[r + 1]))
-    for r in range(c0 + 1, n):
-        centers = row_centers(r)
-        if centers:
-            path[r] = min(centers, key=lambda c: abs(c - path[r - 1]))
-
-    rows = _numpy.flatnonzero(on.any(axis=1) & ~_numpy.isnan(path))
-    if rows.size == 0:
-        return np.empty((0, 2), float), float("nan")
-    centerline = to_gpu(_numpy.stack([rows.astype(float), path[rows]], axis=1))
-    c = 0.5 * n
-    dist = float(_numpy.hypot(rows - c, path[rows] - c).min() * cell)
-    return centerline, dist
-
-
-def road_centerline_segments(nav, pos, fwd, left, n=BEV_N,
-                             range_m=LIDAR_MAX_DIST, z_tol=ROAD_BEV_Z_TOL,
-                             node_tol=0.5, smooth=5):
-    """The centerline from the segment centerlines of the road surface the car
-    is closest to.
-
-    Unlike :func:`road_centerline` (the blurred merged-mask center of mass),
-    this is derived from the *actual navigraph geometry*: the closest surface's
-    segments (:meth:`Navigraph._closest_surface_mask`) are sampled into a dense
-    centerline, and one point per row is tracked from the car outward (the
-    point closest to the previous one, so a fork follows the branch the car is
-    on). It is far smoother than the mask center of mass - which wobbles when
-    the road is two close parallel surfaces that intermittently merge/split in
-    the rasterized mask - and it is pinned to the surface the car is on rather
-    than the middle of a merged multi-surface road.
-
-    ``smooth`` (a moving-average window in rows; 0 disables) attenuates the
-    residual sampling jitter (the per-row point is the nearest dense sample,
-    up to half a cell off the true centerline).
-
-    ``nav`` is a :class:`Navigraph`, ``pos`` the car position, ``fwd``/``left``
-    the grid axes (see :func:`car_grid_axes`). Returns ``(centerline, dist)``
-    like :func:`road_centerline` (empty / NaN when no segment is nearby)."""
-    # The per-row tracking is sequential (each row depends on the previous
-    # reference), so it runs on the CPU (numpy): a per-row GPU pass would sync
-    # on every iteration. The (possibly cupy) inputs and the nearby segment
-    # rows are moved to the CPU once at the boundary.
-    pos_c = _numpy.asarray(to_cpu(pos), float)
-    fwd_c = _numpy.asarray(to_cpu(fwd), float)
-    left_c = _numpy.asarray(to_cpu(left), float)
-    sel = nav.nearby(pos, range_m, z_tol)
-    if not sel.any():
-        return _numpy.empty((0, 2), float), float("nan")
-    idx = np.flatnonzero(sel)
-    active = nav._closest_surface_mask(pos, idx, node_tol)
-    aidx = to_cpu(idx[active])
-    # dense centerline samples of the closest surface's segments (the
-    # sampling runs on the active backend; only the small result is pulled
-    # to the CPU for the sequential tracking below)
-    spacing = range_m / n
-    a, b, ha, hb = nav._arrays()
-    mids, _ = _sample_segments(a[aidx], b[aidx], ha[aidx], hb[aidx], spacing)
-    mids = to_cpu(mids)
-    cell = 2.0 * range_m / n
-    d = mids - pos_c[:2]
-    row0 = (range_m - d @ fwd_c[:2]) / cell
-    col0 = (range_m - d @ left_c[:2]) / cell
-    ok = (row0 >= 0) & (row0 < n) & (col0 >= 0) & (col0 < n)
-    row0, col0 = row0[ok], col0[ok]
-    if row0.size == 0:
-        return _numpy.empty((0, 2), float), float("nan")
-
-    # track one point per row from the car (row n//2) outward; a running
-    # reference survives rows the centerline does not cross
-    c0 = n // 2
-    path = _numpy.full(n, _numpy.nan)
-    ref = float(col0[int(_numpy.argmin(_numpy.hypot(row0 - c0, col0 - c0)))])
-    path[c0] = ref
-    for r in range(c0 - 1, -1, -1):
-        m = _numpy.abs(row0 - r) <= 0.5
-        if m.any():
-            ref = float(min(col0[m], key=lambda c: abs(c - ref)))
-            path[r] = ref
-    ref = float(path[c0])
-    for r in range(c0 + 1, n):
-        m = _numpy.abs(row0 - r) <= 0.5
-        if m.any():
-            ref = float(min(col0[m], key=lambda c: abs(c - ref)))
-            path[r] = ref
-    rows = _numpy.flatnonzero(~_numpy.isnan(path))
-    if rows.size == 0:
-        return _numpy.empty((0, 2), float), float("nan")
-
-    if smooth and smooth > 1:
-        # fill the rows the centerline does not cross (so the average does not
-        # propagate NaN) and attenuate the residual sampling jitter
-        valid = ~_numpy.isnan(path)
-        gaps = _numpy.flatnonzero(~valid)
-        if gaps.size:
-            v = _numpy.flatnonzero(valid)
-            path = path.copy()
-            path[gaps] = _numpy.interp(gaps, v, path[v])
-        k = _numpy.ones(smooth) / smooth
-        path = _numpy.convolve(_numpy.pad(path, smooth // 2, mode="edge"), k,
-                               mode="valid")[: n]
-
-    centerline = _numpy.stack([rows.astype(float), path[rows]], axis=1)
-    c = 0.5 * n
-    dist = float(_numpy.hypot(rows - c, path[rows] - c).min() * cell)
-    return centerline, dist

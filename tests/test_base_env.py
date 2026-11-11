@@ -7,6 +7,7 @@ invalidates the saved spawn point - runs without launching BeamNG.drive.
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from beamng_tech_env.core.constants import (
     BEV_N,
@@ -104,5 +105,494 @@ def test_spawn_damage_counter_resets_on_finish_reset():
                                                    np.uint8)}
         env._finish_reset()
         assert env._steps_since_reset == 0
+    finally:
+        env.close()
+
+
+def test_checkpoint_saved_unflipped():
+    """The checkpoint stores the pose as-is: the reset re-orients it to face
+    the second route waypoint (the route is only known at reset time, see
+    BeamNGTechEnv._orient_to_route)."""
+    env = BeamNGBaseEnv()
+    try:
+        env.ego = _fake_ego()
+        env._checkpoint = None
+        env._update_reward_state()
+        assert env._checkpoint is not None
+        pos, quat = env._checkpoint
+        assert pos == tuple(env.ego.state["pos"])
+        assert quat == tuple(env.ego.state["rotation"])
+    finally:
+        env.close()
+
+
+def test_orient_to_route_faces_second_waypoint():
+    """A spawn is re-oriented to face the second route waypoint (the car
+    sits on the first route waypoint - the route starts at the spawn - and
+    faces the second one): the returned quaternion is in the add_vehicle
+    convention (rows [left, back, up], forward = -row 1), so its forward
+    axis (rpl.quat_to_axes) points at the second waypoint, whatever the
+    spawn's own orientation was. A missing route or a route with fewer than
+    two waypoints keeps the pose as-is."""
+    from beamng_tech_env.core.roads import Navigraph, Route
+    from beamng_tech_env.core.rpl import quat_to_axes
+    from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
+    from test_roads import _navigraph_data
+
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
+        ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
+    route = nav.plan_route((10, 0, 0), (100, 90, 0))
+    s = 0.5 ** 0.5
+    pose_a = (0.0, 0.0, -s, s)
+    pose_b = (0.0, 0.0, s, s)
+    env = BeamNGTechEnv()
+    try:
+        env.rig.set_route(route)
+        to_gate = (np.asarray(route.waypoints[1])
+                   - np.asarray(route.waypoints[0]))
+        to_gate /= np.linalg.norm(to_gate)
+        # the route runs back to node A first, so the second waypoint is at
+        # (0, 0, 0) (-X from the spawn)
+        assert np.allclose(to_gate, [-1.0, 0.0, 0.0], atol=1e-6)
+        for pose in (pose_a, pose_b):
+            q = env._orient_to_route((10, 0, 0), pose)
+            assert q != pose
+            fwd, _, _ = quat_to_axes(q)
+            assert np.allclose(fwd, to_gate, atol=1e-6)
+        # no route: nothing to face, the pose is kept as-is
+        env.rig.set_route(None)
+        assert env._orient_to_route((10, 0, 0), pose_b) == pose_b
+        # a route with a single waypoint (start == end == node) is
+        # degenerate too: the pose is kept as-is
+        a = nav._route_nodes.index("A")
+        env.rig.set_route(Route(nav, (0, 0, 0), [a], (0, 0, 0)))
+        assert env._orient_to_route((0, 0, 0), pose_b) == pose_b
+    finally:
+        env.close()
+
+
+def _long_route():
+    """A 1 km straight route (10 x 100 m segments) with > 31 waypoints:
+    long enough for the route start skip (ROUTE_SKIP_WAYPOINTS). The start
+    and end are at graph nodes, so the route has no leading "align with the
+    road" segment (no sharp turn) and the skip runs to the cap."""
+    from beamng_tech_env.core.roads import Navigraph
+    from test_roads import _navigraph_data
+    segs = [((100.0 * i, 0.0, 0.0), (100.0 * (i + 1), 0.0, 0.0), 3.5,
+             f"N{i}", f"N{i + 1}") for i in range(10)]
+    nav = Navigraph(_navigraph_data(segs))
+    return nav.plan_route((0.0, 0.0, 0.0), (1000.0, 0.0, 0.0))
+
+
+def test_apply_route_skip_moves_spawn_past_leading_segment():
+    """_apply_route_skip walks the route forward and treats the leading
+    waypoints as already passed up to the first sharp turn (or the
+    ROUTE_SKIP_WAYPOINTS cap for a straight route): the rig's route is
+    replaced by the tail (its progress restarts at the cut) and the spawn
+    moves to the cut waypoint; the re-orientation then faces the next one.
+    A missing route or a route too short to skip is kept whole."""
+    from beamng_tech_env.core.constants import ROUTE_SKIP_WAYPOINTS
+    from beamng_tech_env.core.roads import Route
+    from beamng_tech_env.core.rpl import quat_to_axes
+    from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
+
+    route = _long_route()
+    env = BeamNGTechEnv()
+    try:
+        # no route: the spawn is unchanged
+        assert env._apply_route_skip((10.0, 0.0, 0.0)) == \
+            ((10.0, 0.0, 0.0), False)
+        env.rig.set_route(route)
+        spawn, skipped = env._apply_route_skip((10.0, 0.0, 0.0))
+        assert skipped
+        # a straight route has no sharp turn: it skips the cap
+        assert np.allclose(spawn, route.waypoints[ROUTE_SKIP_WAYPOINTS],
+                           atol=1e-6)
+        tail = env.rig.route
+        assert tail is not route
+        assert np.allclose(tail.waypoints[0], spawn, atol=1e-6)
+        # the re-orientation faces the next waypoint
+        q = env._orient_to_route(spawn, (0.0, 0.0, 0.0, 1.0))
+        fwd, _, _ = quat_to_axes(q)
+        to_next = np.asarray(tail.waypoints[1]) - np.asarray(tail.waypoints[0])
+        to_next /= np.linalg.norm(to_next)
+        assert np.allclose(fwd, to_next, atol=1e-6)
+        # a route with fewer than three waypoints is too short to skip
+        nav = route._nav
+        a = nav._route_nodes.index("N0")
+        env.rig.set_route(Route(nav, (0.0, 0.0, 0.0), [a], (0.0, 0.0, 0.0)))
+        assert env._apply_route_skip((0.0, 0.0, 0.0)) == \
+            ((0.0, 0.0, 0.0), False)
+    finally:
+        env.close()
+
+
+def test_apply_route_skip_stops_at_sharp_turn():
+    """_apply_route_skip stops at the first sharp turn (the differential
+    waypoint angle over 90 deg), not the ROUTE_SKIP_WAYPOINTS cap: a route
+    that starts backwards (a U-turn) is cut at the turn, so the car spawns
+    facing the goal instead of 29 waypoints in."""
+    from beamng_tech_env.core.roads import Route
+    from beamng_tech_env.core.rpl import quat_to_axes
+    from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
+
+    env = BeamNGTechEnv()
+    try:
+        # a route that runs 30 m backwards (-X), then turns 135 deg toward
+        # the goal: the sharp turn is at (-30, 0, 0), well before the cap
+        pts = [(0.0, 0.0, 0.0), (-30.0, 0.0, 0.0), (-20.0, 10.0, 0.0)]
+        route = Route.from_points(None, pts[0], pts, pts[-1])
+        env.rig.set_route(route)
+        spawn, skipped = env._apply_route_skip(pts[0])
+        assert skipped
+        # the cut is at the sharp turn (-30, 0, 0), not the cap
+        assert np.allclose(spawn, (-30.0, 0.0, 0.0), atol=1e-6)
+        # the re-orientation faces the next waypoint (toward the goal)
+        q = env._orient_to_route(spawn, (0.0, 0.0, 0.0, 1.0))
+        fwd, _, _ = quat_to_axes(q)
+        to_next = np.asarray(env.rig.route.waypoints[1]) \
+            - np.asarray(env.rig.route.waypoints[0])
+        to_next /= np.linalg.norm(to_next)
+        assert np.allclose(fwd, to_next, atol=1e-6)
+    finally:
+        env.close()
+
+
+def test_route_turn_windows():
+    """route_turn_windows (TODO use in observation space): the signed
+    cumulative heading change of the route over the next 2, 3-5 and 5-10
+    upcoming waypoints (the lookahead curvature), wrapped to [-180, 180]
+    (normalize=False: the raw sums), 0 when there are not enough
+    endpoints, and independent of the car's position except for clearing
+    the past waypoints."""
+    from beamng_tech_env.core.roads import Route
+
+    env = BeamNGBaseEnv()
+    try:
+        # a 300 m route with a 90 deg corner at (100, 0, 0) and a 90 deg
+        # corner at (100, 100, 0)
+        pts = [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0), (100.0, 100.0, 0.0),
+               (0.0, 100.0, 0.0)]
+        route = Route.from_points(None, pts[0], pts, pts[-1])
+
+        def windows(pos, normalize=True):
+            env.rig.vehicle = _fake_ego(pos=pos)
+            return env.rig.route_turn_windows(normalize=normalize)
+
+        # no route: all 0
+        env.rig.set_route(None)
+        assert windows((0.0, 0.0, 0.0)) == pytest.approx([0.0, 0.0, 0.0])
+        env.rig.set_route(route)
+        # a straight stretch: no turn in any window
+        assert windows((0.0, 0.0, 0.0)) == pytest.approx([0.0, 0.0, 0.0])
+        # the corner is the first upcoming waypoint: the 90 deg turn is in
+        # the 1-2 window only
+        assert windows((90.0, 0.0, 0.0)) == pytest.approx([90.0, 0.0, 0.0])
+        # off the centerline: the same value (the anchor is the route
+        # segment into the first upcoming waypoint, not the car's position)
+        assert windows((90.0, 5.0, 0.0)) == pytest.approx([90.0, 0.0, 0.0])
+        # the corner is the 4th upcoming waypoint: the turn falls in the
+        # 3-5 window only
+        assert windows((60.0, 0.0, 0.0)) == pytest.approx([0.0, 90.0, 0.0])
+        # the corner is the 5th upcoming waypoint: the turn is counted in
+        # both the 3-5 and the 5-10 window (the windows overlap at 5)
+        assert windows((50.0, 0.0, 0.0)) == pytest.approx([0.0, 90.0, 90.0])
+        # near the route end (fewer than two upcoming waypoints): all 0
+        assert windows((10.0, 100.0, 0.0)) == pytest.approx([0.0, 0.0, 0.0])
+        # normalization: six 90 deg corners (the car at the start, all
+        # corners ahead) give raw sums of 180 / 270 / 90 deg over the
+        # windows, wrapped to -180 / -90 / 90
+        corner_pts = [(0.0, 0.0, 0.0)]
+        x, y, dx, dy = 0.0, 0.0, 1.0, 0.0
+        for _ in range(6):
+            x, y = x + 10.0 * dx, y + 10.0 * dy
+            corner_pts.append((x, y, 0.0))
+            dx, dy = -dy, dx
+        route5 = Route.from_points(None, corner_pts[0], corner_pts,
+                                   corner_pts[-1])
+        env.rig.set_route(route5)
+        assert windows((0.0, 0.0, 0.0)) == \
+            pytest.approx([-180.0, -90.0, 90.0])
+        assert windows((0.0, 0.0, 0.0), normalize=False) == \
+            pytest.approx([180.0, 270.0, 90.0])
+    finally:
+        env.close()
+
+
+def test_car_position_and_next_waypoint_delta():
+    """car_position / next_waypoint_delta (TODO use in observation space):
+    the car's world position and the delta (world coordinates) from the car
+    to the first gate ahead of the car's progress, normalized to [-1, 1] by
+    the road network's world span (the raw world coordinates with
+    normalize=False, as shown in the debug window)."""
+    from beamng_tech_env.core.roads import Navigraph, Route
+    from test_roads import _navigraph_data
+
+    env = BeamNGBaseEnv()
+    try:
+        pts = [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0), (100.0, 100.0, 0.0),
+               (0.0, 100.0, 0.0)]
+        route = Route.from_points(None, pts[0], pts, pts[-1])
+        env.rig.set_route(route)
+        env.rig.vehicle = _fake_ego(pos=(50.0, 0.0, 0.0))
+        # no navigraph cached yet: the raw world coordinates (the first
+        # gate past the car's progress is the 60 m gate, 10 m ahead)
+        assert env.rig.car_position() == pytest.approx([50.0, 0.0, 0.0])
+        assert env.rig.next_waypoint_delta() == \
+            pytest.approx([10.0, 0.0, 0.0])
+        # with a cached navigraph: normalized to [-1, 1] by the network's
+        # world span (the car 50 m right of the center, the span 108 m
+        # wide; the delta is a displacement, so scale-only)
+        nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)]))
+        env.rig._navigraph = nav
+        assert env.rig.car_position() == \
+            pytest.approx([50.0 / 54.0, 0.0, 0.0])
+        assert env.rig.next_waypoint_delta() == \
+            pytest.approx([10.0 / 54.0, 0.0, 0.0])
+        # normalize=False: the raw world coordinates (the debug window)
+        assert env.rig.car_position(normalize=False) == \
+            pytest.approx([50.0, 0.0, 0.0])
+        assert env.rig.next_waypoint_delta(normalize=False) == \
+            pytest.approx([10.0, 0.0, 0.0])
+        # no route: the delta is a NaN vector, the car position is not
+        env.rig.set_route(None)
+        assert all(np.isnan(v) for v in env.rig.next_waypoint_delta())
+        assert env.rig.car_position() == \
+            pytest.approx([50.0 / 54.0, 0.0, 0.0])
+        # no vehicle: the car position is None, the delta is a NaN vector
+        env.rig.vehicle = None
+        assert env.rig.car_position() is None
+        assert all(np.isnan(v) for v in env.rig.next_waypoint_delta())
+    finally:
+        env.close()
+
+
+def test_differential_angle():
+    """_differential_angle is the rotation between consecutive segments: 0
+    for a straight route, 180 for a U-turn, 0 for a degenerate segment."""
+    from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
+
+    env = BeamNGTechEnv()
+    try:
+        straight = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (20.0, 0.0, 0.0)]
+        assert env._differential_angle(straight, 1) == 0.0
+        uturn = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, 0.0, 0.0)]
+        assert env._differential_angle(uturn, 1) == 180.0
+        right = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0)]
+        assert env._differential_angle(right, 1) == 90.0
+        # a zero-length segment is degenerate: 0.0
+        degenerate = [(0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (10.0, 0.0, 0.0)]
+        assert env._differential_angle(degenerate, 1) == 0.0
+    finally:
+        env.close()
+
+
+def test_ranked_goals_uses_road_distance(monkeypatch):
+    """_ranked_goals ranks the candidate goals by road distance (the
+    navigraph), not straight-line distance: a goal that is close in a
+    straight line but far on the road ranks ahead of one that is far in a
+    straight line but close on the road, so _plan_route always tries a far
+    waypoint first."""
+    from beamng_tech_env.core.roads import Navigraph
+    from beamng_tech_env.envs import beamng_tech as bt
+    from test_roads import _navigraph_data
+
+    # the road runs A(0,0) -> B(100,0) -> C(90,10): C is 90.5 m from the
+    # spawn in a straight line but 114 m on the road, so it ranks first
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 3.5, "A", "B"),
+        ((100, 0, 0), (90, 10, 0), 3.5, "B", "C")]))
+    env = bt.BeamNGTechEnv()
+    try:
+        env.driver.waypoints = {
+            "a": SimpleNamespace(pos=(0.0, 0.0, 0.0)),   # the spawn
+            "b": SimpleNamespace(pos=(100.0, 0.0, 0.0)),
+            "c": SimpleNamespace(pos=(90.0, 10.0, 0.0)),
+        }
+        monkeypatch.setattr(bt, "get_navigraph",
+                            lambda bng, refresh=False: nav)
+        goals = env._ranked_goals((0.0, 0.0, 0.0), ["b", "c"])
+        assert goals[0] == (90.0, 10.0, 0.0)
+        assert goals[1] == (100.0, 0.0, 0.0)
+    finally:
+        env.close()
+
+
+def test_ranked_goals_none_without_navigraph(monkeypatch):
+    """_ranked_goals returns None when the navigraph is unavailable, so
+    _plan_route falls back to random goals."""
+    from beamng_tech_env.envs import beamng_tech as bt
+
+    env = bt.BeamNGTechEnv()
+    try:
+        env.driver.waypoints = {
+            "a": SimpleNamespace(pos=(0.0, 0.0, 0.0)),
+            "b": SimpleNamespace(pos=(100.0, 0.0, 0.0)),
+        }
+        monkeypatch.setattr(bt, "get_navigraph",
+                            lambda bng, refresh=False: None)
+        assert env._ranked_goals((0.0, 0.0, 0.0), ["b"]) is None
+    finally:
+        env.close()
+
+
+def test_plan_route_retries_until_long_enough(monkeypatch):
+    """_plan_route retries with fresh random goals until the driven route
+    (the tail after the start skip) is at least ROUTE_MIN_LENGTH, so a full
+    60 s episode cannot traverse the whole route; too-short routes are
+    discarded."""
+    from beamng_tech_env.core.constants import ROUTE_MIN_LENGTH
+    from beamng_tech_env.core.roads import Route
+    from beamng_tech_env.envs import beamng_tech as bt
+
+    env = bt.BeamNGTechEnv()
+    try:
+        env.np_random = np.random.default_rng(0)
+        env.driver.waypoints = {
+            "a": SimpleNamespace(pos=(0.0, 0.0, 0.0)),
+            "b": SimpleNamespace(pos=(1000.0, 0.0, 0.0)),
+        }
+        env.key = "a"
+        calls = {"n": 0}
+
+        def fake_plan(bng, nav, start, end):
+            calls["n"] += 1
+            n = 20 if calls["n"] < 3 else 120   # 950 m / 5950 m routes
+            pts = [(50.0 * i, 0.0, 0.0) for i in range(n)]
+            return Route.from_points(None, pts[0], pts, pts[-1])
+
+        monkeypatch.setattr(bt, "plan_route_game", fake_plan)
+        monkeypatch.setattr(bt, "get_navigraph",
+                            lambda bng, refresh=False: None)
+        env._plan_route((0.0, 0.0, 0.0))
+        assert calls["n"] == 3
+        assert env.rig.route.length >= ROUTE_MIN_LENGTH
+        assert env._route_goal == (1000.0, 0.0, 0.0)
+    finally:
+        env.close()
+
+
+def test_plan_route_keeps_longest_when_all_short(monkeypatch):
+    """When no route reaches ROUTE_MIN_LENGTH within ROUTE_PLAN_ATTEMPTS,
+    the longest route found is kept (a short route still works - the
+    episode just ends at the goal), not an error."""
+    from beamng_tech_env.core.constants import ROUTE_PLAN_ATTEMPTS
+    from beamng_tech_env.core.roads import Route
+    from beamng_tech_env.envs import beamng_tech as bt
+
+    env = bt.BeamNGTechEnv()
+    try:
+        env.np_random = np.random.default_rng(0)
+        env.driver.waypoints = {
+            "a": SimpleNamespace(pos=(0.0, 0.0, 0.0)),
+            "b": SimpleNamespace(pos=(1000.0, 0.0, 0.0)),
+        }
+        env.key = "a"
+        calls = {"n": 0}
+
+        def fake_plan(bng, nav, start, end):
+            calls["n"] += 1
+            n = 20 if calls["n"] % 2 else 40   # 950 m / 1950 m routes
+            pts = [(50.0 * i, 0.0, 0.0) for i in range(n)]
+            return Route.from_points(None, pts[0], pts, pts[-1])
+
+        monkeypatch.setattr(bt, "plan_route_game", fake_plan)
+        monkeypatch.setattr(bt, "get_navigraph",
+                            lambda bng, refresh=False: None)
+        env._plan_route((0.0, 0.0, 0.0))
+        assert calls["n"] == ROUTE_PLAN_ATTEMPTS
+        assert env.rig.route.length == pytest.approx(1950.0)
+    finally:
+        env.close()
+
+
+def test_plan_route_no_path_raises(monkeypatch):
+    """When every attempt finds no path, _plan_route raises
+    _RoutePlanningFailed (the reset re-runs once) and the rig has no
+    route."""
+    from beamng_tech_env.envs import beamng_tech as bt
+
+    env = bt.BeamNGTechEnv()
+    try:
+        env.np_random = np.random.default_rng(0)
+        env.driver.waypoints = {
+            "a": SimpleNamespace(pos=(0.0, 0.0, 0.0)),
+            "b": SimpleNamespace(pos=(1000.0, 0.0, 0.0)),
+        }
+        env.key = "a"
+        monkeypatch.setattr(bt, "plan_route_game", lambda *a, **k: None)
+        monkeypatch.setattr(bt, "get_navigraph",
+                            lambda bng, refresh=False: None)
+        monkeypatch.setattr(bt.time, "sleep", lambda s: None)
+        with pytest.raises(bt._RoutePlanningFailed):
+            env._plan_route((0.0, 0.0, 0.0))
+        assert env.rig.route is None
+        assert env._route_goal is None
+    finally:
+        env.close()
+
+
+def test_quat_from_dir_up_faces_direction():
+    """_quat_from_dir_up builds the add_vehicle convention (rows [left, back,
+    up], forward = -row 1; the rpl / vehicle-frame convention) that
+    scenario.add_vehicle expects, so rpl.quat_to_axes of the result is the
+    (forward, left, up) frame the car faces, for any heading - this is what
+    makes add_vehicle place the car facing the requested direction (the
+    game's handleSpawnVehicle applies quat(-y, x, w, -z) internally to
+    reach the engine object frame)."""
+    from beamng_tech_env.core.rpl import _quat_from_dir_up, quat_to_axes
+
+    up = (0.0, 0.0, 1.0)
+    for th in (0.0, 45.0, 90.0, 180.0, -135.0):
+        d = (np.cos(np.deg2rad(th)), np.sin(np.deg2rad(th)), 0.0)
+        q = _quat_from_dir_up(d, up)
+        fwd, left, u = quat_to_axes(q)
+        assert np.allclose(fwd, d, atol=1e-6)
+        assert np.allclose(left, np.cross(up, d), atol=1e-6)
+        assert np.allclose(u, up, atol=1e-6)
+    # facing -Y is the identity in the add_vehicle convention (forward =
+    # -row 1 = -Y); facing +Y is a 180 deg turn about the vertical
+    q = _quat_from_dir_up((0.0, -1.0, 0.0), up)
+    assert q == (0.0, 0.0, 0.0, 1.0)
+    q = _quat_from_dir_up((0.0, 1.0, 0.0), up)
+    assert q == (0.0, 0.0, 1.0, 0.0)
+
+
+def test_compute_reward_signed_waypoint_delta():
+    """The distance reward is a signed delta on the arc-length progress along
+    the route: positive when the car advances forward along it, negative when
+    it moves backward (clamped to the distance travelled in the step), 0.0
+    when either side has no route (NaN)."""
+    from beamng_tech_env.core.constants import WAYPOINT_RATE
+
+    env = BeamNGBaseEnv()
+    try:
+        def step(distance, prev_prog, curr_prog):
+            env.current.update(distance=distance, score=0.0, damage=0.0,
+                               route_progress=curr_prog, on_road=True,
+                               reversing=False)
+            env.previous.update(route_progress=prev_prog, score=0.0,
+                                damage=0.0)
+            return env._compute_reward()
+
+        # advancing forward along the route: positive
+        total, comps = step(1.0, 10.0, 11.0)
+        assert comps["wp_delta"] == 1.0
+        assert comps["distance_reward"] == WAYPOINT_RATE * 1.0
+        assert total == WAYPOINT_RATE * 1.0
+        # moving backward: negative
+        total, comps = step(1.0, 11.0, 10.0)
+        assert comps["wp_delta"] == -1.0
+        assert total == -WAYPOINT_RATE
+        # an off-route progress jump (18 m forward but only 1 m travelled) is
+        # clamped to the distance travelled in the step
+        total, comps = step(1.0, 1.0, 19.0)
+        assert comps["wp_delta"] == 1.0
+        assert total == WAYPOINT_RATE
+        # no route on either side (NaN): the delta is 0.0
+        total, comps = step(1.0, float("nan"), float("nan"))
+        assert comps["wp_delta"] == 0.0
+        assert total == 0.0
     finally:
         env.close()

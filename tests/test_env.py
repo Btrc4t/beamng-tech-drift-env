@@ -10,7 +10,7 @@ import pytest
 from gymnasium.utils.env_checker import check_env
 
 import beamng_tech_env  # noqa: F401  (registers the env id)
-from beamng_tech_env.core.constants import BEV_N
+from beamng_tech_env.core.constants import BEV_N, ROUTE_SKIP_WAYPOINTS
 
 pytestmark = pytest.mark.game
 
@@ -107,20 +107,32 @@ def test_ai_mode(ai_env, n_steps=200):
 
 def test_human_resume_pose(human_env):
     """Human mode: the pose where an episode ends (crash or termination) is
-    saved and restored on the next reset, so the driver resumes collecting
-    from where they left off instead of a random waypoint."""
+    saved and used as the route's start on the next reset, so the driver
+    resumes collecting from where they left off instead of a random
+    waypoint. The route start skip (ROUTE_SKIP_WAYPOINTS) then treats the
+    first N waypoints of that route as already passed: the car spawns at
+    the (N+1)th waypoint (the route's new start), not at the saved pose."""
     env = human_env.unwrapped
     env._resume_pose = None  # start from a clean slate
     obs, info = env.reset(seed=0)
     # no saved end pose: the reset spawns at a random waypoint
     assert info["spawn"] != "resume"
 
-    # save the current pose (as an episode end would), then reset: the car
-    # must spawn at the saved pose, not a random waypoint (which is far away)
+    # save the current pose (as an episode end would), then reset: the route
+    # is planned from the saved pose (not a random waypoint, which is far
+    # away) and the car spawns at its (N+1)th waypoint (the route start skip)
     env._save_resume_pose()
     saved_pos, _ = env._resume_pose
     obs, info = env.reset(seed=0)
     assert info["spawn"] == "resume"
     start = np.asarray(env.ego.state["pos"], float)
-    assert np.linalg.norm(start - np.asarray(saved_pos, float)) < 5.0, \
-        f"resumed at {start}, expected the saved pose {saved_pos}"
+    route = env.rig.route
+    assert route is not None
+    # the spawn is on the (skipped) route's start
+    wp0 = np.asarray(route.waypoints[0], float)
+    assert np.linalg.norm(start - wp0) < 5.0, \
+        f"resumed at {start}, expected the route start {wp0}"
+    # ... which is at most N x 10 m along the route from the saved pose
+    assert np.linalg.norm(start - np.asarray(saved_pos, float)) <= \
+        ROUTE_SKIP_WAYPOINTS * 10.0 + 10.0, \
+        f"resumed at {start}, expected near {saved_pos}"

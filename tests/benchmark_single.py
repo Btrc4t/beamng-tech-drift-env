@@ -72,7 +72,14 @@ def headline_fps(env, n_steps=100):
 
 
 def phase_breakdown(env, n_steps=100):
-    """Mirror step() with per-phase timing (same phases, same order)."""
+    """Mirror step() with per-phase timing (same phases, same order).
+
+    The control is sent over the socket with a blocking ack (the game must
+    apply it before the Step, and the vehicle socket must be drained before
+    the sensor read or the state comes back pre-tick), the step and sensor
+    request go out as one batch, and the sensors are re-polled if the first
+    read is stale. The reward/obs phases are shared.
+    """
     env = _raw(env)
     phase = {"control": 0.0, "batch send": 0.0, "batch recv": 0.0,
              "repoll": 0.0, "reward+imu": 0.0, "obs+bev": 0.0}
@@ -83,14 +90,16 @@ def phase_breakdown(env, n_steps=100):
         throttle = combined if combined > 0.0 else 0.0
         brake = -combined if combined < 0.0 else 0.0
         gear = action_to_gear(action[3:])
+        pb = 0.0 if parkingbrake < 0.0 else parkingbrake
         t0 = time.perf_counter()
         r_control = env.ego._send(dict(
-            type="Control", steering=steering, throttle=throttle, brake=brake,
-            parkingbrake=0.0 if parkingbrake < 0.0 else parkingbrake, gear=gear))
+            type="Control", steering=steering, throttle=throttle,
+            brake=brake, parkingbrake=pb, gear=gear))
         r_control.recv("Controlled")
         t1 = time.perf_counter()
         env.beamng._send(dict(type="Step", count=1, ack=False))
         env._send_sensor_request()
+        env.rig.send_ffb_wheel_request()
         t2 = time.perf_counter()
         env._recv_sensor_data()
         t3 = time.perf_counter()
@@ -114,6 +123,89 @@ def phase_breakdown(env, n_steps=100):
         phase["obs+bev"] += t6 - t5
     total = sum(phase.values())
     return phase, total / n_steps * 1000, repolls
+
+
+def profile_obs(env, n_steps=50):
+    """Profile the per-step obs pipeline components on the live env.
+
+    Times each component inside the env's own step() (monkey-patched), so the
+    pipelined lua reads (ffb, wheel positions) are measured as the in-step
+    recv, not a blocking round trip. The patches are restored on exit, so the
+    shared env is left clean. Returns (per-component ms dict, wall ms/step,
+    fps).
+    """
+    import beamng_tech_env.core.rig as rig_mod
+    env = _raw(env)
+    keys = ("get_obs", "bev_up", "bev_rot", "lidar_poll", "remove_road",
+            "lidar_bev", "bev_to_obs", "road_bev", "read_ffb")
+    rig = env.rig
+    t = {k: 0.0 for k in keys}
+
+    def timed(name, func):
+        def wrap(*a, **k):
+            t0 = time.perf_counter()
+            r = func(*a, **k)
+            t[name] += time.perf_counter() - t0
+            return r
+        return wrap
+
+    patches = [
+        (rig, "get_obs", "get_obs"),
+        (rig, "_bev_up", "bev_up"),
+        (rig, "poll_lidar_points", "lidar_poll"),
+        (rig, "_remove_road_surface", "remove_road"),
+        (rig, "_road_bev", "road_bev"),
+        (rig, "read_ffb", "read_ffb"),
+        (rig_mod, "car_bev_rotation", "bev_rot"),
+        (rig_mod, "lidar_bev", "lidar_bev"),
+        (rig_mod, "bev_to_obs", "bev_to_obs"),
+    ]
+    originals = [(owner, attr, getattr(owner, attr)) for owner, attr, _ in patches]
+    try:
+        for owner, attr, key in patches:
+            setattr(owner, attr, timed(key, getattr(owner, attr)))
+        t0 = time.perf_counter()
+        for _ in range(n_steps):
+            env.step(env.action_space.sample())
+        wall = time.perf_counter() - t0
+    finally:
+        for owner, attr, orig in originals:
+            setattr(owner, attr, orig)
+    per_step_ms = {k: t[k] / n_steps * 1000 for k in keys}
+    return per_step_ms, wall / n_steps * 1000, n_steps / wall
+
+
+def waypoint_cost(env, n_steps=100):
+    """The per-step cost of the debug window's route-waypoint query
+    (rig.route_waypoints: the gate states + the BEV-grid points for the next
+    WAYPOINT_DEBUG_MAX_DIST of the route, the cleared and far gates dropped).
+    Measured over n_steps of the live env (the route is set by the reset).
+    Returns (ms_per_step, avg_points_per_step)."""
+    env = _raw(env)
+    total = 0.0
+    total_points = 0
+    for _ in range(n_steps):
+        t0 = time.perf_counter()
+        wps = env.rig.route_waypoints()
+        total += time.perf_counter() - t0
+        if wps is not None:
+            total_points += len(wps["points"])
+    return total / n_steps * 1000, total_points / n_steps
+
+
+def attack_angle_cost(env, n_steps=100):
+    """The per-step cost of the debug window's attack-angle query
+    (rig.route_attack_angle: the signed angle between the car's heading and
+    the route direction at the car's position, Route.tangent). Measured over
+    n_steps of the live env (the route is set by the reset). Returns
+    ms_per_step."""
+    env = _raw(env)
+    total = 0.0
+    for _ in range(n_steps):
+        t0 = time.perf_counter()
+        env.rig.route_attack_angle()
+        total += time.perf_counter() - t0
+    return total / n_steps * 1000
 
 
 def check_determinism(env, n_steps=50):
@@ -214,7 +306,8 @@ def drift_parity(env, iterations=160):
     return metrics
 
 
-def main():
+def run_benchmark():
+    """Run the full benchmark (BeamNGpy socket + shared memory transport)."""
     env = BeamNGTechEnv()
     try:
         # the scripted drift schedule in drift_parity was tuned for the bx drift
@@ -232,6 +325,14 @@ def main():
         for name, t in phase.items():
             print(f"  {name:10s} {t / 100 * 1000:7.1f} ms")
 
+        print("\n=== waypoint (debug window) ===")
+        ms, avg_points = waypoint_cost(env)
+        print(f"route_waypoints: {ms:.2f} ms/step, {avg_points:.0f} "
+              f"points/step (next ~100 m of the route)")
+        ms = attack_angle_cost(env)
+        print(f"route_attack_angle: {ms:.2f} ms/step "
+              f"(heading vs route centerline)")
+
         print("\n=== determinism ===")
         worst = check_determinism(env)
         print(f"max |dt - 50 ms| over 50 steps: {worst * 1000:.3f} ms "
@@ -248,6 +349,10 @@ def main():
     finally:
         # always close the game, so a crash never leaves a paused window behind
         env.close()
+
+
+def main():
+    run_benchmark()
 
 
 if __name__ == "__main__":
