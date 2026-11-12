@@ -245,7 +245,11 @@ class RouteObsWrapper(gym.Wrapper):
     def _add(self, obs):
         obs = dict(obs)
         if "next" not in obs:
-            rig = getattr(self.env, "rig", None)
+            # the wrapped env may itself be wrapped (gym.make adds
+            # OrderEnforcing, which does not proxy attributes), so unwrap to
+            # reach the live env's rig; an env without a rig (the replay env)
+            # gets the neutral values
+            rig = getattr(getattr(self.env, "unwrapped", self.env), "rig", None)
             obs.update(route_obs(rig) if rig is not None
                        else neutral_route_obs())
         return obs

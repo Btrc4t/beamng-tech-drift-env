@@ -1543,6 +1543,14 @@ class Route:
         (red)."""
         return self._gate_state
 
+    @property
+    def gate_s(self):
+        """The arc length (metres) along the route of each waypoint (gate) as
+        an (M,) float array: 0 at the start, self.length at the end. The
+        offline video replays the live gate-state logic (update_gates) from
+        the recorded per-step progress using this."""
+        return self._gate_s
+
     def next_waypoint(self, pos):
         """The waypoint nearest world position ``pos`` and the distance
         (metres) from ``pos`` to it, as a dict {"index", "waypoint",

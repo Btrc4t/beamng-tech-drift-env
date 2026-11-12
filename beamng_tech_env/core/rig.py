@@ -817,6 +817,45 @@ class VehicleRig:
         except Exception:
             return [float("nan")] * 3
 
+    def route_geometry(self):
+        """The route's world-coordinate geometry for offline recording / video
+        rendering: a dict with ``centerline`` (N, 3), ``waypoints`` (M, 3) and
+        ``gate_s`` (M,) (each gate's arc length along the route, so the
+        offline video can replay the live gate-state logic) from the current
+        route (Route.centerline / Route.waypoints / Route.gate_s), each None
+        when the route lacks it, or None when there is no route. The route is
+        fixed for the episode, so a caller records it once (see the
+        collector)."""
+        route = self._route
+        if route is None:
+            return None
+        centerline = route.centerline
+        waypoints = route.waypoints
+        gate_s = route.gate_s
+        if centerline is None and waypoints is None:
+            return None
+        return {
+            "centerline": to_cpu(centerline) if centerline is not None else None,
+            "waypoints": to_cpu(waypoints) if waypoints is not None else None,
+            "gate_s": to_cpu(gate_s) if gate_s is not None else None,
+        }
+
+    def bev_pose(self):
+        """The car's world position and the BEV grid axes (fwd, left) for the
+        current pose (car_grid_axes, the same axes the LiDAR BEV is aligned
+        with): ``(pos (3,), fwd (3,), left (3,))`` plain numpy, or None when
+        the vehicle state is unavailable. Recorded per step so the offline
+        video can place the route geometry in the BEV (see the collector)."""
+        try:
+            if self.vehicle is None:
+                return None
+            state = self.vehicle.state
+            pos = to_cpu(np.asarray(state["pos"], float))
+            fwd, left = car_grid_axes(state, self._gear())
+            return (pos, to_cpu(fwd), to_cpu(left))
+        except Exception:
+            return None
+
     def _state_time(self):
         """The State sensor's sim time (float), the per-step cache key: the
         State snapshot is refreshed once per step (before get_obs), so every

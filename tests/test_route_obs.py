@@ -138,6 +138,19 @@ def test_wrapper_neutral_without_rig():
     np.testing.assert_allclose(obs["turns"], [0.0, 0.0, 0.0])
 
 
+def test_wrapper_unwraps_to_find_rig():
+    # gym.make wraps the env (OrderEnforcing), which does not proxy
+    # attributes: the wrapper must unwrap to reach the live env's rig, or the
+    # channels silently fall back to neutral (the recorded-data bug)
+    from gymnasium.wrappers import OrderEnforcing
+    inner = _FakeEnv(rig=_FakeRig([5.0, 0.0, 0.0], 90.0, [45.0, 0.0, 0.0]))
+    env = RouteObsWrapper(OrderEnforcing(inner))
+    obs, info = env.reset()
+    np.testing.assert_allclose(obs["next"], [0.1, 0.0, 0.0])
+    np.testing.assert_allclose(obs["attack"], [0.5])
+    np.testing.assert_allclose(obs["turns"], [0.25, 0.0, 0.0])
+
+
 def test_wrapper_combined_with_beams():
     # the legacy beams observation and the route channels compose: the
     # beams swap the BEV, the route channels pass through
