@@ -27,6 +27,7 @@ from beamng_tech_env.core.array import use_device
 from beamng_tech_env.core.constants import FPS
 from beamng_tech_env.envs.base import make_action_space, make_observation_space
 from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
+from beamng_tech_env.wrappers import RouteObsWrapper
 
 # default ZeroMQ port for the game server (the tcom port stays internal to
 # the game's host)
@@ -84,6 +85,10 @@ class RemoteGameServer:
         # the tcom port is internal to the game's host: it is always the
         # ZeroMQ port + 1, so the caller only ever specifies the ZeroMQ port
         self.env = BeamNGTechEnv(host=host, tcom_port=zmq_port + 1, launch=True)
+        # the route channels (next/attack/turns) are computed on this host
+        # (the client has no rig) and cross the network with the observation;
+        # a client wrapped with the same wrapper passes them through
+        self.env = RouteObsWrapper(self.env)
         if debug_window:
             # show the live debug window on this (game) host: wrap the env so
             # every reset/step streams a frame to the display thread

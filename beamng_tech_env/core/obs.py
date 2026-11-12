@@ -361,7 +361,6 @@ def neutral_obs():
         "gear":        np.zeros(1, dtype=np.float32),
         "ffb":         np.zeros(1, dtype=np.float32),
         "bev":         bev_to_obs(np.full((BEV_N, BEV_N), 0.5, np.float32)),
-        "road_bev":    np.zeros((1, BEV_N, BEV_N), dtype=np.float32),
     }
 
 

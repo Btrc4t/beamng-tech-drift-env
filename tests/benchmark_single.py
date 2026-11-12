@@ -137,7 +137,7 @@ def profile_obs(env, n_steps=50):
     import beamng_tech_env.core.rig as rig_mod
     env = _raw(env)
     keys = ("get_obs", "bev_up", "bev_rot", "lidar_poll", "remove_road",
-            "lidar_bev", "bev_to_obs", "road_bev", "read_ffb")
+            "lidar_bev", "bev_to_obs", "read_ffb")
     rig = env.rig
     t = {k: 0.0 for k in keys}
 
@@ -154,7 +154,6 @@ def profile_obs(env, n_steps=50):
         (rig, "_bev_up", "bev_up"),
         (rig, "poll_lidar_points", "lidar_poll"),
         (rig, "_remove_road_surface", "remove_road"),
-        (rig, "_road_bev", "road_bev"),
         (rig, "read_ffb", "read_ffb"),
         (rig_mod, "car_bev_rotation", "bev_rot"),
         (rig_mod, "lidar_bev", "lidar_bev"),

@@ -54,11 +54,31 @@ The action is a flat vector: `[throttle, steering, brake]` in `[-1, 1]`
 plus a vocabulary of gears - reverse and gears 1-4. The observation
 is a `Dict` with one key per sensor channel: `rpm`, `imu_acc`,
 `imu_angvel`, `drift_angle`, `airspeed`, `is_shifting`, `gear`, `ffb`
-(force feedback), `bev` (the LiDAR bird's-eye view, a 64x64 `uint8`
-image), and `road_bev` (the road network rasterized into the same BEV grid).
+(force feedback), and `bev` (the LiDAR bird's-eye view, a 64x64 `uint8`
+image).
 
 A second env id, `beamng_tech_env/BeamNGReplay-v0.39`, replays a recorded
 `.rpl` file through the same observation pipeline (again for data collection).
+
+## Observation wrappers
+
+`beamng_tech_env/wrappers.py` adds optional channels on top of the base
+observation (the wrapped env is untouched):
+
+- `RouteObsWrapper` - the route channels, the debug window's NEXT / ATTACK /
+  TURNS normalized into `[-1, 1]`: `next` (the delta to the next route
+  waypoint (gate), per axis divided by a fixed 50 m), `attack` (the attack
+  angle on the route centerline, -180..180 deg -> -1..1) and `turns` (the
+  cumulative route turn over three lookahead windows, normalized like
+  `attack`). With no route they read the neutral (zero) values. The remote
+  game server applies it, so the channels cross the network with the
+  observation.
+- `BeamsWrapper` - swaps the `bev` image for `beams`: 20 ultrasonic-style
+  radial distances (see the module docstring).
+
+The training commands use `RouteObsWrapper` by default (the BEV image plus
+the route channels); `--beams` swaps the BEV for the beams, and
+`--no-route-obs` (online) drops the route channels.
 
 More details are available on the training project page: [BeamNG.tech Drift AI](https://btrc4t.github.io/beamng-tech-drift-ai/)
 

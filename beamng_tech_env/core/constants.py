@@ -108,6 +108,11 @@ DRIFT_MIN_AIRSPEED = 25.0    # kph, minimum speed to count as drifting
 IMU_ACC_MAX      = 20.0   # m/s^2  (~2 g per axis, covers hard drift loads)
 IMU_ANGVEL_MAX   = 10.0   # rad/s
 ANGLE_MAX        = 180.0  # drift angle, deg -> [-1, 1]
+# route observation channels (wrappers.RouteObsWrapper): the delta to the
+# next route waypoint (gate) per axis divided by NEXT_DELTA_MAX, and the
+# attack angle / route turn windows divided by ROUTE_ANGLE_MAX, all -> [-1, 1]
+NEXT_DELTA_MAX   = 50.0   # (m) next-waypoint delta -> [-1, 1]
+ROUTE_ANGLE_MAX  = 180.0  # (deg) attack angle / turn windows -> [-1, 1]
 AIRSPEED_MAX_KPH = 300.0  # kph -> [0, 1]
 BEV_N            = 64     # LiDAR BEV grid size
 # ego body box: drops the car's own LiDAR returns at the point-cloud stage.
@@ -217,6 +222,16 @@ MAX_GEAR = 6
 # The gears the action can select: reverse and 1st-4th (neutral, 5th and 6th
 # are removed from the action space).
 ALLOWED_GEARS = [-1, 1, 2, 3, 4]
+# Airspeed-based gear masking (see gear_mask): the agent can't select a gear
+# that is physically invalid at the current airspeed. Reverse is masked above
+# REVERSE_MASK_AIRSPEED_KPH (a forward-moving car can't be shifted into
+# reverse), 1st gear is masked above GEAR1_MAX_AIRSPEED_KPH (too low a gear at
+# high speed), and 3rd/4th gear are masked below their minimum airspeeds (the
+# car can't reach them at low speed).
+REVERSE_MASK_AIRSPEED_KPH = 1.0   # kph
+GEAR1_MAX_AIRSPEED_KPH    = 40.0  # kph
+GEAR3_MIN_AIRSPEED_KPH    = 15.0  # kph
+GEAR4_MIN_AIRSPEED_KPH    = 40.0  # kph
 
 
 def action_to_gear(gear_actions):
@@ -242,6 +257,29 @@ def gear_to_action(gear):
                   key=lambda i: abs(ALLOWED_GEARS[i] - gear))
         vec[idx] = 1.0
     return vec
+
+
+def gear_mask(airspeed_kph):
+    """A boolean mask over ALLOWED_GEARS: True for the gears the agent may
+    select at this airspeed. Reverse is masked above
+    REVERSE_MASK_AIRSPEED_KPH; 1st gear is masked above
+    GEAR1_MAX_AIRSPEED_KPH; 3rd and 4th gear are masked below
+    GEAR3_MIN_AIRSPEED_KPH and GEAR4_MIN_AIRSPEED_KPH respectively. So the
+    selectable gears are 1st-2nd at low speed, 1st-3rd at mid speed, and
+    2nd-4th above GEAR1_MAX_AIRSPEED_KPH (reverse joins at or below
+    REVERSE_MASK_AIRSPEED_KPH).
+    """
+    mask = _numpy.ones(len(ALLOWED_GEARS), dtype=bool)
+    for i, gear in enumerate(ALLOWED_GEARS):
+        if gear == MIN_GEAR and airspeed_kph > REVERSE_MASK_AIRSPEED_KPH:
+            mask[i] = False
+        elif gear == 1 and airspeed_kph > GEAR1_MAX_AIRSPEED_KPH:
+            mask[i] = False
+        elif gear == 3 and airspeed_kph < GEAR3_MIN_AIRSPEED_KPH:
+            mask[i] = False
+        elif gear == 4 and airspeed_kph < GEAR4_MIN_AIRSPEED_KPH:
+            mask[i] = False
+    return mask
 # The game's shift state machine restarts from "clutchIn" on every gear
 # request, so re-sending the same gear every tick restarts the shift before
 # it completes (the car revs in neutral forever). The gear is therefore sent

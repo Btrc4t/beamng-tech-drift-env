@@ -76,28 +76,37 @@ def test_encode_decode_info():
 # -- server env wrapping (no game) -------------------------------------------
 
 def test_server_debug_window_wraps_env():
-    """debug_window=True wraps the env in a DebugWindowWrapper (no game)."""
+    """debug_window=True wraps the env in a DebugWindowWrapper (no game);
+    the route channels are always computed on the server (the client has no
+    rig), so the RouteObsWrapper sits under it."""
     pytest.importorskip("cv2")
     from beamng_tech_env.debug import DebugWindowWrapper
     from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
+    from beamng_tech_env.wrappers import RouteObsWrapper
 
     server = RemoteGameServer(zmq_port=5590, debug_window=True)
     try:
         assert isinstance(server.env, DebugWindowWrapper)
-        assert isinstance(server.env.env, BeamNGTechEnv)
+        assert isinstance(server.env.env, RouteObsWrapper)
+        assert isinstance(server.env.env.env, BeamNGTechEnv)
     finally:
         server.close()
 
 
 def test_server_default_no_debug_window():
-    """By default the env is not wrapped (no game)."""
+    """By default the env is wrapped only for the route channels (no game)."""
     from beamng_tech_env.debug import DebugWindowWrapper
     from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
+    from beamng_tech_env.wrappers import RouteObsWrapper
 
     server = RemoteGameServer(zmq_port=5591)
     try:
         assert not isinstance(server.env, DebugWindowWrapper)
-        assert isinstance(server.env, BeamNGTechEnv)
+        assert isinstance(server.env, RouteObsWrapper)
+        assert isinstance(server.env.env, BeamNGTechEnv)
+        # the route channels cross the network with the observation
+        for key in ("next", "attack", "turns"):
+            assert key in server.env.observation_space.spaces
     finally:
         server.close()
 
@@ -106,15 +115,20 @@ def test_server_default_no_debug_window():
 
 @pytest.mark.game
 def test_remote_roundtrip(game_available):
-    """The server (game host) and client (training host) agree end to end."""
-    from beamng_tech_env.envs.base import make_observation_space
+    """The server (game host) and client (training host) agree end to end.
+
+    The client is wrapped with the RouteObsWrapper, like the training
+    commands wrap their sub-envs: the server computes the route channels
+    (the client has no rig) and the wrapper passes them through."""
+    from beamng_tech_env.wrappers import RouteObsWrapper
 
     server = RemoteGameServer(zmq_port=ZMQ_PORT)
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
     client = None
     try:
-        client = RemoteBeamNGEnv(host="localhost", zmq_port=ZMQ_PORT)
+        client = RouteObsWrapper(
+            RemoteBeamNGEnv(host="localhost", zmq_port=ZMQ_PORT))
         obs, info = client.reset(seed=0)
         _validate_obs(client.observation_space, obs)
         assert isinstance(info, dict)

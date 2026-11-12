@@ -35,7 +35,6 @@ from beamng_tech_env.core.constants import (
     MAX_GEAR,
     ON_ROAD_FAST_TRACK_DIST,
     ROAD_BEV_Z_TOL,
-    ROAD_MERGE_MARGIN,
 )
 from beamng_tech_env.core.obs import (
     bev_to_obs,
@@ -103,8 +102,6 @@ class VehicleRig:
         self._imu_angvel = np.zeros(3, dtype=np.float32)
         # BEV of the last get_obs (read by callbacks)
         self._last_bev = None
-        # road BEV of the last get_obs (1.0 = drivable; read by callbacks)
-        self._last_road_bev = None
         # the full navigraph, fetched once and cached (core.roads.get_navigraph)
         self._navigraph = None
         # the route planned with the game's own pathfinding (core.roads.Route);
@@ -125,9 +122,9 @@ class VehicleRig:
         self._wheel_pos = None
         # per-step cache (keyed on the State's time, see _state_time): the
         # on-road determination and the nearby-segment mask are each computed
-        # once per step and shared by on_road / _bev_up / _remove_road_surface
-        # / _road_bev, which would otherwise each re-run the same navigraph
-        # query (a GPU sync each)
+        # once per step and shared by on_road / _bev_up / _remove_road_surface,
+        # which would otherwise each re-run the same navigraph query (a GPU
+        # sync each)
         self._on_road_step = None
         self._on_road_value = None
         self._nearby_step = None
@@ -135,11 +132,9 @@ class VehicleRig:
         # in-flight sensor request responses (see send_sensor_request)
         self._sensor_engine_resp = None
         self._sensor_vehicle_resp = None
-        # non-blocking CUDA streams for the two independent get_obs sub-paths
-        # (the LiDAR point-cloud path and the road raster path share no written
-        # memory, so they overlap on the GPU; None when cupy is not used)
+        # non-blocking CUDA stream for the get_obs LiDAR path (None when cupy
+        # is not used)
         self._pc_stream = make_stream()
-        self._road_stream = make_stream()
 
     # -- vehicle access -----------------------------------------------------
     @property
@@ -256,7 +251,6 @@ class VehicleRig:
         self._imu_acc = np.zeros(3, dtype=np.float32)
         self._imu_angvel = np.zeros(3, dtype=np.float32)
         self._last_bev = None
-        self._last_road_bev = None
         self._navigraph = None
         # clear the per-step caches (keyed on the State time): a stale key
         # would otherwise survive the reset and, if the sim time happened not
@@ -461,38 +455,6 @@ class VehicleRig:
             return 0
 
     # -- observation --------------------------------------------------------
-    def _road_bev(self, drift=None):
-        """The merged road BEV (1.0 = drivable) around the car, rasterized from
-        the full navigraph (fetched once and cached - core.roads.get_navigraph).
-        The surfaces are merged (each half-width grown by ROAD_MERGE_MARGIN) so
-        lane dividers less than 2*margin apart fill in. Pure computation: the
-        navigraph is in memory and the pose is the cached State, so no game
-        round trip per step. Returns (BEV_N, BEV_N) or None on any failure (no
-        vehicle / no connection yet).
-
-        ``drift`` (a drift_from_state reading) is passed by get_obs (which
-        already computes one) so car_grid_axes does not recompute it.
-
-        The mask is no longer used to correct the LiDAR BEV (the point cloud
-        does the road-surface masking now, see _remove_road_surface); it is
-        only the "road_bev" observation channel.
-        TODO REFACTOR into secondary BEV observation channel"""
-        try:
-            if self.vehicle is None or self.beamng is None:
-                return None
-            if self._navigraph is None:
-                self._navigraph = get_navigraph(self.beamng)
-            state = self.vehicle.state
-            pos = np.asarray(state["pos"], float)
-            fwd, left = car_grid_axes(state, self._gear(), drift=drift)
-            mask = self._navigraph.to_bev(pos, fwd=fwd, left=left,
-                                          merge_margin=ROAD_MERGE_MARGIN,
-                                          sel=self._nearby_sel())
-            self._last_road_mask = mask
-            return mask
-        except Exception:
-            return None
-
     def _bev_up(self):
         """The BEV's up axis (obs.car_bev_rotation's ``up``): the local road
         surface normal at the car's position when on-road, so the BEV's z-axis
@@ -539,8 +501,8 @@ class VehicleRig:
         height. The BEV frame's z-axis is the road surface normal when on-road
         (a sloped road reads flat) and the world up off-road, never the car's
         up, so body roll does not tilt the height axis. Pure computation: the
-        navigraph is cached (like _road_bev) and the pose is the cached State, so
-        no game round trip. Returns the BEV-frame filtered points, so lidar_bev
+        navigraph is cached and the pose is the cached State, so no game round
+        trip. Returns the BEV-frame filtered points, so lidar_bev
         (in_car_frame) skips the transform and the car-body mask; the point
         cloud is returned unchanged (world frame) only when there is no
         vehicle."""
@@ -901,9 +863,9 @@ class VehicleRig:
     def _nearby_sel(self):
         """The nearby-segment mask (Navigraph.nearby, the LIDAR_MAX_DIST /
         ROAD_BEV_Z_TOL filter) for the current step, computed once and shared
-        by _on_road_cached / _remove_road_surface / _road_bev (each would
-        otherwise re-run the same query - a GPU sync). None when the vehicle
-        / navigraph is unavailable (the callers then compute it themselves)."""
+        by _on_road_cached / _remove_road_surface (each would otherwise re-run
+        the same query - a GPU sync). None when the vehicle / navigraph is
+        unavailable (the callers then compute it themselves)."""
         key = self._state_time()
         if key is not None and self._nearby_step == key:
             return self._nearby_value
@@ -929,8 +891,8 @@ class VehicleRig:
         computes one for the reward every step). Otherwise (or with
         fast_track=False) the strict navigraph check applies (within
         ON_ROAD_TOL of the road surface of any nearby segment, see
-        roads.Navigraph.is_on_road). The navigraph is fetched once and cached
-        (like _road_bev), so this is a pure in-memory computation. None when
+        roads.Navigraph.is_on_road). The navigraph is fetched once and cached,
+        so this is a pure in-memory computation. None when
         the vehicle / navigraph is unavailable or the read fails. Shown in the
         debug window. The result is cached per step (see _on_road_cached), so
         _bev_up and _remove_road_surface reuse it instead of re-running the
@@ -993,11 +955,9 @@ class VehicleRig:
             acc = np.zeros(3, dtype=np.float32)
             angvel = np.zeros(3, dtype=np.float32)
 
-        # the two sub-paths share no written memory (both only read the cached
-        # navigraph and the State dict), so with cupy each runs on its own
-        # non-blocking CUDA stream and they overlap on the GPU; without cupy
-        # the contexts are null and they run sequentially as before. Both
-        # streams are synced before the results are read back to the CPU.
+        # the LiDAR path runs on its own non-blocking CUDA stream when cupy is
+        # used (a null context otherwise); the stream is synced before the
+        # result is read back to the CPU
         use_device()
         with (self._pc_stream or nullcontext()):
             # the BEV-frame rotation (the road-normal up when on-road, the
@@ -1017,24 +977,13 @@ class VehicleRig:
             bev = bev_to_obs(lidar_bev(pc, self.vehicle.state, drift, n=BEV_N,
                                        rot=rot, gear=self._gear(),
                                        in_car_frame=True))
-        with (self._road_stream or nullcontext()):
-            road = self._road_bev(drift)
-        for stream in (self._pc_stream, self._road_stream):
-            if stream is not None:
-                stream.synchronize()
-
-        # the road BEV (1.0 = drivable); an all-zero grid when the navigraph
-        # is unavailable (off-road / no game)
-        road_bev = (road if road is not None
-                    else np.zeros((BEV_N, BEV_N), np.float32))
-        road_bev = road_bev[None, ...].astype(np.float32)
+        if self._pc_stream is not None:
+            self._pc_stream.synchronize()
 
         # the observation is computed on the active backend (the GPU when
         # cupy is used); move it back to the CPU so the callbacks and the
         # rest of the stack keep seeing plain numpy arrays
         bev = to_cpu(bev)
-        road_bev = to_cpu(road_bev)
-        self._last_road_bev = road_bev
         self._last_bev = bev
 
         obs = {
@@ -1047,6 +996,5 @@ class VehicleRig:
             "gear":        np.array([(float(e["gear"]) + 1.0) / (MAX_GEAR + 1.0)], np.float32),
             "ffb":         np.array([self.read_ffb()], np.float32),
             "bev":         bev,
-            "road_bev":    road_bev,
         }
         return {k: to_cpu(v) for k, v in obs.items()}

@@ -134,10 +134,10 @@ def car_grid_axes(state, gear=0, drift=None):
     direction, damped toward the heading below TRAVEL_ALIGN_MIN_KPH, the
     heading when reversing in gear -1 - see obs.bev_rotation_angle).
 
-    ``drift`` (a drift_from_state reading) is passed by the per-step caller
-    (rig._road_bev, which already has one from get_obs) to skip a second
-    drift_from_state - that call does H2D copies of the State vectors and a
-    sync, so recomputing it here would double that cost."""
+    ``drift`` (a drift_from_state reading) may be passed by a caller that
+    already has one to skip a second drift_from_state - that call does H2D
+    copies of the State vectors and a sync, so recomputing it here would
+    double that cost."""
     dirv = np.asarray(state["dir"], float); dirv /= np.linalg.norm(dirv)
     up = np.asarray(state["up"], float); up /= np.linalg.norm(up)
     left = np.cross(up, dirv); left /= np.linalg.norm(left)

@@ -61,8 +61,6 @@ def _sample_obs():
     obs = neutral_obs()
     obs["bev"] = (np.random.default_rng(0).random((1, 64, 64)) * 255
                   ).astype(np.uint8)
-    obs["road_bev"] = np.random.default_rng(1).random((1, 64, 64)) \
-        .astype(np.float32)
     return {k: to_cpu(v) for k, v in obs.items()}
 
 

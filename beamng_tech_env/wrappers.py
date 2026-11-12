@@ -1,22 +1,29 @@
-"""Ultrasonic-style beams derived from the BEV.
+"""Observation wrappers: ultrasonic beams and the route channels.
 
-The env's BEV (64x64 uint8) is kept as-is; this module derives a compact
-observation from it: 20 radial distances, evenly spaced over -135..+135
-degrees (the same lidar condensation the F1tenth offline-RL paper uses),
-from the BEV center to the first obstacle. The car is not painted in the
-BEV (its own body returns are dropped at the point-cloud stage, see
-obs.lidar_bev), so no car mask is subtracted: a return in the car's region
-is a real obstacle (a wall right at the car's edge).
+The env's BEV (64x64 uint8) is kept as-is; this module derives compact
+observations from the env:
 
-An obstacle is a LiDAR return more than ~15 cm above the local road level
-(curbs and sidewalks count). The road level is the median of the returns in
-a central band around the car, estimated per frame: the road tilts in the
-car frame because the vehicle banks while drifting, so the nominal level
-(128) alone would misread a banked road as an obstacle.
+- **beams** (BeamsWrapper): 20 radial distances, evenly spaced over
+  -135..+135 degrees (the same lidar condensation the F1tenth offline-RL
+  paper uses), from the BEV center to the first obstacle. The car is not
+  painted in the BEV (its own body returns are dropped at the point-cloud
+  stage, see obs.lidar_bev), so no car mask is subtracted: a return in the
+  car's region is a real obstacle (a wall right at the car's edge).
+- **route channels** (RouteObsWrapper): the delta to the next route
+  waypoint (gate), the attack angle on the route centerline, and the
+  cumulative route turn over three lookahead windows - the debug window's
+  NEXT / ATTACK / TURNS, normalized into [-1, 1].
+
+An obstacle (for the beams) is a LiDAR return more than ~15 cm above the
+local road level (curbs and sidewalks count). The road level is the median
+of the returns in a central band around the car, estimated per frame: the
+road tilts in the car frame because the vehicle banks while drifting, so
+the nominal level (128) alone would misread a banked road as an obstacle.
 
 Usage:
-    from beamng_tech_env.wrappers import BeamsWrapper, bev_to_beams
-    env = BeamsWrapper(env)                # obs: "bev" swapped for "beams"
+    from beamng_tech_env.wrappers import BeamsWrapper, RouteObsWrapper
+    env = RouteObsWrapper(env)     # obs: + "next" / "attack" / "turns"
+    env = BeamsWrapper(env)        # obs: "bev" swapped for "beams"
     beams = bev_to_beams(obs["bev"])  # dataset side, (T,1,64,64) -> (T,20)
 """
 import gymnasium as gym
@@ -28,6 +35,8 @@ from beamng_tech_env.core.constants import (
     BEV_ROAD_LEVEL,
     LIDAR_MAX_DIST,
     N_BEAMS,
+    NEXT_DELTA_MAX,
+    ROUTE_ANGLE_MAX,
 )
 from beamng_tech_env.core.roads import road_bev_to_beams
 
@@ -167,3 +176,84 @@ class BeamsWrapper(gym.Wrapper):
     def step(self, action):
         obs, reward, terminated, truncated, info = super().step(action)
         return self._swap(obs), reward, terminated, truncated, info
+
+
+# -- route channels ----------------------------------------------------------
+# the route channels the debug window shows as NEXT / ATTACK / TURNS: the
+# delta to the next route waypoint (gate), the attack angle on the route
+# centerline, and the cumulative route turn over three lookahead windows
+ROUTE_OBS_KEYS = ("next", "attack", "turns")
+
+
+def route_obs_space(obs_space: gym.spaces.Dict) -> gym.spaces.Dict:
+    """A Dict observation space with the route channels added: "next" (the
+    delta to the next route waypoint, per axis / NEXT_DELTA_MAX, clipped to
+    [-1, 1]), "attack" (the attack angle, / ROUTE_ANGLE_MAX -> [-1, 1]) and
+    "turns" (the three route turn windows, / ROUTE_ANGLE_MAX -> [-1, 1])."""
+    space = {k: v for k, v in obs_space.spaces.items()}
+    space["next"] = gym.spaces.Box(-1.0, 1.0, (3,), np.float32)
+    space["attack"] = gym.spaces.Box(-1.0, 1.0, (1,), np.float32)
+    space["turns"] = gym.spaces.Box(-1.0, 1.0, (3,), np.float32)
+    return gym.spaces.Dict(space)
+
+
+def neutral_route_obs() -> dict:
+    """The route channels at their neutral (no-route) values: all zeros."""
+    return {
+        "next": to_cpu(np.zeros(3, dtype=np.float32)),
+        "attack": to_cpu(np.zeros(1, dtype=np.float32)),
+        "turns": to_cpu(np.zeros(3, dtype=np.float32)),
+    }
+
+
+def route_obs(rig) -> dict:
+    """The route channels from a rig's route, normalized into [-1, 1]:
+    "next" is the delta to the next route waypoint (the first gate ahead)
+    per axis / NEXT_DELTA_MAX (clipped), "attack" the attack angle on the
+    route centerline / ROUTE_ANGLE_MAX, and "turns" the three route turn
+    windows / ROUTE_ANGLE_MAX. NaN (no route, or the car at/past the route
+    end) reads as 0, so a route-less env observes the neutral values."""
+    delta = np.asarray(rig.next_waypoint_delta(normalize=False), float)
+    angle = rig.route_attack_angle()
+    windows = np.asarray(rig.route_turn_windows(normalize=True), float)
+    delta = np.clip(delta / NEXT_DELTA_MAX, -1.0, 1.0)
+    obs = {
+        "next": np.nan_to_num(delta).astype(np.float32),
+        "attack": np.array([0.0 if not np.isfinite(angle)
+                            else angle / ROUTE_ANGLE_MAX], np.float32),
+        "turns": np.clip(windows / ROUTE_ANGLE_MAX, -1.0,
+                         1.0).astype(np.float32),
+    }
+    # plain numpy (the GPU when cupy is used), like the env's other channels
+    return {k: to_cpu(v) for k, v in obs.items()}
+
+
+class RouteObsWrapper(gym.Wrapper):
+    """Add the route channels (next/attack/turns, see route_obs) to a Dict
+    observation, leaving the rest (including the BEV) untouched.
+
+    The values come from the wrapped env's rig (the live env); when the obs
+    already carries them (the remote client: the game's host computed them
+    with the same wrapper) they pass through; an env without a rig gets the
+    neutral (all-zero) values.
+    """
+
+    def __init__(self, env: gym.Env):
+        super().__init__(env)
+        self.observation_space = route_obs_space(env.observation_space)
+
+    def _add(self, obs):
+        obs = dict(obs)
+        if "next" not in obs:
+            rig = getattr(self.env, "rig", None)
+            obs.update(route_obs(rig) if rig is not None
+                       else neutral_route_obs())
+        return obs
+
+    def reset(self, seed=None, options=None):
+        obs, info = super().reset(seed=seed, options=options)
+        return self._add(obs), info
+
+    def step(self, action):
+        obs, reward, terminated, truncated, info = super().step(action)
+        return self._add(obs), reward, terminated, truncated, info

@@ -78,7 +78,6 @@ def make_observation_space():
         "gear":        spaces.Box(low=0.0,             high=1.0,            shape=(1,),           dtype=np.float32),
         "ffb":         spaces.Box(low=-1.0,            high=1.0,            shape=(1,),           dtype=np.float32),
         "bev":         spaces.Box(low=0,               high=255,            shape=(1, BEV_N, BEV_N), dtype=np.uint8),
-        "road_bev":    spaces.Box(low=0.0,             high=1.0,            shape=(1, BEV_N, BEV_N), dtype=np.float32),
     })
 
 

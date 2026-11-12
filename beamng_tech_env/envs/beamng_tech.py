@@ -38,6 +38,7 @@ from beamng_tech_env.core.constants import (
     TCOM_PORT,
     EPISODE_TIMEOUT,
     action_to_gear,
+    gear_mask,
 )
 from beamng_tech_env.core.game import _dbg
 from beamng_tech_env.core.obs import reset_is_eval
@@ -707,8 +708,12 @@ class BeamNGTechEnv(BeamNGBaseEnv):
             throttle = 0.0
         # Absolute gear: the gear vector is one [0, 1] value per allowed gear
         # (reverse and 1st-4th); the max picks the gear, none above 0.5 means
-        # neutral; the game clamps the result to the car's range.
-        gear = action_to_gear(action[3:])
+        # neutral; the game clamps the result to the car's range. The gears
+        # that are invalid at the current airspeed are masked out (see
+        # gear_mask) so the agent can't select them (e.g. reverse while
+        # moving forward, or 4th at low speed).
+        airspeed_kph = float(np.linalg.norm(self.ego.state["vel"]) * 3.6)
+        gear = action_to_gear(action[3:] * gear_mask(airspeed_kph))
 
         if not self.free_driving and self._last_is_shifting:
             # The gearbox is mid-shift: the game's shift state machine needs a

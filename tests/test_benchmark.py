@@ -59,7 +59,7 @@ def test_obs_profile(env):
     # the leaf components are all called (directly or transitively) from
     # get_obs, so their combined time must not exceed the get_obs time
     leaves = ("bev_up", "bev_rot", "lidar_poll", "remove_road",
-              "lidar_bev", "bev_to_obs", "road_bev", "read_ffb")
+              "lidar_bev", "bev_to_obs", "read_ffb")
     leaf_sum = sum(per_step_ms[k] for k in leaves)
     assert leaf_sum <= per_step_ms["get_obs"] * 1.1 + 1e-6, (
         f"components exceed get_obs: {leaf_sum:.2f} > {per_step_ms['get_obs']:.2f} ms"
