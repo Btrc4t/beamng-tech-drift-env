@@ -164,28 +164,12 @@ def test_beams_on_corrected_lidar():
     assert bev_to_beams(correct_lidar_bev(bev, road))[10] < 1.0
 
 
-# -- obs_to_beams (corrected LiDAR BEV by default, road BEV fallback) ------
-
-def _road_bev(value=1.0):
-    return np.full((1, BEV_N, BEV_N), value, dtype=np.float32)
-
+# -- obs_to_beams (the (road-corrected) LiDAR BEV) -------------------------
 
 def test_obs_to_beams_uses_lidar_bev():
-    # a road-level LiDAR BEV reads full range; the road BEV (no drivable
-    # cells) is ignored when the LiDAR BEV is present
-    obs = {"bev": _bev(128), "road_bev": _road_bev(0.0)}
-    assert np.all(obs_to_beams(obs) == 1.0)
-    # an all-obstacle LiDAR BEV hits everywhere even with a drivable road BEV
-    obs = {"bev": _bev(255), "road_bev": _road_bev(1.0)}
-    assert np.all(obs_to_beams(obs) < 1.0)
-
-
-def test_obs_to_beams_falls_back_to_road_bev():
-    # no LiDAR BEV: the road BEV is used (drivable = full range, off-road = 0)
-    obs = {"road_bev": _road_bev(1.0)}
-    assert np.all(obs_to_beams(obs) == 1.0)
-    obs = {"road_bev": _road_bev(0.0)}
-    assert np.all(obs_to_beams(obs) == 0.0)
+    # a road-level LiDAR BEV reads full range, an all-obstacle BEV hits everywhere
+    assert np.all(obs_to_beams({"bev": _bev(128)}) == 1.0)
+    assert np.all(obs_to_beams({"bev": _bev(255)}) < 1.0)
 
 
 def test_obs_to_beams_batched():

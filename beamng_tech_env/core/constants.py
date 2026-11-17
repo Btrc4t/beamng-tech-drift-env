@@ -146,14 +146,10 @@ LIDAR_MAX_DIST   = 40.0                 # max range (m)
 LIDAR_DENSITY    = 50                   # point density (1 = dense, 100 = sparse)
 
 # ultrasonic-style beams: N_BEAMS radial distances, evenly spaced over
-# -135..+135 degrees (0 = travel direction, positive = left). Shared by the
-# LiDAR-derived beams (wrappers) and the road-network beams (core.roads).
+# -135..+135 degrees (0 = travel direction, positive = left). Computed from
+# the (road-corrected) LiDAR BEV (wrappers.bev_to_beams).
 N_BEAMS = 20
 BEAM_ANGLES = _numpy.linspace(-135.0, 135.0, N_BEAMS)
-# road beams: a beam that starts on a non-drivable cell (the car on a road
-# divider) looks past it, up to this distance, to the edge of the road it
-# enters; a beam with no road within it reads zero.
-BEAM_SKIP_MAX = 5.0    # (m)
 # road-network BEV: only segments at the car's height are rasterized - an
 # overpass or a road under a bridge is a different level and would otherwise
 # mark its top-down projection drivable. The car's state pos sits ~0.5 m

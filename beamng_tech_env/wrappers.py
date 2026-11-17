@@ -38,7 +38,6 @@ from beamng_tech_env.core.constants import (
     NEXT_DELTA_MAX,
     ROUTE_ANGLE_MAX,
 )
-from beamng_tech_env.core.roads import road_bev_to_beams
 
 _CELL = 2.0 * LIDAR_MAX_DIST / BEV_N
 
@@ -125,13 +124,10 @@ def bev_to_beams(bev) -> np.ndarray:
 
 def obs_to_beams(obs: dict) -> np.ndarray:
     """The 20 beams of a Dict observation (or of a batch of them, each obs an
-    array): from the (road-corrected) LiDAR BEV ("bev" - distance to the first
-    raised return) or the road BEV ("road_bev" - distance to the road edge)
-    when the LiDAR BEV is absent. A single obs (a (1, n, n) BEV) gives (20,);
-    a batch gives (..., 20)."""
-    if "bev" in obs:
-        return bev_to_beams(obs["bev"])
-    return road_bev_to_beams(obs["road_bev"])
+    array), from the (road-corrected) LiDAR BEV: the distance to the first
+    raised return. A single obs (a (1, n, n) BEV) gives (20,); a batch gives
+    (..., 20)."""
+    return bev_to_beams(obs["bev"])
 
 
 def beams_space(obs_space: gym.spaces.Dict, use_beams: bool = True) -> gym.spaces.Dict:
@@ -139,8 +135,7 @@ def beams_space(obs_space: gym.spaces.Dict, use_beams: bool = True) -> gym.space
     the default) or left as the raw BEV image."""
     if not use_beams:
         return obs_space
-    space = {k: v for k, v in obs_space.spaces.items()
-             if k not in ("bev", "road_bev")}
+    space = {k: v for k, v in obs_space.spaces.items() if k != "bev"}
     space["beams"] = gym.spaces.Box(0.0, 1.0, (N_BEAMS,), np.float32)
     return gym.spaces.Dict(space)
 
@@ -150,12 +145,10 @@ class BeamsWrapper(gym.Wrapper):
 
     The wrapped env is untouched (it still produces the BEV, which the
     TensorBoard callback and the data collector keep using); only the
-    observation handed to the policy changes: "bev" / "road_bev" are replaced
-    by "beams" (20 floats in [0, 1]). The beams are the distance to the first
-    raised return, from the (road-corrected) LiDAR BEV (the car's own returns
-    are already dropped from it, see obs.lidar_bev); when the LiDAR BEV is
-    absent they fall back to the road BEV (distance to the road edge -
-    core.roads.road_bev_to_beams).
+    observation handed to the policy changes: "bev" is replaced by "beams"
+    (20 floats in [0, 1]). The beams are the distance to the first raised
+    return, from the (road-corrected) LiDAR BEV (the car's own returns are
+    already dropped from it, see obs.lidar_bev).
     """
 
     def __init__(self, env: gym.Env):
@@ -166,7 +159,6 @@ class BeamsWrapper(gym.Wrapper):
         obs = dict(obs)
         obs["beams"] = obs_to_beams(obs)
         obs.pop("bev", None)
-        obs.pop("road_bev", None)
         return obs
 
     def reset(self, seed=None, options=None):

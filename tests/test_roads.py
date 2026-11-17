@@ -3,8 +3,7 @@
 ``RoadNetwork`` / ``nearby_road_edges`` filter a ``get_road_network`` result
 to the roads within a horizontal limit of the car (including intersecting
 roads, not just the one the car is on); ``roads_to_bev`` rasterizes them onto
-a grid; ``road_bev_to_beams`` raycasts the distance to the road edge per
-beam; ``car_grid_axes`` gives the world vectors for the grid axes.
+a grid; ``car_grid_axes`` gives the world vectors for the grid axes.
 """
 import numpy as np
 import pytest
@@ -27,7 +26,6 @@ from beamng_tech_env.core.roads import (
     display_route_game,
     nearby_road_edges,
     plan_route_game,
-    road_bev_to_beams,
     road_edge_arrays,
     roads_to_bev,
     roadsensor_polylines,
@@ -166,49 +164,6 @@ def test_rasterize_centerline_empty():
                                 [1, 0, 0], [0, 1, 0])
     assert bev.shape == (BEV_N, BEV_N)
     assert bev.sum() == 0.0
-
-
-def test_road_bev_to_beams():
-    near = nearby_road_edges(crossing_spec(), [0, 0, 0], limit_m=40.0)
-    bev = roads_to_bev(near, [0, 0, 0], n=BEV_N, range_m=LIDAR_MAX_DIST,
-                       fwd=[1, 0, 0], left=[0, 1, 0])
-    beams = road_bev_to_beams(bev)
-    assert beams.shape == (20,)
-    assert np.all((beams >= 0.0) & (beams <= 1.0))
-    # the lateral beams (near +/-90 deg) run along road_y to full range; the
-    # near-forward beams (no beam at exactly 0) leave the 6 m road_x early
-    assert beams[3] == 1.0 and beams[16] == 1.0
-    assert beams[10] < 1.0
-
-
-def test_road_bev_to_beams_all_road():
-    # a fully drivable grid: every beam reads full range
-    bev = np.ones((BEV_N, BEV_N), float)
-    assert np.all(road_bev_to_beams(bev) == 1.0)
-
-
-def test_road_bev_to_beams_no_road():
-    # a fully non-drivable grid: every beam reads zero (off the road at once)
-    bev = np.zeros((BEV_N, BEV_N), float)
-    assert np.all(road_bev_to_beams(bev) == 0.0)
-
-
-def test_road_bev_to_beams_car_on_divider():
-    # the car sits on a non-drivable patch (a road divider): the beams look
-    # past it to the edge of the road they enter, not zero
-    bev = np.ones((BEV_N, BEV_N), float)
-    bev[30:34, 30:34] = 0.0
-    assert np.all(road_bev_to_beams(bev) == 1.0)
-    # with no skip, the beams stop on the divider itself
-    assert np.all(road_bev_to_beams(bev, skip_m=0.0) == 0.0)
-
-
-def test_road_bev_to_beams_no_road_within_skip():
-    # the car is off-road and the nearest road is beyond the skip distance:
-    # the beams read zero (the car has left the road)
-    bev = np.zeros((BEV_N, BEV_N), float)
-    bev[0:8, :] = 1.0   # a road 30+ m ahead
-    assert np.all(road_bev_to_beams(bev) == 0.0)
 
 
 # -- RoadsSensor (navigraph) functions --------------------------------------

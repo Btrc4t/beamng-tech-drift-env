@@ -1,5 +1,5 @@
-"""Road-geometry math for the road sensor: derive a road BEV / road beams from
-the game's road data.
+"""Road-geometry math for the road sensor: derive a road BEV from the game's
+road data.
 
 The primary source is the **full navigraph**, fetched once from the game
 (``GetRoadGraph``) and cached in memory (:class:`Navigraph`): it is the whole
@@ -36,13 +36,10 @@ position to the nearest waypoint.
 
 All BEVs share one grid convention (matching the LiDAR BEV): row 0 = forward,
 col 0 = the car's left, 1.0 = drivable. Everything here is a function of plain
-data, so it can be unit-tested without launching BeamNG.tech. This is the
-exploration of road geometry as an alternative source for the ultrasonic-style
-beams: instead of the distance to the nearest LiDAR obstacle, the road beams
-give the distance to the road edge (how far the car can go in a direction
-before leaving the drivable road). A beam that starts on a non-drivable cell
-(the car on a road divider) looks past it, up to ``BEAM_SKIP_MAX``, to the
-edge of the road it enters.
+data, so it can be unit-tested without launching BeamNG.tech. The road grid is
+the road-surface reference: it marks the road cells of the road-corrected LiDAR
+BEV (obs.correct_lidar_bev) and gives the debug window its road surface
+outlines and centerline.
 """
 import heapq
 
@@ -50,9 +47,8 @@ import numpy as _numpy
 
 from beamng_tech_env.core.array import USE_CUPY, np, to_cpu, to_gpu
 from beamng_tech_env.core.constants import (
-    BEAM_ANGLES, BEAM_SKIP_MAX, BEV_N, LIDAR_MAX_DIST,
-    ON_ROAD_TOL, ROAD_BEV_Z_TOL, ROAD_SURFACE_TOL, WAYPOINT_DEBUG_MAX_DIST,
-    WAYPOINT_MERGE_DIST,
+    BEV_N, LIDAR_MAX_DIST, ON_ROAD_TOL, ROAD_BEV_Z_TOL, ROAD_SURFACE_TOL,
+    WAYPOINT_DEBUG_MAX_DIST, WAYPOINT_MERGE_DIST,
 )
 from beamng_tech_env.core.obs import bev_rotation_angle, drift_from_state
 
@@ -1697,62 +1693,3 @@ def display_route_game(bng, goal):
     )
     CommBase._send_recv(
         bng.connection, "QueueLuaCommandGE", chunk=chunk, resp=True)
-
-
-def _beam_table(n, range_m, angles):
-    """Sample points (rows, cols, radii, valid) for every beam angle.
-
-    Half-cell steps from the grid center out to the edge (mirrors
-    wrappers._beam_table, kept local so roads.py has no wrappers dependency
-    beyond the shared beam angles).
-    """
-    cell = 2.0 * range_m / n
-    half = 0.5 * cell
-    nrad = int(np.ceil(range_m / half))
-    radii = half * np.arange(nrad)
-    th = np.deg2rad(np.asarray(angles))
-    x = -np.outer(np.sin(th), radii)              # (nbeams, nrad) lateral
-    y = np.outer(np.cos(th), radii)               # (nbeams, nrad) forward
-    cols = np.clip(((x + range_m) / cell).astype(int), 0, n - 1)
-    rows = np.clip(((range_m - y) / cell).astype(int), 0, n - 1)
-    valid = (np.abs(x) < range_m) & (np.abs(y) < range_m)
-    return rows, cols, radii, valid
-
-
-def road_bev_to_beams(grid, angles=BEAM_ANGLES, n=BEV_N, range_m=LIDAR_MAX_DIST,
-                      skip_m=BEAM_SKIP_MAX):
-    """Distance to the road edge per beam, normalized to [0, 1] (1 = still on
-    the road at full range).
-
-    ``grid`` is a roads_to_bev output (1.0 = drivable, 0.0 = not), (n, n), with
-    a channel dim (1, n, n) / (..., 1, n, n), or batched (..., n, n). Each beam
-    raycasts from the grid center outward and stops at the first non-drivable
-    cell (the road edge); a beam that stays on the road to the edge reads full
-    range. A beam that starts on a non-drivable cell (the car on a road
-    divider) looks past it - up to ``skip_m`` - and reads the edge of the road
-    it enters; a beam with no road within ``skip_m`` reads zero. This is the
-    road-network analogue of wrappers.bev_to_beams (distance to the nearest
-    obstacle).
-    """
-    grid = np.asarray(grid, float)
-    if grid.shape[-2:] != (n, n):
-        raise ValueError(f"expected an {n}x{n} grid, got {grid.shape}")
-    if grid.ndim >= 3 and grid.shape[-3] == 1:
-        grid = grid[..., 0, :, :]
-    rows, cols, radii, valid = _beam_table(n, range_m, angles)
-    vals = grid[..., rows, cols]                       # (..., nbeams, nrad)
-    on_road = (vals >= 0.5) & valid
-    off = ~on_road
-    first_on = on_road.argmax(axis=-1)                 # 0 if the ray never enters a road
-    any_on = on_road.any(axis=-1)
-    # the ray may start on an obstacle the car is on (a road divider): skip
-    # the leading non-drivable cells (up to skip_m) and read the edge of the
-    # road the ray enters
-    idx = np.arange(radii.size)
-    after = off & (idx > first_on[..., None])
-    any_after = after.any(axis=-1)
-    first_after = after.argmax(axis=-1)
-    dist = np.where(any_on & (radii[first_on] <= skip_m),
-                    np.where(any_after, radii[first_after], range_m),
-                    0.0)
-    return to_cpu((dist / range_m).astype(np.float32))
