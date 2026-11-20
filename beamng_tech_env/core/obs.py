@@ -20,6 +20,7 @@ from beamng_tech_env.core.constants import (
     CAR_WID,
     CAR_Z_HI,
     CAR_Z_LO,
+    DAMAGE_HIT_DELTA,
     DRIFT_MAX_ANGLE,
     DRIFT_MIN_AIRSPEED,
     DRIFT_MIN_ANGLE,
@@ -168,7 +169,7 @@ def drift_rotation(drift_angle_deg):
     return np.cos(th), np.sin(th)
 
 
-def bev_rotation_angle(drift, gear=0):
+def bev_rotation_angle(drift, gear=0, damage_delta=0.0, prev_angle=None):
     """The BEV grid rotation (deg) for a drift reading: the drift angle,
     damped toward 0 below TRAVEL_ALIGN_MIN_KPH, or 0 while reversing in
     reverse gear.
@@ -179,7 +180,16 @@ def bev_rotation_angle(drift, gear=0):
     builds up. While moving backwards in gear -1 the grid stays aligned with
     the car's heading (angle 0); moving backwards in any other gear (e.g.
     rolling back in 1st) keeps the alignment.
+
+    On a step that registers a hit (``damage_delta`` at least
+    DAMAGE_HIT_DELTA) the travel direction is unreliable in the same way -
+    the car bounces and spins - so the rotation is not re-derived from the
+    crash pose: ``prev_angle`` (the previous step's rotation) is reused
+    unchanged. With no previous angle there is nothing to reuse, so the
+    normal reading applies.
     """
+    if damage_delta >= DAMAGE_HIT_DELTA and prev_angle is not None:
+        return float(prev_angle)
     if drift.get("reversing", False) and int(gear) == -1:
         return 0.0
     angle = drift.get("angle", 0.0)
@@ -190,7 +200,7 @@ def bev_rotation_angle(drift, gear=0):
 
 
 def lidar_bev(pc, state, drift, n=BEV_N, range_m=LIDAR_MAX_DIST, rot=None,
-              gear=0, in_car_frame=False):
+              gear=0, in_car_frame=False, rotation_angle=None):
     """Bird's eye view height grid: the car is in the center, the grid spans
     [-range_m, +range_m] around it, values are the highest LiDAR return per
     cell clamped to [0, 1] (0.5 = road level). Returns higher than
@@ -204,8 +214,14 @@ def lidar_bev(pc, state, drift, n=BEV_N, range_m=LIDAR_MAX_DIST, rot=None,
     (wrappers.bev_to_beams) read the grid as-is, with no car mask. The box is
     wide in x/y but narrow in z (CAR_Z_LO..CAR_Z_HI, the body height): only
     returns at the car's own height are cut, so the road and low obstacles
-    (a wall's base, a curb) survive even just outside the x/y box."""
-    angle = bev_rotation_angle(drift, gear)
+    (a wall's base, a curb) survive even just outside the x/y box.
+
+    ``rotation_angle`` (deg) overrides the grid rotation when the caller
+    already has this step's angle (the rig caches it per step, the damage
+    freeze included); it is derived from ``drift`` and ``gear`` when omitted.
+    """
+    angle = (float(rotation_angle) if rotation_angle is not None
+             else bev_rotation_angle(drift, gear))
     c, s = drift_rotation(angle)
 
     pc = np.asarray(pc, float)

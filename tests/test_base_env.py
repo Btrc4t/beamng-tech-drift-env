@@ -12,6 +12,7 @@ import pytest
 from beamng_tech_env.core.constants import (
     BEV_N,
     CHECKPOINT_DAMAGE,
+    DAMAGE_HIT_DELTA,
     SPAWN_DAMAGE_STEPS,
 )
 from beamng_tech_env.envs.base import BeamNGBaseEnv
@@ -122,6 +123,75 @@ def test_checkpoint_saved_unflipped():
         pos, quat = env._checkpoint
         assert pos == tuple(env.ego.state["pos"])
         assert quat == tuple(env.ego.state["rotation"])
+    finally:
+        env.close()
+
+
+def _drift_state(angle_deg, kph=50.0, time=0.0):
+    """A State snapshot drifting ``angle_deg`` off the heading: the heading is
+    +X and the velocity is rotated by the angle, so drift_from_state reports it."""
+    th = np.deg2rad(angle_deg)
+    v = kph / 3.6
+    return {"pos": [0.0, 0.0, 0.5],
+            "vel": [v * np.cos(th), v * np.sin(th), 0.0],
+            "dir": [1.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0],
+            "rotation": [1.0, 0.0, 0.0, 0.0], "time": time}
+
+
+def test_bev_rotation_freezes_on_a_damaged_step():
+    """The BEV grid rotation (the travel-direction alignment) comes from the
+    previous step on a step that registers damage: the crash pose has no
+    reliable travel direction, so the grid - and the road rasterized on the
+    same axes - would otherwise swing around the hit."""
+    env = BeamNGBaseEnv()
+    try:
+        ego = SimpleNamespace(state=_drift_state(30.0),
+                              sensors={"damage": {"damage": 0.0},
+                                       "electrics": {"gear": 3}})
+        env.rig.vehicle = ego
+        assert env.rig._bev_rotation_angle() == pytest.approx(30.0)
+        # the same step twice: the cached rotation, not a re-derivation
+        assert env.rig._bev_rotation_angle() == pytest.approx(30.0)
+        # the hit: the pose says a 150 deg spin, the damage total jumped
+        ego.state = _drift_state(150.0, time=1.0)
+        ego.sensors["damage"]["damage"] = DAMAGE_HIT_DELTA
+        assert env.rig._bev_rotation_angle() == pytest.approx(30.0)
+        # the grid axes use the same frozen rotation
+        _pos, fwd, _left = env.rig.bev_pose()
+        assert np.allclose(fwd, [np.cos(np.deg2rad(30.0)),
+                                 np.sin(np.deg2rad(30.0)), 0.0])
+        # a scratch below the hit threshold is not a crash: the angle is re-derived
+        ego.state = _drift_state(120.0, time=2.0)
+        ego.sensors["damage"]["damage"] += DAMAGE_HIT_DELTA / 2
+        assert env.rig._bev_rotation_angle() == pytest.approx(120.0)
+        # the step after the hit (no new damage): the pose is trusted again
+        ego.state = _drift_state(20.0, time=3.0)
+        assert env.rig._bev_rotation_angle() == pytest.approx(20.0)
+    finally:
+        env.close()
+
+
+def test_bev_rotation_stays_frozen_across_chained_hits():
+    """Consecutive hit steps chain: each one reuses the previous step's
+    rotation, which is itself the frozen one, so the grid holds the last
+    pre-crash alignment while the car keeps grinding. The freeze ends at the
+    first step that registers no new damage."""
+    env = BeamNGBaseEnv()
+    try:
+        ego = SimpleNamespace(state=_drift_state(30.0),
+                              sensors={"damage": {"damage": 0.0},
+                                       "electrics": {"gear": 3}})
+        env.rig.vehicle = ego
+        assert env.rig._bev_rotation_angle() == pytest.approx(30.0)
+        total = 0.0
+        for i, angle in enumerate((140.0, 160.0, 175.0), start=1):
+            total += DAMAGE_HIT_DELTA
+            ego.state = _drift_state(angle, time=float(i))
+            ego.sensors["damage"]["damage"] = total
+            assert env.rig._bev_rotation_angle() == pytest.approx(30.0)
+        # the spin settles without a new hit: the grid re-aligns to the pose
+        ego.state = _drift_state(120.0, time=4.0)
+        assert env.rig._bev_rotation_angle() == pytest.approx(120.0)
     finally:
         env.close()
 

@@ -37,6 +37,7 @@ from beamng_tech_env.core.constants import (
     ROAD_BEV_Z_TOL,
 )
 from beamng_tech_env.core.obs import (
+    bev_rotation_angle,
     bev_to_obs,
     car_bev_rotation,
     derive_imu,
@@ -129,6 +130,17 @@ class VehicleRig:
         self._on_road_value = None
         self._nearby_step = None
         self._nearby_value = None
+        # per-step cache (keyed on the State's time, see _state_time): the BEV
+        # grid rotation (deg) this step, shared by the LiDAR BEV, the road grid
+        # and the route geometry, and the damage the car took this step (the
+        # travel-direction freeze needs it, see _bev_rotation_angle).
+        # _bev_rot_angle holds the rotation of the last completed step, which
+        # is what a damaged step falls back to.
+        self._bev_rot_step = None
+        self._bev_rot_angle = 0.0
+        self._damage_step = None
+        self._damage_delta_value = 0.0
+        self._damage_total = 0.0
         # in-flight sensor request responses (see send_sensor_request)
         self._sensor_engine_resp = None
         self._sensor_vehicle_resp = None
@@ -259,6 +271,11 @@ class VehicleRig:
         self._on_road_value = None
         self._nearby_step = None
         self._nearby_value = None
+        self._bev_rot_step = None
+        self._bev_rot_angle = 0.0
+        self._damage_step = None
+        self._damage_delta_value = 0.0
+        self._damage_total = 0.0
         self._ffb_wheel_resp = None
         self._ffb_wheel_received = False
         self._ffb_value = 0.0
@@ -454,6 +471,62 @@ class VehicleRig:
         except (AttributeError, KeyError, TypeError, ValueError):
             return 0
 
+    def _damage_delta(self):
+        """The damage the car took in the current step: the Damage sensor's
+        cumulative total minus the total of the previous step (0.0 when the
+        sensor is unavailable or the car took no hit).
+
+        Cached per step (keyed on the State time, like the on-road cache) so
+        the several grid queries of one step agree instead of reading the same
+        hit as 0 the second time.
+        """
+        key = self._state_time()
+        if key is not None and self._damage_step == key:
+            return self._damage_delta_value
+        total = self._damage_total
+        try:
+            dmg = self.vehicle.sensors["damage"]
+            if isinstance(dmg, dict):
+                total = float(dmg.get("damage", 0.0))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+        delta = max(0.0, total - self._damage_total)
+        self._damage_step = key
+        self._damage_total = total
+        self._damage_delta_value = delta
+        return delta
+
+    def _bev_rotation_angle(self, drift=None):
+        """The BEV grid rotation (deg) for the current step: the drift-based
+        travel-direction alignment (obs.bev_rotation_angle), frozen to the
+        previous step's rotation on a step that registers damage.
+
+        The pose right after a hit has no reliable travel direction - the car
+        bounces and spins - so re-deriving the rotation from it would swing the
+        grid (and the road rasterized on the same axes) around the crash; reuse
+        of the last good rotation keeps the observation stable while the car
+        recovers.
+
+        Cached per step (keyed on the State time, like the on-road cache) so
+        the LiDAR BEV, the road grid and the route geometry share one rotation.
+        ``drift`` (a drift_from_state reading) may be passed by a caller that
+        already has one."""
+        key = self._state_time()
+        if key is not None and self._bev_rot_step == key:
+            return self._bev_rot_angle
+        angle = self._bev_rot_angle
+        try:
+            if drift is None:
+                drift = drift_from_state(self.vehicle.state)
+            angle = bev_rotation_angle(drift, self._gear(),
+                                       damage_delta=self._damage_delta(),
+                                       prev_angle=self._bev_rot_angle)
+        except Exception:
+            pass   # keep the previous step's rotation
+        self._bev_rot_step = key
+        self._bev_rot_angle = angle
+        return angle
+
     # -- observation --------------------------------------------------------
     def _bev_up(self):
         """The BEV's up axis (obs.car_bev_rotation's ``up``): the local road
@@ -588,7 +661,7 @@ class VehicleRig:
                 return None
             state = self.vehicle.state
             pos = np.asarray(state["pos"], float)
-            fwd, left = car_grid_axes(state, self._gear())
+            fwd, left = car_grid_axes(state, angle=self._bev_rotation_angle())
             route = self._route
             if route is None:
                 return None
@@ -622,7 +695,7 @@ class VehicleRig:
             if self.vehicle is not None and self._route is not None:
                 state = self.vehicle.state
                 pos = np.asarray(state["pos"], float)
-                fwd, left = car_grid_axes(state, self._gear())
+                fwd, left = car_grid_axes(state, angle=self._bev_rotation_angle())
                 rc = self._route_centerline_grid(pos, fwd, left)
                 if rc is not None:
                     return rc
@@ -640,7 +713,7 @@ class VehicleRig:
             if self.vehicle is not None and self._route is not None:
                 state = self.vehicle.state
                 pos = np.asarray(state["pos"], float)
-                fwd, left = car_grid_axes(state, self._gear())
+                fwd, left = car_grid_axes(state, angle=self._bev_rotation_angle())
                 rc = self._route_centerline_grid(pos, fwd, left)
                 if rc is not None:
                     return float(rc[1])
@@ -851,7 +924,7 @@ class VehicleRig:
                 return None
             state = self.vehicle.state
             pos = to_cpu(np.asarray(state["pos"], float))
-            fwd, left = car_grid_axes(state, self._gear())
+            fwd, left = car_grid_axes(state, angle=self._bev_rotation_angle())
             return (pos, to_cpu(fwd), to_cpu(left))
         except Exception:
             return None
@@ -975,7 +1048,7 @@ class VehicleRig:
                 self._navigraph = get_navigraph(self.beamng)
             state = self.vehicle.state
             pos = np.asarray(state["pos"], float)
-            fwd, left = car_grid_axes(state, self._gear())
+            fwd, left = car_grid_axes(state, angle=self._bev_rotation_angle())
             return self._navigraph.surface_outlines(pos, fwd=fwd, left=left)
         except Exception:
             return []
@@ -1005,6 +1078,11 @@ class VehicleRig:
             # cloud into the BEV frame; car_bev_rotation does H2D copies of the
             # State vectors, so computing it twice per step is wasteful)
             rot = car_bev_rotation(self.vehicle.state, up=self._bev_up())
+            # the grid rotation this step (the travel-direction alignment, frozen
+            # to the previous step's rotation on a damaged step, see
+            # _bev_rotation_angle); shared by the LiDAR BEV and the road grids so
+            # they all use the same axes
+            angle = self._bev_rotation_angle(drift)
             # the LiDAR point cloud with the road surface removed (the returns
             # within ROAD_SURFACE_TOL of the road surface are dropped on-road),
             # so the BEV reads the road as empty (road level) and only the
@@ -1014,7 +1092,7 @@ class VehicleRig:
             # car-body mask
             pc = self._remove_road_surface(self.poll_lidar_points(), rot)
             bev = bev_to_obs(lidar_bev(pc, self.vehicle.state, drift, n=BEV_N,
-                                       rot=rot, gear=self._gear(),
+                                       rot=rot, rotation_angle=angle,
                                        in_car_frame=True))
         if self._pc_stream is not None:
             self._pc_stream.synchronize()

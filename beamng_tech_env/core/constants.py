@@ -137,6 +137,11 @@ BEV_AGGRESSIVE_LEVEL = 240  # uint8
 # to 0 and the grid stays aligned with the car's heading (see
 # obs.bev_rotation_angle).
 TRAVEL_ALIGN_MIN_KPH = 7.0  # kph
+# a step that registers a hit (the damage sensor's total rising by at least
+# this much) has an unreliable travel direction too: the car bounces and
+# spins, so the grid keeps the previous step's rotation instead of re-deriving
+# it from the crash pose (see obs.bev_rotation_angle)
+DAMAGE_HIT_DELTA     = 0.1  # damage units, the per-step increase that counts as a hit
 # LiDAR: full 360-degree scan, attached to the ego car's roof
 # We rotate the display / observation to the travel direction.
 LIDAR_RES_V      = 64                   # vertical resolution (number of horizontal slices)

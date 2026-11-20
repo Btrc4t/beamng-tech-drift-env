@@ -12,6 +12,7 @@ from beamng_tech_env.core.constants import (
     BEV_MAX_HEIGHT,
     BEV_N,
     BEV_ROAD_LEVEL,
+    DAMAGE_HIT_DELTA,
     LIDAR_MAX_DIST,
     TRAVEL_ALIGN_MIN_KPH,
 )
@@ -161,6 +162,51 @@ def test_rotation_angle_reversing_in_reverse_gear_is_0():
     # not reversing: the drift angle is used (any gear)
     assert bev_rotation_angle(
         {"angle": 30.0, "airSpeed": 50.0, "reversing": False}, -1) == 30.0
+
+
+def test_rotation_angle_freezes_on_damage():
+    # a step that registers a hit has no reliable travel direction (the car
+    # bounces and spins), so the previous step's rotation is reused unchanged
+    assert bev_rotation_angle({"angle": 150.0, "airSpeed": 40.0}, 3,
+                              damage_delta=DAMAGE_HIT_DELTA,
+                              prev_angle=30.0) == 30.0
+    # the freeze beats the other gates: neither the at-rest damping nor the
+    # reverse-gear rule re-derives the rotation from the crash pose
+    assert bev_rotation_angle({"angle": 150.0, "airSpeed": 0.0}, 3,
+                              damage_delta=100.0, prev_angle=30.0) == 30.0
+    assert bev_rotation_angle({"angle": 150.0, "airSpeed": 40.0,
+                              "reversing": True}, -1,
+                              damage_delta=100.0, prev_angle=30.0) == 30.0
+    # a scratch below the hit threshold is not a crash: the drift reading applies
+    assert bev_rotation_angle({"angle": 150.0, "airSpeed": 40.0}, 3,
+                              damage_delta=DAMAGE_HIT_DELTA / 2,
+                              prev_angle=30.0) == 150.0
+    # with no previous rotation there is nothing to reuse
+    assert bev_rotation_angle({"angle": 150.0, "airSpeed": 40.0}, 3,
+                              damage_delta=100.0) == 150.0
+
+
+def test_bev_rotation_override_matches_drift():
+    # the caller-supplied rotation is equivalent to the drift-derived one
+    pts = [[10.0, 5.0, 0.0], [-8.0, -3.0, 0.5], [3.0, -12.0, 1.0]]
+    drift = {"angle": 30.0, "airSpeed": 50.0}
+    pc = np.asarray(pts, dtype=np.float32)
+    override = bev_to_obs(lidar_bev(pc, STATE, drift, rotation_angle=30.0))[0]
+    assert np.array_equal(override, render(pts, drift))
+
+
+def test_bev_damage_freeze_reuses_previous_rotation():
+    # on a hit step the grid is the previous step's grid, not the one the crash
+    # pose would give (the rig caches and freezes the rotation, see _bev_rotation_angle)
+    pts = [[10.0, 5.0, 0.0], [-8.0, -3.0, 0.5], [3.0, -12.0, 1.0]]
+    crash = {"angle": 150.0, "airSpeed": 40.0}
+    frozen = bev_rotation_angle(crash, 3, damage_delta=5.0, prev_angle=30.0)
+    pc = np.asarray(pts, dtype=np.float32)
+    with_freeze = bev_to_obs(lidar_bev(pc, STATE, crash,
+                                       rotation_angle=frozen))[0]
+    assert np.array_equal(with_freeze, render(pts, {"angle": 30.0,
+                                                    "airSpeed": 50.0}))
+    assert not np.array_equal(with_freeze, render(pts, crash))
 
 
 def test_bev_rotation_damps_below_limit():

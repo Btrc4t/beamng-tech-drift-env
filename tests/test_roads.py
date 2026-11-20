@@ -348,6 +348,14 @@ def test_car_grid_axes_drift_aligns_with_travel():
     assert np.allclose(left, np.cross([0.0, 0.0, 1.0], fwd))
 
 
+def test_car_grid_axes_explicit_angle_wins():
+    # a caller-supplied rotation (the rig's cached per-step angle, frozen to
+    # the previous step's on a damaged step) overrides the one the pose gives
+    fwd, left = car_grid_axes(_state(vel=(10.0, 0.0, 0.0)), gear=3, angle=90.0)
+    assert np.allclose(fwd, [0.0, 1.0, 0.0])
+    assert np.allclose(left, [-1.0, 0.0, 0.0])
+
+
 # -- Navigraph (the full cached network) ------------------------------------
 
 def _navigraph_data(segments, normals=None):

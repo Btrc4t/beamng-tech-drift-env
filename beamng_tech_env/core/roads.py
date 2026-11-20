@@ -124,7 +124,7 @@ else:
     _RASTER_KERNEL = None
 
 
-def car_grid_axes(state, gear=0, drift=None):
+def car_grid_axes(state, gear=0, drift=None, angle=None):
     """The world vectors for the road BEV's grid axes (fwd = grid "up",
     left = grid "right"), aligned the same way the LiDAR BEV is (travel
     direction, damped toward the heading below TRAVEL_ALIGN_MIN_KPH, the
@@ -133,13 +133,19 @@ def car_grid_axes(state, gear=0, drift=None):
     ``drift`` (a drift_from_state reading) may be passed by a caller that
     already has one to skip a second drift_from_state - that call does H2D
     copies of the State vectors and a sync, so recomputing it here would
-    double that cost."""
+    double that cost. ``angle`` (deg) overrides the rotation outright when the
+    caller already has this step's value (the rig caches it per step, the
+    damage freeze included); it is derived from ``drift`` and ``gear`` when
+    omitted."""
     dirv = np.asarray(state["dir"], float); dirv /= np.linalg.norm(dirv)
     up = np.asarray(state["up"], float); up /= np.linalg.norm(up)
     left = np.cross(up, dirv); left /= np.linalg.norm(left)
-    if drift is None:
-        drift = drift_from_state(state)
-    theta = np.deg2rad(bev_rotation_angle(drift, gear))
+    if angle is None:
+        if drift is None:
+            drift = drift_from_state(state)
+        theta = np.deg2rad(bev_rotation_angle(drift, gear))
+    else:
+        theta = np.deg2rad(float(angle))
     fwd = np.cos(theta) * dirv + np.sin(theta) * left
     left_grid = np.cross(up, fwd); left_grid /= np.linalg.norm(left_grid)
     return fwd, left_grid
