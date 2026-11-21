@@ -1,90 +1,219 @@
 """Shared constants for the BeamNG.tech drift environments.
 
-Moved out of the (former) monolithic env module so the drive and replay
-environments, and any future ones, share a single source of truth for the
-tuning values, sensor limits and tcom ports.
+The drive and replay environments share one source of truth for the tuning
+values, sensor limits and tcom ports.
 
 The array-valued data (BEAM_ANGLES, the gear one-hot) is plain numpy: it is
 small, shared with the numpy-based callers (the env's action encoding, the
 dataset, the debug window), and the cupy hot path converts it where it needs
 it (core.roads / wrappers beam tables).
 """
+
 import numpy as _numpy
 
 from beamng_tech_env.core.array import np
 
 # general limits
-DAMAGE_LIMIT        = 1000
-EPISODE_TIMEOUT     = 60.0
-FPS                 = 20   # physics tick rate (fixed by the engine, step(1) = 50 ms of sim time)
-TICK_DT             = 1.0 / FPS  # one physics tick in seconds (0.05 s)
-RENDER_FPS          = 120  # render loop rate: how often the game's main loop wakes up to process socket requests
-REALTIME_FPS_LIMIT  = 40   # render cap used for real-time (1x) pacing, see GameDriver.set_realtime
-FPS_FACTOR          = 1
-TCOM_PORT           = 25252  # tcom port: connect to a game here, or launch one on it
-# distance reward: a signed reward on the change in distance to the nearest
-# route waypoint (gate) - positive when the car closes in on it, negative
-# when it moves away (the delta is clamped to the distance travelled in the
-# step, so passing a gate cannot produce a spike)
-WAYPOINT_RATE        = 1.0   # reward per metre of waypoint-distance change
+DAMAGE_LIMIT = 10  # damage above this ends the episode: light contact is tolerated
+EPISODE_TIMEOUT = 60.0
+FPS = 20  # physics tick rate (fixed by the engine, step(1) = 50 ms of sim time)
+TICK_DT = 1.0 / FPS  # one physics tick in seconds (0.05 s)
+RENDER_FPS = (
+    120  # render loop rate: how often the game's main loop wakes up to process socket requests
+)
+REALTIME_FPS_LIMIT = 40  # render cap used for real-time (1x) pacing, see GameDriver.set_realtime
+FPS_FACTOR = 1
+TCOM_PORT = 25252  # tcom port: connect to a game here, or launch one on it
+# the map the environments drive on, a BeamNG.tech level name; the envs take it
+# as an argument, this is only the default
+DEFAULT_LEVEL = "west_coast_usa"
+# route progress reward: a signed reward on the change in arc length along the
+# route (the arc length of the route point nearest the car), positive when the
+# car advances forward along the route and negative when it falls back (the
+# delta is clamped to the distance travelled in the step, so a jump of the
+# nearest route point cannot produce a spike)
+WAYPOINT_RATE = 0.75  # reward per metre of route progress
+# distance-reward ceiling: route progress pays only up to the metres the car can
+# cover in one tick at this speed, so once it is faster than 50 kph, driving
+# faster earns no extra distance reward per step (the drift term still does).
+# Without a ceiling the distance term grows with speed, which trains the agent
+# to floor the throttle instead of holding a drift. 0 = no ceiling.
+DISTANCE_REWARD_MAX_KMH = 50.0
+DISTANCE_REWARD_MAX_DELTA = DISTANCE_REWARD_MAX_KMH / 3.6 * TICK_DT  # m per tick
+# drifting: this fraction of the drift score added this step becomes reward, up
+# to DRIFT_REWARD_MAX per step
+DRIFT_REWARD_PCT = 0.25
+DRIFT_REWARD_MAX = 0.8  # reward ceiling from drifting in a single step
+# reward deadband: a total whose absolute value is below this is rounded to 0.
+# It is meant for the per-step jitter of a parked car (well under a millimetre
+# of route progress), not for slow driving: anything above it is real movement,
+# forward or backward, and has to reach the agent with its sign.
+REWARD_DEADBAND = 0.001
 # waypoint merging: consecutive route waypoints (gates) closer than this are
 # merged at their midpoint (a graph node boundary can land within a couple of
 # metres of a 10 m grid target, and two nearly coincident gates are a
 # degenerate target and a degenerate spawn orientation)
-WAYPOINT_MERGE_DIST  = 2.0   # (m)
+WAYPOINT_MERGE_DIST = 2.0  # (m)
 # debug window: only the next waypoints (gates) within this route distance of
 # the car are sent to the window (the cleared gates behind it and the far
 # gates ahead are dropped), so the window draws the near future of the route,
 # not the whole thing (see rig.route_waypoints / Route.active_gates)
-WAYPOINT_DEBUG_MAX_DIST = 100.0   # (m of route)
+WAYPOINT_DEBUG_MAX_DIST = 100.0  # (m of route)
 # route start skip: the route's leading waypoints (gates) are treated as
-# already passed - the game's pathfinding can start with a short
-# "align with the road" segment that runs backwards from the spawn (its
-# start snap lands behind the car), so the car would drive backwards
-# through the first waypoints before heading to the goal. The route is
-# walked forward and truncated at the first sharp turn (the differential
-# waypoint angle over 90 deg - the end of that backwards segment), up to a
-# max of N waypoints (a straight route skips the max); the car spawns at
-# the cut waypoint, facing the next one (see
-# BeamNGTechEnv._apply_route_skip)
+# already passed - the game's pathfinding can start with a segment that runs
+# backwards from the spawn (its start snap lands behind the car), so the car
+# would drive backwards through the first waypoints before heading to the goal.
+# That stretch is skipped only where the route provably doubles back: it either
+# turns more than ROUTE_SKIP_TURN_ANGLE at a waypoint, or comes back within
+# ROUTE_SKIP_BACK_DIST of ground it already ran through, heading the other way.
+# A route that never does either is driven whole - the search stops after
+# ROUTE_SKIP_WAYPOINTS waypoints and skips nothing, rather than assuming the
+# first N waypoints are behind the car. When the tail a cut leaves doubles back
+# again, it is cut the same way, up to the same total. The car then spawns at
+# the cut waypoint, facing along the tail's first stretch of centerline (see
+# BeamNGTechEnv._apply_route_skip and _orient_to_route)
 ROUTE_SKIP_WAYPOINTS = 29
-# route length: the driven route (after the start skip) must be longer
-# than the farthest the car can travel in one episode - EPISODE_TIMEOUT
-# at ROUTE_MAX_SPEED, a speed above the fixed car's top speed, so a full
-# 60 s episode can never traverse the whole route; _plan_route retries
-# with fresh random goals until a route is long enough (past the cap it
-# keeps the longest route found)
-ROUTE_MAX_SPEED     = 60.0   # m/s (~216 kph, above the fixed car's top speed)
-ROUTE_MIN_LENGTH    = ROUTE_MAX_SPEED * EPISODE_TIMEOUT   # 3600 m
+# the waypoint turn (deg) that counts as the end of the backwards segment
+ROUTE_SKIP_TURN_ANGLE = 90.0
+# how close (metres) a waypoint has to be to ground the route already ran
+# through for that to count as a return. Gates are about 10 m apart, so this
+# has to be a little more than one gate spacing: a route heading back over the
+# same road lands its gates within this distance of the outward ones
+ROUTE_SKIP_BACK_DIST = 15.0
+# route length: the driven route (after the start skip) must be long enough
+# that a full EPISODE_TIMEOUT run cannot traverse it, so an episode ends on
+# the timer rather than at the route end; _plan_route retries with fresh
+# random goals until a route is long enough (past the cap it keeps the
+# longest route found). Half ROUTE_MAX_SPEED (the fastest the fixed car can go)
+# is the fastest a drift run realistically holds, so 1.8 km is well beyond what
+# a 60 s episode covers.
+ROUTE_MAX_SPEED = 60.0  # m/s (~216 kph, above the fixed car's top speed)
+ROUTE_MIN_LENGTH = (ROUTE_MAX_SPEED / 2) * EPISODE_TIMEOUT  # 1800 m
 # route planning: the max random goals _plan_route tries before settling
 # for the longest route found (or giving up - no route)
 ROUTE_PLAN_ATTEMPTS = 10
+# regenerating a route from a recording (data.regenerate --lidar): the route is
+# the legs the game's pathfinding plans between the recording's start and end,
+# so a leg counts as diverging when the driving strays further than this many
+# metres from its centerline - only then is the leg split at that point and the
+# two halves planned as routes of their own (core.roads.recording_route). No
+# recorded pose in a dataset is allowed to sit further than this from the route
+# it was generated for
+ROUTE_DIVERGENCE_MAX = 20.0
+# route progress: the reward credits progress by projecting the car onto the
+# route's centerline along the line through the car perpendicular to it
+# (core.roads.Route.progress_on_route). When that perpendicular meets no part
+# of the route - the car is past either end of it, or further from it than this
+# many metres - there is no progress to credit, the step earns no route reward
+# at all, and the episode is truncated: a car that has left the route is no
+# longer driving the episode it was given. Same corridor as
+# ROUTE_DIVERGENCE_MAX: a recording whose poses stray that far from the route is
+# rejected at generation time, so a live car that gets this far off the route
+# has really left it
+ROUTE_PROGRESS_MAX_DIST = ROUTE_DIVERGENCE_MAX
+# how far past the route's first and last point the perpendicular is still
+# allowed to land (metres). The route starts at the spawn pose, so a car idling
+# a few metres behind it - or one that has just crossed the finish point - is on
+# the route, not off it; without this, the perpendicular would miss the end
+# segments and cut the episode at the first step
+ROUTE_PROGRESS_END_MARGIN = 5.0
+# how much of the route's centerline decides which way the spawned car faces
+# (see BeamNGTechEnv._orient_to_route and Route.start_direction). The first
+# waypoint is the spawn itself, and the next one can be a graph node within a
+# metre of it, so facing "the second waypoint" would turn the car on a
+# direction that is mostly noise
+ROUTE_ORIENT_DIST = 10.0  # (m of route)
+# a polyline segment shorter than this is a stitch rather than a stretch the
+# route travels: the game's pathfinding joins the car to the nearest graph node
+# (and sometimes stitches two nodes a metre apart). Where the car sits on one,
+# the route's direction is read off the arc ahead instead (see Route.tangent);
+# otherwise a spawn facing along its own route measures as facing back along it
+ROUTE_STITCH_MAX = 2.0  # (m of polyline segment)
+# how far (metres of arc) the route progress may move from the previous step's
+# value. A step moves the car at most a couple of metres, so the centerline
+# segment the car is on is found near the last one rather than at the globally
+# nearest point: a route that passes close to a part of itself further along
+# (a hairpin, a road it comes back onto) would otherwise read the car as being
+# a kilometre into its own route, and the reward and the attack angle would be
+# measured against the wrong stretch of it (see Route.progress_on_route's
+# near_s)
+ROUTE_PROGRESS_TRACK_WINDOW = 50.0  # (m of arc)
+# the most legs a regenerated route may be joined from: past it the recording is
+# rejected rather than given a route the driving does not follow. Drift
+# recordings wander enough that the game's plans need a fair number of legs
+# before every one of them matches the driving
+ROUTE_LEG_LIMIT = 64
+# a leg shorter than this (metres of road between its ends) is not worth
+# planning: the game's pathfinder has nothing to route between two poses that
+# are effectively the same point, so splitting a leg that finely loses the whole
+# chain
+ROUTE_MIN_LEG_ARC = 5.0
+# the most legs the evenly spaced hop chain (core.roads.recording_route) may be
+# joined from. Its legs are short stretches of the road the car took, so a
+# long recording needs many more of them than the split chain, and the recording
+# is only rejected when even those hops fail to match the driving
+ROUTE_HOP_LEG_LIMIT = 256
 
 # checkpoint: respawn at the last undamaged pose so a crash doesn't force the
 # agent to repeat the whole episode from the start
-CHECKPOINT_DAMAGE   = 1.0   # damage below this counts as "undamaged"
+CHECKPOINT_DAMAGE = 1.0  # damage below this counts as "undamaged"
 # spawn verification: damage within this many steps of a spawn means the
 # saved spawn point is bad (the car hit something right after spawning), so
 # it is invalidated and the next reset picks a waypoint
-SPAWN_DAMAGE_STEPS  = 5
+SPAWN_DAMAGE_STEPS = 5
+# spawn grace: the first steps after a spawn can read a negative total - the
+# route progress jitters as the game settles the car, and a respawn pose is
+# only re-oriented once the route is planned - so an episode never opens on a
+# loss. The floor applies to the step total, not the individual components
+SPAWN_GRACE_STEPS = 5  # steps after a spawn whose reward is floored at 0.0
 # progress timeout: if the car covers less than this in a rolling window, the
 # episode is truncated (it has stopped making forward progress)
 PROGRESS_WINDOW_SECONDS = 15.0  # rolling window length (s)
-PROGRESS_MIN_DISTANCE   = 15.0  # min metres in the window before truncation
-# off-road / reversing: the total reward is scaled down while the car is off
-# the road (the env's on_road determination is False) or moving backwards
-# (the drift data's reversing flag); when both apply, the lowest multiplier
-# wins (the two never stack)
-OFFROAD_REWARD_MULT   = 0.2
-REVERSING_REWARD_MULT = 0.5
+PROGRESS_MIN_DISTANCE = 15.0  # min metres in the window before truncation
+# reward floor: if the mean reward per step over a rolling window stays below
+# this, the car is doing nothing worth training on (idling, crawling, spinning
+# in place), so the episode is truncated. It applies to agent-driven episodes
+# only: a human pausing at a junction would end their episode and resume at the
+# same pose, re-triggering it at once
+REWARD_WINDOW_SECONDS = 5.0  # rolling window length (s)
+REWARD_MIN_PER_STEP = 0.05  # mean reward per step below which the episode ends
+# how often such an episode also gives up its respawn pose: the car is idling
+# where it stopped, so the last undamaged pose is only sometimes worth
+# respawning to. 0 always resumes at the pose the episode ended in, 1 always
+# starts the next episode at a fresh waypoint
+IDLE_SPAWN_CHANGE_CHANCE = 0.05  # probability, per idle-truncated episode
+# off-road: the total reward is scaled down while the car is off the road (the
+# env's on_road determination is False).
+OFFROAD_REWARD_MULT = 0.2
+# reversing (the drift data's ``reversing`` flag) replaces the reward instead of
+# scaling it: a car moving backwards can't make route progress, so its reward is
+# how much the attack angle on the centerline closed this step (see
+# reward.compute_reward). A 90 deg realign is worth 1.8 reward, about two metres
+# of forward progress.
+ALIGN_REWARD_RATE = 0.02  # reward per degree of attack-angle reduction
+# how much attack-angle change a single step may pay for. The attack angle is
+# measured against the route segment nearest the car, so a tangent flip at a
+# junction (or a spin) can change it by close to 180 deg in one step; without a
+# cap that single step would out-earn a whole episode of driving.
+ALIGN_REWARD_MAX_DELTA = 45.0  # deg per step
 
 # tcom has no protocol-level timeout: if the game wedges in an internal
 # blocking state (scenario restart, vehicle spawn, vehicle connection),
 # every request waits forever. These limits detect that and restart the game.
-STEP_TIMEOUT        = 10.0   # s; a normal step round trip is well under 1 s
-RESET_TIMEOUT       = 90.0   # s; a normal reset (restart + respawn) is 5-15 s
-SETUP_TIMEOUT       = 180.0  # s; recovery includes a game launch + map load, which can take minutes
-MAX_HANG_RECOVERIES = 5      # consecutive unresponsive games before giving up
+STEP_TIMEOUT = 10.0  # s; a normal step round trip is well under 1 s
+RESET_TIMEOUT = 45.0  # s; a normal reset (restart + respawn) is 5-15 s
+SETUP_TIMEOUT = 120.0  # s; a setup on a game that is already running
+# the first setup in a process launches the game and loads the map cold, which
+# can take several minutes: using the short SETUP_TIMEOUT for it reads a
+# slow-but-healthy game as a wedged one, kills it and relaunches it (which costs
+# minutes more, and repeats until the game warms up)
+FIRST_SETUP_TIMEOUT = 600.0  # s
+MAX_HANG_RECOVERIES = 5  # consecutive unresponsive games before giving up
+# the last recovery attempt kills the wedged game even when we only connected
+# to it (no process handle), then waits this long before reconnecting: a game
+# hard-locked in the driver keeps its tcom port open after being killed, and
+# reconnecting to that corpse just blocks until the setup timeout again.
+FINAL_RECOVERY_WAIT = 10.0  # s
 # the game leaks 2 shared-memory fds per LiDAR lifecycle (its C++ removeSensor
 # never closes them); once the total fd count approaches the 1024 limit of
 # select()'s fd_set, the tcom server's checkMessages() dies with "descriptor
@@ -94,39 +223,103 @@ MAX_HANG_RECOVERIES = 5      # consecutive unresponsive games before giving up
 # can't read a remote /proc).
 MAX_GAME_FDS = 900
 
-# human mode: the driver's wheel (electrics.steering, in degrees) is normalised
-# by the car's steering wheel lock back into the [-1, 1] action space; this is
+# the wheel angle (electrics.steering, in degrees) is divided by the car's
+# steering wheel lock to get the normalised value tcom Control expects; this is
 # the fallback if the lock can't be read from the game
 DEFAULT_STEERING_WHEEL_LOCK = 450.0  # deg
 
-# drift band, mirrored from the game's driftOptions (drift.lua:86-98)
-DRIFT_MIN_ANGLE    = 7.0    # deg, below this is not a drift
-DRIFT_MAX_ANGLE    = 165.0  # deg, above this is a spin
-DRIFT_MIN_AIRSPEED = 25.0    # kph, minimum speed to count as drifting
+# Steering is one [0, 1] value per direction (STEERING_AXES: left and right).
+# The bigger value sets the direction and the difference between the two sets how
+# far, so the wheel goes to (max - min) * lock towards the winning side: equal
+# values leave it centred. The whole range (-lock .. +lock) is reachable, and on
+# a 450 deg car full lock is 450 deg.
+STEERING_AXES = 2  # the steering axes in the action space (left, right)
+
+
+def steering_position_from_action(values, lock: float = DEFAULT_STEERING_WHEEL_LOCK) -> float:
+    """The wheel angle (deg) an action's steering pair commands.
+
+    left - right (negated into the wheel's convention: negative = left, positive
+    = right), scaled by the car's wheel lock. The winner is the larger axis and
+    the amount is max - min, so an equal pair cancels to 0 deg.
+
+    This is what keeps SB3's clipping harmless: the policy's Gaussian outputs
+    saturate at the action bounds, and a policy that drives both axes to 1.0
+    nets out to a centred wheel instead of ratcheting to one extreme.
+    """
+    left, right = (float(value) for value in _numpy.asarray(values, float)[:STEERING_AXES])
+    ratio = max(-1.0, min(1.0, right - left))
+    return lock * ratio
+
+
+def steering_action_from_position(deg: float, lock: float = DEFAULT_STEERING_WHEEL_LOCK):
+    """Encode a wheel angle (deg) as the action's steering pair.
+
+    The angle lands entirely on the axis of its direction, as a fraction of the
+    lock (a centred wheel is [0, 0], full left is [1, 0]). Used to record a wheel
+    angle a human or a replay actually had into the action space.
+    """
+    ratio = max(-1.0, min(1.0, float(deg) / lock))
+    return _numpy.array([-ratio if ratio < 0 else 0.0,
+                         ratio if ratio > 0 else 0.0], dtype=_numpy.float32)
+
+
+def wheel_position_deg(electrics_steering) -> float:
+    """The wheel position (deg) the car actually has, in the steering action's
+    convention (negative = left, positive = right).
+
+    The game stores the wheel angle in the electrics sensor negated relative to
+    the steering input it applies (lua/vehicle/hydros.lua: ``electrics.steering
+    = -toInputSpace(steeringHydro, steeringHydro.state) * steeringWheelLock``),
+    so a wheel turned to the left reads as a positive angle. Negating it back
+    keeps the observation and the recorded human action consistent with the
+    steering axes the action space sends.
+    """
+    return -float(electrics_steering or 0.0)
+
+
+# drift band, mirrored from the game's driftOptions (drift.lua:86-98); the
+# airspeed threshold is deliberately lower than the game's 25 kph so a slow car
+# can still earn drift reward while it is learning to get moving
+DRIFT_MIN_ANGLE = 7.0  # deg, below this is not a drift
+DRIFT_MAX_ANGLE = 165.0  # deg, above this is a spin
+DRIFT_MIN_AIRSPEED = 10.0  # kph, minimum speed to count as drifting
 
 # sensor value limits
-IMU_ACC_MAX      = 20.0   # m/s^2  (~2 g per axis, covers hard drift loads)
-IMU_ANGVEL_MAX   = 10.0   # rad/s
-ANGLE_MAX        = 180.0  # drift angle, deg -> [-1, 1]
+IMU_ACC_MAX = 20.0  # m/s^2  (~2 g per axis, covers hard drift loads)
+IMU_ANGVEL_MAX = 10.0  # rad/s
+ANGLE_MAX = 180.0  # drift angle, deg -> [-1, 1]
 # route observation channels (wrappers.RouteObsWrapper): the delta to the
 # next route waypoint (gate) per axis divided by NEXT_DELTA_MAX, and the
 # attack angle / route turn windows divided by ROUTE_ANGLE_MAX, all -> [-1, 1]
-NEXT_DELTA_MAX   = 50.0   # (m) next-waypoint delta -> [-1, 1]
-ROUTE_ANGLE_MAX  = 180.0  # (deg) attack angle / turn windows -> [-1, 1]
+NEXT_DELTA_MAX = 50.0  # (m) next-waypoint delta -> [-1, 1]
+ROUTE_ANGLE_MAX = 180.0  # (deg) attack angle / turn windows -> [-1, 1]
 AIRSPEED_MAX_KPH = 300.0  # kph -> [0, 1]
-BEV_N            = 64     # LiDAR BEV grid size
+BEV_N_RAW = 256  # LiDAR BEV grid size: the grid the point cloud is binned into
+BEV_N = 64       # the BEV the observation uses (BEV_N_RAW downscaled to it)
+BEV_SCALE = BEV_N_RAW // BEV_N  # the downscaling factor between the two grids
 # ego body box: drops the car's own LiDAR returns at the point-cloud stage.
 # x/y are enlarged to cover the full LiDAR-visible body (the roof LiDAR
-# catches the spoiler when stopped and the banked front while drifting); the
-# narrow z band (CAR_Z_LO..CAR_Z_HI, the body height) is what makes the large
-# x/y safe - only returns at the car's own height are cut, so the road and
-# low obstacles (a wall's base, a curb) just outside the box keep their
-# points and read as obstacles.
-CAR_LEN, CAR_WID = 6.0, 3.0   # (m) ego footprint: |x| <= CAR_LEN/2, |y| <= CAR_WID/2
-CAR_Z_LO, CAR_Z_HI = 1.0, 1.4  # (m) body-height band: only returns here are dropped
-Z_LO, Z_HI       = -1.0, 1.0   # (m) road band: squeeze the scale so the raised divider pops
-BEV_MAX_HEIGHT   = 2.0    # (m) drop LiDAR returns above this (tunnel/overpass ceilings)
-BEV_ROAD_LEVEL   = 128    # uint8 value of the 0.5 road level (0.5 * 255, rounded)
+# catches the spoiler when stopped and the banked front while drifting); the z
+# band starts at the body height the roof LiDAR actually sees and runs up to
+# just under the BEV height cap, so the roof line, the spoiler and the rear
+# window do not survive as phantom returns painted onto the car. Anything
+# outside the x/y footprint keeps its points at every height, so the road and
+# the low parts of an obstacle that passes through the footprint (a wall's
+# base, a curb beside the car) still read as returns.
+CAR_LEN, CAR_WID = 6.0, 3.0  # (m) ego footprint: |x| <= CAR_LEN/2, |y| <= CAR_WID/2
+CAR_Z_LO, CAR_Z_HI = 1.0, 1.8  # (m) body-height band: returns here are dropped
+# cloud lag: the LiDAR cloud sits in shared memory and is written on the game's
+# own update schedule, so it is never newer than the pose the grid is built from
+# - at best it is one LiDAR update old. At speed the body's returns are then a
+# little behind the pose, and the box reaches that much further to the rear
+# (capped) so the trailing edge does not leak into the grid as a phantom return
+# behind the car.
+CAR_MASK_LAG_S = 0.05  # (s)
+CAR_MASK_LAG_MAX = 2.5  # (m) cap on the extra rear reach of the body box
+Z_LO, Z_HI = -1.0, 1.0  # (m) road band: squeeze the scale so the raised divider pops
+BEV_MAX_HEIGHT = 2.0  # (m) drop LiDAR returns above this (tunnel/overpass ceilings)
+BEV_ROAD_LEVEL = 128  # uint8 value of the 0.5 road level (0.5 * 255, rounded)
 # the road correction fills the road surface with the road level, but keeps
 # returns above this level: the most aggressive obstacles (walls, other
 # vehicles, overpass structures)
@@ -141,26 +334,53 @@ TRAVEL_ALIGN_MIN_KPH = 7.0  # kph
 # this much) has an unreliable travel direction too: the car bounces and
 # spins, so the grid keeps the previous step's rotation instead of re-deriving
 # it from the crash pose (see obs.bev_rotation_angle)
-DAMAGE_HIT_DELTA     = 0.1  # damage units, the per-step increase that counts as a hit
+DAMAGE_HIT_DELTA = 0.1  # damage units, the per-step increase that counts as a hit
 # LiDAR: full 360-degree scan, attached to the ego car's roof
 # We rotate the display / observation to the travel direction.
-LIDAR_RES_V      = 64                   # vertical resolution (number of horizontal slices)
-LIDAR_V_ANGLE    = 26.9                 # vertical aperture (deg)
-LIDAR_HZ         = FPS * FPS_FACTOR     # lidar rotation frequency (Hz)
-LIDAR_MAX_DIST   = 40.0                 # max range (m)
-LIDAR_DENSITY    = 50                   # point density (1 = dense, 100 = sparse)
+LIDAR_RES_V = 64  # vertical resolution (number of horizontal slices)
+LIDAR_V_ANGLE = 26.9  # vertical aperture (deg)
+LIDAR_HZ = FPS * FPS_FACTOR  # lidar rotation frequency (Hz)
+LIDAR_MAX_DIST = 40.0  # max range (m)
+LIDAR_DENSITY = 50  # point density (1 = dense, 100 = sparse)
 
-# ultrasonic-style beams: N_BEAMS radial distances, evenly spaced over
-# -135..+135 degrees (0 = travel direction, positive = left). Computed from
-# the (road-corrected) LiDAR BEV (wrappers.bev_to_beams).
-N_BEAMS = 20
-BEAM_ANGLES = _numpy.linspace(-135.0, 135.0, N_BEAMS)
+# ultrasonic-style beams: N_BEAMS radial distances sweeping the whole circle,
+# mirror-symmetric left/right about the travel direction (0 = travel direction,
+# positive = left): BEAM_FRONT of them above the BEV's horizon row (the
+# |angle| < 90 half, the ground the car is driving into) and BEAM_REAR behind
+# it, which closes the 90-degree blind spot the old -135..+135 fan left at the
+# rear. The front arc is sampled denser than the rear because steering is
+# decided by what is ahead. Both counts are odd, so each arc is centred on its
+# own axis: one beam points straight ahead and one straight back. Computed
+# from the (road-corrected) LiDAR BEV (wrappers.bev_to_beams).
+BEAM_FRONT = 15  # beams above the horizon row (BEV row BEV_N // 2)
+BEAM_REAR = 5    # beams below it, pointing back
+N_BEAMS = BEAM_FRONT + BEAM_REAR
+BEAM_ANGLES = _numpy.sort(((_numpy.concatenate((
+    (_numpy.arange(BEAM_FRONT) - (BEAM_FRONT - 1) / 2) * (180.0 / BEAM_FRONT),
+    180.0 + (_numpy.arange(BEAM_REAR) - (BEAM_REAR - 1) / 2) * (180.0 / BEAM_REAR),
+)) + 180.0) % 360.0) - 180.0)
+# beam tracing: the BEV the policy sees is the BEV the beams imply. A beam that
+# hits a surface fills the space behind it, inside its footprint, as an
+# obstacle: the hit's excess above the road level is carried outward and climbs
+# to full white (255) at BEAM_FILL_GROWTH value units per metre of range, while
+# the footprint widens with range (its growth rate) until it runs into the edge
+# of the grid. A beam that hits nothing fills nothing, so open road stays open.
+# The wedge is wider behind the car than ahead of it: the rear beams are 36
+# degrees apart, so an 18 degree half-angle tiles the half-circle behind the
+# car with no gap, while the 12 degree front fan is already covered by a 12
+# degree half-angle. The fill never touches the road surface: the caller hands
+# in the road grid it already has, and cells it marks drivable keep the value
+# the LiDAR saw.
+BEAM_SPREAD_FRONT = 12.0  # half-angle of the front beams' wedge (deg)
+BEAM_SPREAD_REAR = 18.0   # half-angle of the rear beams' wedge (deg)
+BEAM_FILL_GROWTH = 40.0   # (value units per metre) how fast the fill reaches 255
+BEAM_FILL_MAX = 255       # the fill saturates at full white
 # road-network BEV: only segments at the car's height are rasterized - an
 # overpass or a road under a bridge is a different level and would otherwise
 # mark its top-down projection drivable. The car's state pos sits ~0.5 m
 # above the road surface, so 3 m covers road undulation within the BEV range
 # while excluding overpass decks.
-ROAD_BEV_Z_TOL = 3.0   # (m)
+ROAD_BEV_Z_TOL = 3.0  # (m)
 # road-surface removal: LiDAR returns within this distance of the road
 # surface (the nearby navigraph segments' ribbons) are dropped from the
 # point cloud, so the BEV reads the road as empty (road level) and only the
@@ -171,7 +391,7 @@ ROAD_BEV_Z_TOL = 3.0   # (m)
 # branch) that sit 0.25-0.5 m above the road (measured live: the majority of
 # the on-road false obstacles are such structures, not road surface), while
 # real obstacles sit well above the road.
-ROAD_SURFACE_TOL = 0.5   # (m)
+ROAD_SURFACE_TOL = 0.5  # (m)
 # on-road detection (debug window; a future observation, see
 # Navigraph.is_on_road): the car is on-road when its position is within this
 # distance of the road surface (horizontal distance to the nearest segment
@@ -180,18 +400,18 @@ ROAD_SURFACE_TOL = 0.5   # (m)
 # covers the car sitting at a lane divider (between two lane ribbons) or
 # straddling the road edge (the state pos is the car's center, ~half a car
 # width from the wheels).
-ON_ROAD_TOL = 1.0   # (m)
+ON_ROAD_TOL = 1.0  # (m)
 # on-road fast-track: within this lateral distance of the road centerline the
 # car is on the road (a real road's half-width plus shoulders fits inside it),
 # so the determination defaults to True without the strict edge check (see
 # VehicleRig.on_road, fast_track).
-ON_ROAD_FAST_TRACK_DIST = 7.0   # (m)
+ON_ROAD_FAST_TRACK_DIST = 7.0  # (m)
 # road-surface merge: each surface's half-width is grown by this margin when
 # the road BEV is built, so two surfaces less than 2*margin apart merge into
 # one (the lane dividers fill in) and wider gaps stay open. A dilation, not a
 # closing: the outer edge grows by the margin too (negligible for the BEV
 # fill).
-ROAD_MERGE_MARGIN = 0.25   # (m); merges surfaces < 0.5 m apart
+ROAD_MERGE_MARGIN = 0.25  # (m); merges surfaces < 0.5 m apart
 
 DRIFT_CARS_6SPEED = [
     {"model": "bx", "part_config": "pro_drift_M"},
@@ -214,50 +434,92 @@ AI_SPAWN_EXCLUDE = ("dirttrack",)
 
 # Gearbox: the action's gear is one [0, 1] value per allowed gear (see
 # action_to_gear / gear_to_action); the gear with the max value is selected,
-# and none above 0.5 means neutral. Neutral, 5th and 6th are removed from the
-# action space, so the agent picks from reverse and 1st-4th. The env sends the
-# absolute gear (tcom convention: -1 reverse, 0 neutral, 1..N forward); the
-# game clamps it to the car's range.
+# and none at or above GEAR_ENGAGE means neutral. Neutral, 5th and 6th are
+# removed from the action space, so the agent picks from reverse and 1st-4th.
+# The env sends the absolute gear (tcom convention: -1 reverse, 0 neutral,
+# 1..N forward); the game clamps it to the car's range.
+# A gear value is also that gear's throttle request (see pedals_from_action):
+# the action space has no separate throttle pedal, so the gear channel carries
+# both the gear and how much the driver wants to accelerate with it.
 MIN_GEAR = -1
 MAX_GEAR = 6
 # The gears the action can select: reverse and 1st-4th (neutral, 5th and 6th
 # are removed from the action space).
 ALLOWED_GEARS = [-1, 1, 2, 3, 4]
+# A gear engages when its value reaches this; below it the car is in neutral,
+# which is also why an engaged gear always carries at least this much throttle.
+GEAR_ENGAGE = 0.5
 # Airspeed-based gear masking (see gear_mask): the agent can't select a gear
 # that is physically invalid at the current airspeed. Reverse is masked above
 # REVERSE_MASK_AIRSPEED_KPH (a forward-moving car can't be shifted into
 # reverse), 1st gear is masked above GEAR1_MAX_AIRSPEED_KPH (too low a gear at
 # high speed), and 3rd/4th gear are masked below their minimum airspeeds (the
 # car can't reach them at low speed).
-REVERSE_MASK_AIRSPEED_KPH = 1.0   # kph
-GEAR1_MAX_AIRSPEED_KPH    = 40.0  # kph
-GEAR3_MIN_AIRSPEED_KPH    = 15.0  # kph
-GEAR4_MIN_AIRSPEED_KPH    = 40.0  # kph
+REVERSE_MASK_AIRSPEED_KPH = 1.0  # kph
+GEAR1_MAX_AIRSPEED_KPH = 40.0  # kph
+GEAR3_MIN_AIRSPEED_KPH = 15.0  # kph
+GEAR4_MIN_AIRSPEED_KPH = 40.0  # kph
 
 
 def action_to_gear(gear_actions):
     """Map the action's gear vector (one [0, 1] value per allowed gear) to an
-    absolute gear. The gear with the max value is selected; if none is above
-    0.5 the car is in neutral (gear 0).
+    absolute gear. The gear with the max value is selected; if none reaches
+    GEAR_ENGAGE the car is in neutral (gear 0).
+
+    An exact tie selects nothing (neutral): SB3 clips continuous actions to the
+    action bounds, so a saturated policy ties several gears at 1.0 and argmax's
+    first index would then always mean reverse.
     """
     gear_actions = np.asarray(gear_actions, float)
-    if gear_actions.max() > 0.5:
-        return ALLOWED_GEARS[int(np.argmax(gear_actions))]
-    return 0
+    best = gear_actions.max()
+    if best < GEAR_ENGAGE:
+        return 0
+    selected = np.flatnonzero(gear_actions == best)
+    if selected.size > 1:
+        return 0  # ambiguous: no gear is selected
+    return ALLOWED_GEARS[int(selected[0])]
 
 
-def gear_to_action(gear):
+def gear_to_action(gear, throttle=1.0):
     """Map an absolute gear to the action's gear vector (one [0, 1] value per
-    allowed gear). The closest allowed gear gets 1.0, the rest 0.0; neutral
-    (gear 0) is all zeros (none above 0.5). Encodes a selected or recorded gear
-    (human mode, offline data) into the action space.
+    allowed gear). The closest allowed gear gets the throttle (see
+    pedals_from_action), the rest 0.0; neutral (gear 0) is all zeros. Encodes a
+    selected or recorded gear (human mode, offline data) into the action space.
+
+    An engaged gear is clamped up to GEAR_ENGAGE: the gear value doubles as its
+    throttle, so the action space cannot express a gear with the throttle shut -
+    a recorded coasting gear comes back as the minimum throttle that keeps it
+    engaged.
     """
     vec = _numpy.zeros(len(ALLOWED_GEARS), dtype=_numpy.float32)
     if gear != 0:
-        idx = min(range(len(ALLOWED_GEARS)),
-                  key=lambda i: abs(ALLOWED_GEARS[i] - gear))
-        vec[idx] = 1.0
+        idx = min(range(len(ALLOWED_GEARS)), key=lambda i: abs(ALLOWED_GEARS[i] - gear))
+        vec[idx] = max(GEAR_ENGAGE, min(1.0, float(throttle)))
     return vec
+
+
+def pedals_from_action(action):
+    """The throttle, brake and parking brake an action commands.
+
+    The action is [steering axes, brake, parking brake, one value per allowed
+    gear]: the gear channel is the throttle, so the gear the agent wants also
+    says how much to accelerate by. Only one of the two contradicting pedals
+    survives each step: the gear's throttle gets through only if it beats the
+    brake, and the parking brake only if the throttle does not overpower it.
+    """
+    a = np.asarray(action, float)
+    brake = float(np.clip(a[STEERING_AXES], 0.0, 1.0))
+    parkingbrake = float(np.clip(a[STEERING_AXES + 1], 0.0, 1.0))
+    throttle = float(np.clip(a[STEERING_AXES + 2:].max(), 0.0, 1.0))
+    if throttle > brake:
+        brake = 0.0
+    else:
+        throttle = 0.0
+    if throttle >= parkingbrake:
+        parkingbrake = 0.0
+    else:
+        throttle = 0.0
+    return throttle, brake, parkingbrake
 
 
 def gear_mask(airspeed_kph):
@@ -281,6 +543,8 @@ def gear_mask(airspeed_kph):
         elif gear == 4 and airspeed_kph < GEAR4_MIN_AIRSPEED_KPH:
             mask[i] = False
     return mask
+
+
 # The game's shift state machine restarts from "clutchIn" on every gear
 # request, so re-sending the same gear every tick restarts the shift before
 # it completes (the car revs in neutral forever). The gear is therefore sent

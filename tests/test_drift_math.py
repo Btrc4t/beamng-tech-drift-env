@@ -7,8 +7,8 @@ import math
 
 from beamng_tech_env.core.constants import (
     DRIFT_MAX_ANGLE,
-    DRIFT_MIN_ANGLE,
     DRIFT_MIN_AIRSPEED,
+    DRIFT_MIN_ANGLE,
 )
 from beamng_tech_env.core.obs import drift_from_state
 
