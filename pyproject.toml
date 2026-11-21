@@ -8,7 +8,7 @@ packages = ["beamng_tech_env"]
 [project]
 name = "beamng_tech_env"
 version = "0.39.1"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = [
   "gymnasium",
   "numpy",
@@ -24,6 +24,7 @@ dependencies = [
 dev = [
   "pytest",
   "pre-commit",
+  "ruff",
 ]
 # live debug window (beamng_tech_env.debug); cv2 is imported lazily, so the
 # env works without it until DebugWindow is used.
@@ -36,3 +37,15 @@ testpaths = ["tests"]
 markers = [
   "game: tests that launch BeamNG.drive (slow, need BNG_HOME/DISPLAY/XAUTHORITY)",
 ]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+# these scripts bootstrap sys.path before importing the local package
+"tests/benchmark_*.py" = ["E402"]
+"tests/conftest.py" = ["E402"]

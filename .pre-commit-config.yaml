@@ -1,11 +1,8 @@
 ---
+# The rules and line length live in pyproject.toml ([tool.ruff]); this hook
+# only runs that lint baseline. Formatting is deliberately left to the author.
 repos:
-  - repo: https://github.com/python/black
-    rev: 22.3.0
-    hooks:
-      - id: black
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    # Ruff version.
-    rev: v0.0.275
+    rev: v0.17.6
     hooks:
       - id: ruff
