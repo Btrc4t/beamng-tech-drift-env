@@ -8,13 +8,12 @@ calls ``env.reset()`` for a clean state.
 
 Run only the fast tests (no game):
     pytest -m "not game"
-Run everything (needs BNG_HOME, DISPLAY and XAUTHORITY set):
+Run everything (needs DISPLAY and XAUTHORITY, plus a BeamNG.tech install via
+    BNG_HOME or the repo's env-drift-tools file):
     pytest
 """
 import os
-import subprocess
 import sys
-import time
 
 import pytest
 
@@ -29,31 +28,17 @@ import beamng_tech_env  # noqa: F401
 
 def _game_available():
     """Return (ok, reason): the game tests need the game home and an X display."""
-    bng_home = os.environ.get("BNG_HOME", "")
+    from beamng_tech_env.core.game import beamng_home
+
+    bng_home = beamng_home()
     if not bng_home or not os.path.isdir(bng_home):
-        return False, "BNG_HOME is not set or does not exist"
+        return False, ("no BeamNG.tech install found: set BNG_HOME or put "
+                       "BNG_HOME in env-drift-tools")
     if not os.environ.get("DISPLAY", ""):
         return False, "DISPLAY is not set"
     if not os.environ.get("XAUTHORITY", ""):
         return False, "XAUTHORITY is not set"
     return True, ""
-
-
-def _kill_game():
-    """Kill a leftover game process.
-
-    Kept as a utility for a clean-slate run; the fixtures no longer call it
-    (they reuse a game that is already running).
-    """
-    try:
-        subprocess.run(
-            ["pkill", "-9", "-f", "BeamNG.tech.x64"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except FileNotFoundError:
-        pass
-    time.sleep(1)
 
 
 @pytest.fixture(scope="session")

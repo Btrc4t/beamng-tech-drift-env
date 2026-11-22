@@ -7,19 +7,71 @@ about gymnasium, vehicles or sensors - those live in the environment and in
 :class:`~beamng_tech_env.core.rig.VehicleRig`.
 """
 import os
+import re
 import socket
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 from beamngpy import BeamNGpy, Scenario
 from beamngpy.logging import BNGDisconnectedError, BNGError, BNGValueError
 
-from beamng_tech_env.core.constants import MAX_HANG_RECOVERIES, RENDER_FPS, REALTIME_FPS_LIMIT, TCOM_PORT
+from beamng_tech_env.core.constants import (
+    FINAL_RECOVERY_WAIT,
+    MAX_HANG_RECOVERIES,
+    REALTIME_FPS_LIMIT,
+    RENDER_FPS,
+    TCOM_PORT,
+)
 
 _T0 = time.perf_counter()
 def _dbg(msg):
     print(f"[{time.perf_counter() - _T0:8.2f}s] {msg}", flush=True)
+
+
+class BeamNGHomeError(RuntimeError):
+    """The game cannot be launched: no BeamNG install folder is configured.
+
+    Distinct from the tcom errors so a missing path fails immediately with a
+    usable message instead of burning the hang-recovery retries.
+    """
+
+
+def _tools_files():
+    """Candidate locations of the repo's ``env-drift-tools`` file.
+
+    Walking up from this package reaches the repo root (where the file lives);
+    the working directory covers someone running from elsewhere.
+    """
+    here = Path(__file__).resolve()
+    return [parent / "env-drift-tools" for parent in (*here.parents, Path.cwd())]
+
+
+def load_drift_tools():
+    """The ``export KEY=VALUE`` pairs from the repo's ``env-drift-tools`` file.
+
+    Machine-specific paths (``BNG_HOME``) live in that file; reading it lets a
+    shell that never sourced it still find the game.
+    """
+    for tools_file in _tools_files():
+        try:
+            text = tools_file.read_text(errors="replace")
+        except OSError:
+            continue
+        tools = {}
+        for line in text.splitlines():
+            m = re.match(r"^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)=(\S+)", line)
+            if m:
+                tools[m.group(1)] = os.path.expandvars(
+                    os.path.expanduser(m.group(2)))
+        return tools
+    return {}
+
+
+def beamng_home():
+    """The BeamNG install folder: ``BNG_HOME`` if set, else env-drift-tools."""
+    return os.environ.get("BNG_HOME") or load_drift_tools().get("BNG_HOME")
 
 
 class GameDriver:
@@ -50,10 +102,24 @@ class GameDriver:
         self._fd_pid = None
 
     # -- connection / launch ------------------------------------------------
+    def _tcom_is_up(self):
+        """True if something is answering on the tcom port right now."""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.5)
+            return probe.connect_ex((self.host, self.tcom_port)) == 0
+
     def connect(self):
         """Create the BeamNGpy handle and open (launching the game if needed)."""
         _dbg(f"setup: connecting to game at {self.host}:{self.tcom_port}")
-        self.beamng = BeamNGpy(self.host, self.tcom_port)
+        home = beamng_home()
+        if home is None and self.launch and not self._tcom_is_up():
+            raise BeamNGHomeError(
+                "no game is running on "
+                f"{self.host}:{self.tcom_port} and no BeamNG install folder is "
+                "configured: set BNG_HOME (source env-drift-tools, see the "
+                "README) or start the game yourself and connect with launch=False"
+            )
+        self.beamng = BeamNGpy(self.host, self.tcom_port, home=home)
         # a launched game inherits stderr; a game relaunched by recovery
         # outlives the training process (reparented to init) and would keep
         # the write end of the output pipe open, so the job that launched
@@ -207,20 +273,42 @@ class GameDriver:
             raise box["error"]
         return box["result"]
 
-    def kill_game(self):
+    def kill_game(self, force=False):
+        """End the game process.
+
+        ``force`` skips the polite SIGTERM and goes straight to SIGKILL: a
+        game hard-locked in its driver tends to ignore SIGTERM, so the last
+        recovery attempt uses it. If the process is still running afterwards
+        (a wedged game can outlive SIGKILL long enough for ``wait`` to time
+        out), the whole command line is killed too.
+        """
         self._fd_pid = None
         proc = self.beamng.process if self.beamng is not None else None
         if proc is not None:
             if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=5)
-                except Exception:
+                if force:
                     try:
                         proc.kill()
                         proc.wait(timeout=5)
                     except Exception:
                         pass
+                else:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                        except Exception:
+                            pass
+                if proc.poll() is None:
+                    # still alive: the main process and all of its helper
+                    # children carry the same binary name
+                    _dbg("kill: the game survived the kill; "
+                         "killing the whole command line")
+                    subprocess.run(["pkill", "-9", "-f", "BeamNG.tech.x64"],
+                                   check=False)
             return
         # no process handle: the game was launched outside of us (we only
         # connect to it), so kill it by command line; the main process and
@@ -293,17 +381,30 @@ class GameDriver:
         (``kill_game`` would fall back to a global pkill that also hits any
         other instance), so we just disconnect and let the caller retry the
         connection.
+
+        Retrying the connection only helps while the game is still alive: a
+        hard-locked game accepts the tcom connection and then answers nothing,
+        so every attempt blocks until the setup timeout and the retries burn
+        out on the same wedged process. The last attempt before giving up
+        therefore kills the game even with no process handle, and waits for the
+        wedged game to let go of the tcom port before reconnecting.
         """
         self._hang_count += 1
         if self._hang_count > MAX_HANG_RECOVERIES:
             raise RuntimeError(
                 f"BeamNG unresponsive {self._hang_count} times in a row, giving up"
             ) from err
-        if self.owns_process:
+        last_attempt = self._hang_count == MAX_HANG_RECOVERIES
+        if self.owns_process or last_attempt:
             _dbg(f"recover: game unresponsive ({type(err).__name__}: {err}); "
-                 f"killing and relaunching (hang #{self._hang_count})")
-            self.kill_game()
+                 f"killing and relaunching (hang #{self._hang_count}"
+                 f"{', last attempt' if last_attempt else ''})")
+            self.kill_game(force=last_attempt)
             self.wait_for_port_free()
+            if last_attempt:
+                _dbg(f"recover: waiting {FINAL_RECOVERY_WAIT:.0f}s "
+                     f"before reconnecting")
+                time.sleep(FINAL_RECOVERY_WAIT)
         else:
             _dbg(f"recover: connected game unresponsive ({type(err).__name__}: {err}); "
                  f"retrying connection (hang #{self._hang_count})")
