@@ -12,6 +12,8 @@ from beamng_tech_env.core.array import to_cpu
 from beamng_tech_env.core.constants import (
     BEV_N,
     LIDAR_MAX_DIST,
+    ROUTE_DIVERGENCE_MAX,
+    ROUTE_PROGRESS_MAX_DIST,
     TRAVEL_ALIGN_MIN_KPH,
     WAYPOINT_DEBUG_MAX_DIST,
     WAYPOINT_MERGE_DIST,
@@ -22,10 +24,13 @@ from beamng_tech_env.core.roads import (
     RoadNetwork,
     Route,
     _rasterize_centerline,
+    _trim_to_span,
     car_grid_axes,
     display_route_game,
     nearby_road_edges,
     plan_route_game,
+    polyline_distances,
+    recording_route,
     road_edge_arrays,
     roads_to_bev,
     roadsensor_polylines,
@@ -377,8 +382,10 @@ def _navigraph_data(segments, normals=None):
         else:
             na, nb = f"n{i}a", f"n{i}b"
         one_way = bool(seg[5]) if len(seg) >= 6 else False
-        coords[na] = list(a); coords[nb] = list(b)
-        widths[na] = hw; widths[nb] = hw
+        coords[na] = list(a)
+        coords[nb] = list(b)
+        widths[na] = hw
+        widths[nb] = hw
         e = {"eId": i, "inNode": na, "outNode": nb,
              "len": float(np.linalg.norm(np.asarray(b, float)
                                          - np.asarray(a, float))),
@@ -835,7 +842,7 @@ def test_remove_road_surface_skipped_off_road():
 
     nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)]))
     state = {"pos": [0.0, 0.0, 0.0], "dir": [1.0, 0.0, 0.0],
-             "up": [0.0, 0.0, 1.0]}
+             "up": [0.0, 0.0, 1.0], "vel": [10.0, 0.0, 0.0]}
     # a road-surface return (z = 0) and an obstacle return (z = 1) ahead
     pc = bnp.array([[10.0, 0.0, 0.0], [10.0, 0.0, 1.0]], bnp.float32)
     rig = VehicleRig()
@@ -913,20 +920,25 @@ def test_navigraph_to_bev_merge_margin_fills_gap():
     assert _bev_cell(merged, 5, 0) == 1.0
 
 
-# -- Route planning (the game's own pathfinding) -----------------------------
+# -- Route geometry (the route the game plans) ------------------------------
 
-def test_navigraph_plan_route():
-    # two connected segments: (0,0,0) -> (100,0,0) -> (100,100,0); the
-    # endpoints snap to their nearest graph nodes (A and B), and the route
-    # connects the actual start (10,0,0) and goal (100,90,0) to them:
-    # (10,0,0) -> A -> J -> B -> (100,90,0), 220 m
+def _planned_route(nav, start, end, nodes=None):
+    """A route the game's pathfinding would have returned: the node polyline is
+    spelled out by the test (``nodes``, the road nodes the path ran through),
+    since planning itself is the game's job (see plan_route_game)."""
+    if nodes is None:
+        nodes = [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0), (100.0, 100.0, 0.0)]
+    return Route.from_points(nav, start, nodes, end)
+
+
+def test_route_from_a_planned_path():
+    # the game's path from (10,0,0) to (100,90,0) runs through nodes A, J and B:
+    # the route starts at the car and ends at the goal, so it is
+    # 10 + 100 + 100 + 90 = 220 m
     nav = Navigraph(_navigraph_data([
         ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
         ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
-    route = nav.plan_route((10, 0, 0), (100, 90, 0))
-    assert route is not None
-    assert [nav._route_nodes[i] for i in route.node_path] == ["A", "J", "B"]
-    assert route.length == pytest.approx(220.0, abs=0.01)
+    route = _planned_route(nav, (10, 0, 0), (100, 90, 0))
     # the dense centerline: the polyline resampled every metre, starting at
     # the car (on the road it is on) and ending at the goal
     assert route.centerline.shape == (221, 3)
@@ -950,7 +962,7 @@ def test_route_waypoints_merged_at_center():
     nav = Navigraph(_navigraph_data([
         ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
         ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
-    route = nav.plan_route((8.5, 0, 0), (100, 90, 0))
+    route = _planned_route(nav, (8.5, 0, 0), (100, 90, 0))
     wps = route.waypoints
     # 26 targets (the 0..210 m grid + the 218.5 m end + 3 boundaries) minus
     # the 3 merges
@@ -975,7 +987,7 @@ def test_route_gates():
     nav = Navigraph(_navigraph_data([
         ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
         ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
-    route = nav.plan_route((10, 0, 0), (100, 90, 0))
+    route = _planned_route(nav, (10, 0, 0), (100, 90, 0))
     # the first call only records the progress (nothing is marked)
     route.update_gates((10, 0, 0))
     assert (route.gate_states == 0).all()
@@ -1000,7 +1012,7 @@ def test_route_active_gates():
     nav = Navigraph(_navigraph_data([
         ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
         ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
-    route = nav.plan_route((10, 0, 0), (100, 90, 0))
+    route = _planned_route(nav, (10, 0, 0), (100, 90, 0))
     s = route._gate_s
     # at the start (progress 0): the next gates within the max, none cleared
     route.update_gates((10, 0, 0))
@@ -1026,14 +1038,14 @@ def test_route_tangent():
     nav = Navigraph(_navigraph_data([
         ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
         ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
-    route = nav.plan_route((10, 0, 0), (100, 90, 0))
+    route = _planned_route(nav, (10, 0, 0), (100, 90, 0))
     # the car at (55, 0, 0) sits on the A -> J segment (along +x)
     assert np.allclose(route.tangent((55, 0, 0)), (1.0, 0.0, 0.0))
     # the car at (100, 45, 0) sits on the J -> B segment (along +y)
     assert np.allclose(route.tangent((100, 45, 0)), (0.0, 1.0, 0.0))
     # a single-point route (start == end == the node) has no direction
-    a = nav._route_nodes.index("A")
-    assert Route(nav, (0, 0, 0), [a], (0, 0, 0)).tangent((0, 0, 0)) is None
+    assert Route.from_points(nav, (0, 0, 0), [(0, 0, 0)], (0, 0, 0)).tangent(
+        (0, 0, 0)) is None
 
 
 def test_route_next_waypoint_index():
@@ -1044,7 +1056,7 @@ def test_route_next_waypoint_index():
     nav = Navigraph(_navigraph_data([
         ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
         ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
-    route = nav.plan_route((10, 0, 0), (100, 90, 0))
+    route = _planned_route(nav, (10, 0, 0), (100, 90, 0))
     s = route._gate_s
     # at the start (progress 0): the start gate itself is not ahead
     i = route.next_waypoint_index((10, 0, 0))
@@ -1056,61 +1068,52 @@ def test_route_next_waypoint_index():
     assert (s[:i] <= 70).all()
     # at the route end (a goal at a node, so the progress projection is
     # unambiguous): no gates ahead
-    route2 = nav.plan_route((10, 0, 0), (100, 100, 0))
+    route2 = _planned_route(nav, (10, 0, 0), (100, 100, 0))
     assert route2.next_waypoint_index((100, 100, 0)) is None
 
 
-def test_navigraph_plan_route_no_path():
-    # two disconnected segments (no shared node): no path exists
+def test_navigraph_road_distances():
+    # the road distances the env ranks route goals by: a full Dijkstra on the
+    # graph, inf where a node is unreachable (two disconnected segments)
     nav = Navigraph(_navigraph_data([
-        ((0, 0, 0), (10, 0, 0), 3.5),
-        ((50, 0, 0), (60, 0, 0), 3.5)]))
-    assert nav.plan_route((0, 0, 0), (60, 0, 0)) is None
+        ((0, 0, 0), (10, 0, 0), 3.5, "A", "B"),
+        ((50, 0, 0), (60, 0, 0), 3.5, "C", "D")]))
+    dist = nav.road_distances((0, 0, 0))
+    assert dist[nav._nearest_node((0, 0, 0))] == pytest.approx(0.0)
+    assert dist[nav._nearest_node((10, 0, 0))] == pytest.approx(10.0)
+    assert np.isinf(dist[nav._nearest_node((50, 0, 0))])
 
 
-def test_navigraph_plan_route_one_way():
-    # the game's one-way direction penalty (graphpath.getPath's dirMult):
-    # with dir_mult=10, B -> A takes the two-way detour via C (~22.4 m)
-    # rather than the one-way edge against its direction (10 m * 10 = 100)
+def test_navigraph_road_distances_one_way():
+    # the game's one-way direction penalty (graphpath.getPath's dirMult): with
+    # dir_mult=10, B -> A takes the two-way detour via C (~22.4 m) rather than
+    # the one-way edge against its direction (10 m * 10 = 100)
     nav = Navigraph(_navigraph_data([
         ((0, 0, 0), (10, 0, 0), 3.5, "A", "B", True),
         ((0, 0, 0), (5, 10, 0), 3.5, "A", "C"),
         ((10, 0, 0), (5, 10, 0), 3.5, "B", "C")]))
-    route = nav.plan_route((10, 0, 0), (0, 0, 0), dir_mult=10.0)
-    assert [nav._route_nodes[i] for i in route.node_path] == ["B", "C", "A"]
+    a = nav._nearest_node((0, 0, 0))
+    b = nav._nearest_node((10, 0, 0))
+    assert nav.road_distances((10, 0, 0), dir_mult=10.0)[a] == pytest.approx(
+        2 * np.sqrt(125.0), abs=1e-6)
     # with the game's default (no penalty) the direct edge wins both ways
-    assert nav.plan_route((10, 0, 0), (0, 0, 0)).node_path == \
-        nav.plan_route((0, 0, 0), (10, 0, 0)).node_path[::-1]
+    assert nav.road_distances((10, 0, 0))[a] == pytest.approx(10.0, abs=1e-6)
+    assert nav.road_distances((0, 0, 0))[b] == pytest.approx(10.0, abs=1e-6)
 
 
-def test_navigraph_save_load_routing(tmp_path):
-    # the routing graph is persisted with the network: a loaded network
-    # plans the same route
+def test_navigraph_save_load_graph(tmp_path):
+    # the road network and the routing graph it caches are persisted together:
+    # a loaded network finds the same nodes and the same road distances
     nav = Navigraph(_navigraph_data([
         ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
         ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
     npz = tmp_path / "nav.npz"
     nav.save(npz)
     nav2 = Navigraph.load(npz)
-    route = nav2.plan_route((10, 0, 0), (100, 90, 0))
-    assert route is not None
-    assert route.length == pytest.approx(220.0, abs=0.01)
-
-
-def test_route_from_points_matches_node_path():
-    # Route.from_points (the game-deferred construction) builds the same
-    # centerline / waypoints / length as the node-index construction when
-    # given the same node positions
-    nav = Navigraph(_navigraph_data([
-        ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
-        ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
-    route = nav.plan_route((10, 0, 0), (100, 90, 0))
-    pts = [tuple(nav._route_coords[i]) for i in route.node_path]
-    route2 = Route.from_points(nav, (10, 0, 0), pts, (100, 90, 0))
-    assert route2.length == pytest.approx(route.length, abs=1e-6)
-    assert np.allclose(route2.centerline, route.centerline)
-    assert np.allclose(route2.waypoints, route.waypoints)
-    assert route2.node_path == []
+    assert nav2.num_segments == nav.num_segments
+    assert np.allclose(nav2.road_distances((10, 0, 0)),
+                       nav.road_distances((10, 0, 0)))
+    assert nav2._nearest_node((100, 90, 0)) == nav._nearest_node((100, 90, 0))
 
 
 def test_route_tail_drops_leading_segment():
@@ -1123,7 +1126,8 @@ def test_route_tail_drops_leading_segment():
     nav = Navigraph(_navigraph_data([
         ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
         ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
-    route = nav.plan_route((10, 0, 0), (100, 40, 0))
+    route = _planned_route(nav, (10, 0, 0), (100, 40, 0),
+                           [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0)])
     i = 3
     tail = route.tail(i)
     assert tail is not None
@@ -1142,6 +1146,273 @@ def test_route_tail_drops_leading_segment():
     assert route.tail(-1) is None
     assert route.tail(route.waypoints.shape[0]) is None
     assert route.tail(route.waypoints.shape[0] - 1) is None
+
+
+def test_route_from_geometry_keeps_the_recorded_gates():
+    # a route rebuilt from the geometry recorded with an episode (the dense
+    # centerline + the exact gates) is the same route: the gates and the length
+    # survive the round trip, which is what lets the offline regeneration
+    # recompute the route the model saw online. Without recorded gates they are
+    # regenerated every 10 m along the centerline.
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
+        ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
+    route = _planned_route(nav, (0.0, 0.0, 0.0), (100.0, 100.0, 0.0))
+    rebuilt = Route.from_geometry(None, route.centerline, route.waypoints,
+                                  route.gate_s)
+    assert rebuilt.length == pytest.approx(route.length, abs=1e-6)
+    assert np.allclose(rebuilt.waypoints, route.waypoints)
+    assert np.allclose(rebuilt.gate_s, route.gate_s)
+    assert np.allclose(rebuilt.centerline, route.centerline)
+    assert rebuilt.progress((0.0, 0.0, 0.0)) == pytest.approx(0.0, abs=1e-6)
+    assert rebuilt.progress((100.0, 100.0, 0.0)) == pytest.approx(route.length,
+                                                                  abs=0.01)
+    plain = Route.from_geometry(None, route.centerline)
+    assert plain.gate_s[0] == pytest.approx(0.0)
+    assert plain.gate_s[-1] == pytest.approx(plain.length, abs=1e-6)
+    with pytest.raises(ValueError):
+        Route.from_geometry(None, [(0.0, 0.0, 0.0)])
+
+
+def test_route_channel_queries():
+    # the pose-only route queries (the raw units the route channels are built
+    # from): the delta to the next gate, the attack angle, the turn windows
+    straight = Route.from_geometry(
+        None, np.array([[x, 0.0, 0.0] for x in range(0, 301, 10)]))
+    assert straight.next_waypoint_delta((5.0, 0.0, 0.0)) == [5.0, 0.0, 0.0]
+    # at the route end there is no gate ahead
+    assert np.isnan(straight.next_waypoint_delta((300.0, 0.0, 0.0))[0])
+    assert straight.attack_angle((5.0, 0.0, 0.0), (1.0, 0.0, 0.0)) == pytest.approx(0.0)
+    assert straight.attack_angle((5.0, 0.0, 0.0), (0.0, 1.0, 0.0)) == pytest.approx(90.0)
+    assert straight.attack_angle((5.0, 0.0, 0.0), (-1.0, 0.0, 0.0)) == pytest.approx(180.0)
+    assert np.isnan(straight.attack_angle((5.0, 0.0, 0.0), (0.0, 0.0, 0.0)))
+    # a straight route turns nowhere
+    assert straight.turn_windows((5.0, 0.0, 0.0)) == [0.0, 0.0, 0.0]
+    # a route turning left 30 deg at every gate: the windows (gates 1-2, 3-5
+    # and 5-10) sum to 60, 90 and 30 deg; normalizing wraps them to [-180, 180]
+    pts = [(0.0, 0.0, 0.0)]
+    for deg in range(0, 180, 30):
+        th = np.radians(deg)
+        pts.append((pts[-1][0] + 10 * np.cos(th), pts[-1][1] + 10 * np.sin(th),
+                    0.0))
+    pts = np.array(pts)
+    curve = Route.from_geometry(None, pts, pts, 10.0 * np.arange(len(pts)))
+    windows = curve.turn_windows((0.0, 0.0, 0.0), normalize=False)
+    assert windows == pytest.approx([60.0, 90.0, 30.0], abs=1e-6)
+    assert curve.turn_windows((0.0, 0.0, 0.0)) == pytest.approx(windows,
+                                                                abs=1e-6)
+    # past the last gate there is nothing ahead: no turns
+    assert curve.turn_windows((pts[-1][0], pts[-1][1], 0.0)) == [0.0, 0.0, 0.0]
+
+
+def _straight_planner(start, end):
+    """A planner that "plans" the straight line between two points, so the
+    leg chaining of recording_route can be checked against exact lengths."""
+    start = np.asarray(start, float)
+    end = np.asarray(end, float)
+    n = int(np.linalg.norm(end - start)) + 1
+    return Route.from_geometry(None, np.linspace(start, end, n))
+
+
+def test_recording_route_keeps_a_single_leg_when_the_driving_follows_it():
+    poses = [(x, 0.0, 0.0) for x in range(0, 101, 5)]
+    route = recording_route(_straight_planner, poses)
+    assert route is not None
+    assert route.length == pytest.approx(100.0)
+    assert np.allclose(route.centerline[0], [0.0, 0.0, 0.0])
+    assert np.allclose(route.centerline[-1], [100.0, 0.0, 0.0])
+
+
+def test_recording_route_splits_only_where_the_driving_diverges():
+    # a detour past the leg from the first to the last pose: the leg is split at
+    # the pose where the driving leaves it, and each half is planned on its own
+    # - recursively - so the route is never fitted to the car's path
+    poses = [(0.0, 0.0, 0.0), (25.0, 25.0, 0.0), (50.0, 50.0, 0.0),
+             (75.0, 25.0, 0.0), (100.0, 0.0, 0.0)]
+    route = recording_route(_straight_planner, poses)
+    # the first leg leaves the x-axis at the second pose; the leg from there to
+    # the end is still 31 m from the third pose, so it splits again (three legs)
+    leg = 25.0 * np.sqrt(2.0)
+    assert route.length == pytest.approx(2 * leg + 50.0 * np.sqrt(2.0), abs=1e-6)
+    # the legs join end to end: each split pose lies on the joined route, exactly
+    # where the leg before it ends
+    for k, joint in enumerate(poses[1:-1]):
+        assert route.distance(joint) == pytest.approx(0.0, abs=1e-6)
+        assert route.progress(joint) == pytest.approx((k + 1) * leg, abs=1e-6)
+    assert np.allclose(route.centerline[0], [0.0, 0.0, 0.0])
+    assert np.allclose(route.centerline[-1], [100.0, 0.0, 0.0])
+    # below the divergence tolerance there is no split: the single leg stands
+    route = recording_route(_straight_planner, poses, max_divergence=60.0)
+    assert route.length == pytest.approx(100.0)
+
+
+def test_recording_route_needs_enough_legs_to_follow_the_driving():
+    # the single leg between the recording's ends does not follow the detour, so
+    # the recording only gets a route once there are enough legs to cover it: a
+    # route the driving does not follow is worse than no route
+    poses = [(0.0, 0.0, 0.0), (25.0, 25.0, 0.0), (50.0, 50.0, 0.0),
+             (75.0, 25.0, 0.0), (100.0, 0.0, 0.0)]
+    assert recording_route(_straight_planner, poses, max_legs=1, max_hops=1) is None
+    # the leg splits where the driving leaves it the most, so two legs already
+    # cover the detour
+    route = recording_route(_straight_planner, poses, max_legs=2)
+    assert route is not None
+    assert route.length == pytest.approx(141.421356, abs=1e-6)
+    # the default cap is what the datasets use, and it accepts this recording
+    assert np.allclose(recording_route(_straight_planner, poses).centerline,
+                       route.centerline)
+
+
+def test_recording_route_rejects_a_leg_that_loops_off_the_driving():
+    # a leg that passes close to every pose but spends most of its length
+    # somewhere the car never went (the game looping around a one-way road): the
+    # chain is split until every leg is where the driving actually was
+    poses = [(x, 0.0, 0.0) for x in range(0, 101, 5)]
+
+    def loop_planner(start, end):
+        start = np.asarray(start, float)
+        end = np.asarray(end, float)
+        if np.linalg.norm(end - start) > 20.0:
+            mid = (start + end) / 2.0 + np.array([0.0, 200.0, 0.0])
+            return Route.from_geometry(None, [start, mid, end])
+        return Route.from_geometry(None, [start, end])
+
+    route = recording_route(loop_planner, poses)
+    assert route is not None
+    assert route.length == pytest.approx(100.0, abs=1e-6)
+    assert polyline_distances(route._pts, poses).max() <= ROUTE_DIVERGENCE_MAX
+    assert polyline_distances(poses, route._pts).max() <= ROUTE_DIVERGENCE_MAX
+    # a leg that cannot be split any further still gets the recording rejected,
+    # and the hop chain is capped too
+    assert recording_route(loop_planner, poses, max_legs=2, max_hops=2) is None
+
+
+def test_recording_route_prefers_the_simplest_chain_of_legs():
+    # deepening stops at the first budget that matches, so a recording the game
+    # can plan in one leg never pays for the extra legs a split would need
+    poses = [(x, 0.0, 0.0) for x in range(0, 101, 5)]
+    calls = []
+
+    def counting_planner(start, end):
+        calls.append((tuple(start), tuple(end)))
+        return _straight_planner(start, end)
+
+    route = recording_route(counting_planner, poses)
+    assert route.length == pytest.approx(100.0)
+    assert len(calls) == 1
+
+
+def test_recording_route_splits_a_leg_the_game_detours():
+    # the game can plan a leg that loops around a one-way road: splitting at the
+    # pose where the driving leaves that leg keeps every pose within the
+    # tolerance, and the smallest matching chain is the one kept
+    poses = [(x, 0.0, 0.0) for x in range(0, 101, 5)]
+
+    def detour_planner(start, end):
+        start = np.asarray(start, float)
+        end = np.asarray(end, float)
+        if np.linalg.norm(end - start) > 40.0:
+            mid = (start + end) / 2.0 + np.array([0.0, 60.0, 0.0])
+            return Route.from_geometry(None, [start, mid, end])
+        return Route.from_geometry(None, [start, end])
+
+    route = recording_route(detour_planner, poses)
+    assert route is not None
+    assert polyline_distances(route._pts, poses).max() <= ROUTE_DIVERGENCE_MAX
+
+
+def test_recording_route_splits_keep_every_leg_plannable():
+    # the game plans nothing between two poses that are effectively the same
+    # point, so a split that shaves a stub off one end of the recording loses the
+    # whole chain: a split is pushed along until both halves have real road
+    poses = [(x * 0.5, 0.0, 0.0) for x in range(101)]
+
+    def stub_planner(start, end):
+        start = np.asarray(start, float)
+        end = np.asarray(end, float)
+        if np.linalg.norm(end - start) < 2.0:
+            return None  # the ends are the same place: no path to plan
+        if np.linalg.norm(end - start) > 30.0:
+            bump = start + np.array([0.5, 40.0, 0.0])
+            return Route.from_geometry(None, [start, bump, end])
+        return Route.from_geometry(None, [start, end])
+
+    route = recording_route(stub_planner, poses)
+    assert route is not None
+    assert polyline_distances(route._pts, poses).max() <= ROUTE_DIVERGENCE_MAX
+    assert polyline_distances(poses, route._pts).max() <= ROUTE_DIVERGENCE_MAX
+    # a recording shorter than two legs' worth of road cannot be split at all
+    assert recording_route(stub_planner, poses, min_leg_arc=60.0) is None
+
+
+def test_recording_route_hops_when_splitting_finds_no_chain():
+    # the game only plans along the road between poses that sit on its graph's
+    # nodes, spaced 20 m apart here, and only for hops that short: splitting at
+    # the worst pose never lands on that grid, so the evenly spaced hop chain is
+    # what gets this recording a route
+    poses = [(x * 0.5, 0.0, 0.0) for x in range(201)]
+
+    def node_planner(start, end):
+        start = np.asarray(start, float)
+        end = np.asarray(end, float)
+        on_nodes = (abs(start[0] % 20.0) < 1e-9 and abs(end[0] % 20.0) < 1e-9
+                    and np.linalg.norm(end - start) <= 20.0)
+        if on_nodes:
+            return Route.from_geometry(None, [start, end])
+        mid = (start + end) / 2.0 + np.array([0.0, 60.0, 0.0])
+        return Route.from_geometry(None, [start, mid, end])
+
+    route = recording_route(node_planner, poses)
+    assert route is not None
+    assert route.length == pytest.approx(100.0, abs=1e-6)
+    assert polyline_distances(route._pts, poses).max() <= ROUTE_DIVERGENCE_MAX
+    assert polyline_distances(poses, route._pts).max() <= ROUTE_DIVERGENCE_MAX
+    # a recording the game plans nowhere near, at any spacing, stays route-less
+    assert recording_route(lambda a, b: Route.from_geometry(
+        None, [a, (np.asarray(a) + np.asarray(b)) / 2.0 + np.array([0.0, 60.0, 0.0]), b]),
+        poses) is None
+
+
+def test_recording_route_hops_beyond_the_split_leg_limit():
+    # the splitter only gets so many legs (max_legs), but the hop chain is
+    # allowed many more: this recording is only routable in 10 m hops, which
+    # needs more legs than the split chain is given
+    poses = [(x * 0.5, 0.0, 0.0) for x in range(193)]  # 96 m of arc
+
+    def short_leg_planner(start, end):
+        start = np.asarray(start, float)
+        end = np.asarray(end, float)
+        if np.linalg.norm(end - start) <= 10.0:
+            return Route.from_geometry(None, [start, end])
+        mid = (start + end) / 2.0 + np.array([0.0, 60.0, 0.0])
+        return Route.from_geometry(None, [start, mid, end])
+
+    route = recording_route(short_leg_planner, poses, max_legs=4)
+    assert route is not None
+    assert route.length == pytest.approx(96.0, abs=1e-6)
+    assert polyline_distances(route._pts, poses).max() <= ROUTE_DIVERGENCE_MAX
+    assert polyline_distances(poses, route._pts).max() <= ROUTE_DIVERGENCE_MAX
+    # the hop chain is capped too: 96 m in 10 m hops is 10 legs
+    assert recording_route(short_leg_planner, poses, max_legs=1, max_hops=9) is None
+
+
+def test_recording_route_needs_a_planner():
+    assert recording_route(lambda a, b: None, [(0, 0, 0), (10, 0, 0)]) is None
+    assert recording_route(_straight_planner, [(0, 0, 0)]) is None
+    assert recording_route(_straight_planner, []) is None
+
+
+def test_trim_to_span_drops_the_path_behind_the_start():
+    # the game anchors a path at the node nearest the source, which can sit
+    # behind it: the route is the stretch between the ends, not the spur
+    nodes = [(0.0, 10.0, 0.0), (10.0, 0.0, 0.0), (20.0, 0.0, 0.0),
+             (30.0, 5.0, 0.0)]
+    assert _trim_to_span(nodes, (10.0, 0.0, 0.0), (30.0, 5.0, 0.0)) == [
+        (10.0, 0.0, 0.0), (20.0, 0.0, 0.0), (30.0, 5.0, 0.0)]
+    # a path that genuinely runs away before coming back is left as it is
+    nodes = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (20.0, 0.0, 0.0)]
+    assert _trim_to_span(nodes, (0.0, 0.0, 0.0), (20.0, 0.0, 0.0)) == nodes
+    assert _trim_to_span([(1, 1, 1)], (0, 0, 0), (2, 0, 0)) == [(1, 1, 1)]
 
 
 def _fake_bng():
@@ -1212,7 +1483,7 @@ def test_rig_route_centerline_and_waypoints():
     nav = Navigraph(_navigraph_data([
         ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
         ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
-    route = nav.plan_route((10, 0, 0), (100, 90, 0))
+    route = _planned_route(nav, (10, 0, 0), (100, 90, 0))
     from beamng_tech_env.core.rig import VehicleRig
 
     class FakeVehicle:
@@ -1246,14 +1517,127 @@ def test_rig_route_centerline_and_waypoints():
     assert np.isnan(rig.road_centerline_dist())
 
 
-def test_route_attack_angle():
+def test_progress_on_route_needs_a_perpendicular_on_the_route():
+    # the reward's progress: where the line through the car perpendicular to the
+    # route meets the route. Past either end of the route, or outside the
+    # corridor, that line meets nothing - the car has left the route, has no
+    # progress to be credited with, and the episode is truncated there. progress
+    # (the nearest route point) just saturates at the ends, so it cannot tell
+    # the car has left
+    route = Route.from_geometry(None, [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0)])
+    assert route.progress_on_route((10.0, 2.0, 0.0)) == pytest.approx(10.0)
+    assert route.progress_on_route((10.0, -2.0, 0.0)) == pytest.approx(10.0)
+    # at the corridor's edge it still counts, just outside it it does not
+    assert route.progress_on_route(
+        (10.0, ROUTE_PROGRESS_MAX_DIST, 0.0)) == pytest.approx(10.0)
+    assert np.isnan(route.progress_on_route(
+        (10.0, ROUTE_PROGRESS_MAX_DIST + 0.5, 0.0)))
+    # the ends are extended by ROUTE_PROGRESS_END_MARGIN: a car a few metres
+    # behind the spawn point, or a few metres past the finish, is still on the
+    # route, with its progress clamped to the route's ends
+    assert route.progress_on_route((-4.0, 1.0, 0.0)) == pytest.approx(0.0)
+    assert route.progress_on_route((104.0, 1.0, 0.0)) == pytest.approx(100.0)
+    # beyond the margin the perpendicular meets nothing: the car has left the
+    # route, while the nearest-point progress and the route distance still work
+    assert np.isnan(route.progress_on_route((-6.0, 1.0, 0.0)))
+    assert np.isnan(route.progress_on_route((106.0, 1.0, 0.0)))
+    assert route.progress((-6.0, 1.0, 0.0)) == pytest.approx(0.0)
+    assert route.distance((-6.0, 1.0, 0.0)) == pytest.approx(6.083, abs=1e-3)
+    # cached, like progress: the same position gives the same answer
+    assert np.isnan(route.progress_on_route((-6.0, 1.0, 0.0)))
+    # the margin is a parameter, so the ends can be shortened
+    assert np.isnan(route.progress_on_route((-4.0, 1.0, 0.0), end_margin=2.0))
+    # a route with a corner: the car behind the route's start is off both
+    # segments but within the end margin, so it counts at the start
+    corner = Route.from_geometry(None, [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0),
+                                        (100.0, 100.0, 0.0)])
+    assert corner.progress_on_route((-1.0, 5.0, 0.0)) == pytest.approx(0.0)
+    assert np.isnan(corner.progress_on_route((-8.0, 5.0, 0.0)))
+    # the car level with the second segment counts along it
+    assert corner.progress_on_route((105.0, 5.0, 0.0)) == pytest.approx(105.0)
+    # at a corner the perpendicular meets neither segment: the car is at that
+    # corner of the route, so it still counts as being on it
+    assert corner.progress_on_route((101.0, -1.0, 0.0)) == pytest.approx(100.0)
+    # past the route's last point, within the margin, it is at the finish
+    assert corner.progress_on_route((101.0, 101.0, 0.0)) == pytest.approx(200.0)
+    # further than the margin past either end there is no progress at all
+    assert np.isnan(corner.progress_on_route((-8.0, -1.0, 0.0)))
+    assert np.isnan(corner.progress_on_route((101.0, 106.0, 0.0)))
+
+
+def test_progress_on_route_can_be_anchored_on_the_last_step():
+    # a route that comes back close to a stretch it drove long ago: the nearest
+    # route point is then the return leg, and the car reads as being 604 m into
+    # a route it has just started. Anchoring the search on the progress from the
+    # previous step keeps it on the stretch the car is driving
+    route = Route.from_geometry(None, [(0.0, 0.0, 0.0), (300.0, 0.0, 0.0),
+                                       (300.0, 4.0, 0.0), (0.0, 4.0, 0.0)])
+    pos = (0.0, 3.0, 0.0)
+    assert route.progress_on_route(pos) == pytest.approx(604.0)
+    assert route.progress_on_route(pos, near_s=0.0) == pytest.approx(0.0)
+    # the anchor is a search window (ROUTE_PROGRESS_TRACK_WINDOW), not a hard
+    # limit: nothing near the anchor falls back to the global nearest point
+    assert route.progress_on_route(pos, near_s=1000.0) == pytest.approx(604.0)
+    # the tangent, and with it the attack angle, follows the same anchor: facing
+    # +x is along the leg the car is on, and back along the return leg
+    assert route.attack_angle(pos, (1.0, 0.0, 0.0), 0.0) == pytest.approx(0.0)
+    assert abs(route.attack_angle(pos, (1.0, 0.0, 0.0), 604.0)) > 170.0
+
+
+def test_tangent_reads_past_a_short_stitch_join():
+    """The game's polyline can join the car to the nearest graph node with a
+    sub-metre segment that points back at the car. A car sitting on that stitch
+    is not driving back along its route: the direction it is on is the stretch
+    ahead, so the attack angle measures 0, not 180, for a spawn facing along the
+    route. Segments of normal length still decide on their own."""
+    route = Route.from_geometry(
+        None, [(0.0, 0.0, 0.0), (-0.6, 0.0, 0.0), (40.0, 0.0, 0.0),
+               (40.0, 40.0, 0.0)])
+    assert route.attack_angle((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 0.0) \
+        == pytest.approx(0.0)
+    assert abs(route.attack_angle((0.0, 0.0, 0.0), (-1.0, 0.0, 0.0), 0.0)) \
+        > 170.0
+    # a segment of normal length is the route's own direction
+    assert route.attack_angle((10.0, 0.0, 0.0), (1.0, 0.0, 0.0), 9.4) \
+        == pytest.approx(0.0)
+    # the stitch is at the route's start, so the spawn faces the way it goes
+    assert route.start_direction() == pytest.approx([1.0, 0.0, 0.0])
+    # a stitch right at the route's end has nothing ahead: the segment before it
+    # decides
+    route = Route.from_geometry(
+        None, [(0.0, 0.0, 0.0), (40.0, 0.0, 0.0), (40.3, 0.0, 0.0)])
+    assert route.tangent((40.3, 0.0, 0.0), 40.3) == pytest.approx([1.0, 0.0, 0.0])
+
+
+def test_rig_route_progress_on_route():
+    # the rig exposes the strict progress for the reward, and keeps the
+    # nearest-point progress for the geometry and the gates
+    from beamng_tech_env.core.rig import VehicleRig
+
+    route = Route.from_geometry(None, [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0)])
+
+    class FakeVehicle:
+        state = {"pos": [50.0, 3.0, 0.0], "vel": [0.0, 0.0, 0.0],
+                 "dir": [1.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0]}
+
+    rig = VehicleRig()
+    rig.vehicle = FakeVehicle()
+    rig.set_route(route)
+    assert rig.route_progress_on_route() == pytest.approx(50.0)
+    assert rig.route_progress() == pytest.approx(50.0)
+    rig.vehicle.state["pos"] = [50.0, 100.0, 0.0]  # far off the route
+    assert np.isnan(rig.route_progress_on_route())
+    assert rig.route_progress() == pytest.approx(50.0)
+    rig.set_route(None)
+    assert np.isnan(rig.route_progress_on_route())
+
     # the attack angle on the route centerline: the signed angle between the
     # car's heading and the route direction at the car's position
     # (Route.tangent), 0 when aligned, ±180 when facing back
     nav = Navigraph(_navigraph_data([
         ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
         ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
-    route = nav.plan_route((10, 0, 0), (100, 90, 0))
+    route = _planned_route(nav, (10, 0, 0), (100, 90, 0))
     from beamng_tech_env.core.rig import VehicleRig
 
     class FakeVehicle:

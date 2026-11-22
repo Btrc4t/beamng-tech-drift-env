@@ -25,14 +25,12 @@ planner and navigation use, with the game's parameters) via a single
 ``QueueLuaCommandGE`` round trip and builds a :class:`Route` from the planned
 node positions, so the route follows exactly the road sections the in-game
 navigation would. ``display_route_game`` shows that route in-game with the
-game's own navigation (``core_groundMarkers.setPath``).
-``Navigraph.plan_route`` is kept as a pure in-memory Dijkstra fallback on the
-cached graph (no game round trip); it uses a simpler cost model and node
-snapping, so its routes can differ from the in-game navigation. A
-:class:`Route` carries the graph nodes
-it passes through, its dense 3D centerline, its waypoints (evenly spaced
-targets plus one at every node), its length, and the distance from a world
-position to the nearest waypoint.
+game's own navigation (``core_groundMarkers.setPath``): there is no in-memory
+route planner, the graph the :class:`Navigraph` keeps is only used to rank
+candidate route goals by road distance (``road_distances``). A
+:class:`Route` carries its dense 3D centerline, its waypoints (evenly spaced
+targets plus one at every planned node), its length, and the distance from a
+world position to the nearest waypoint.
 
 All BEVs share one grid convention (matching the LiDAR BEV): row 0 = forward,
 col 0 = the car's left, 1.0 = drivable. Everything here is a function of plain
@@ -47,8 +45,22 @@ import numpy as _numpy
 
 from beamng_tech_env.core.array import USE_CUPY, np, to_cpu, to_gpu
 from beamng_tech_env.core.constants import (
-    BEV_N, LIDAR_MAX_DIST, ON_ROAD_TOL, ROAD_BEV_Z_TOL, ROAD_SURFACE_TOL,
-    WAYPOINT_DEBUG_MAX_DIST, WAYPOINT_MERGE_DIST,
+    BEV_N,
+    LIDAR_MAX_DIST,
+    ON_ROAD_TOL,
+    ROAD_BEV_Z_TOL,
+    ROAD_SURFACE_TOL,
+    ROUTE_DIVERGENCE_MAX,
+    ROUTE_HOP_LEG_LIMIT,
+    ROUTE_LEG_LIMIT,
+    ROUTE_MIN_LEG_ARC,
+    ROUTE_ORIENT_DIST,
+    ROUTE_PROGRESS_END_MARGIN,
+    ROUTE_PROGRESS_MAX_DIST,
+    ROUTE_PROGRESS_TRACK_WINDOW,
+    ROUTE_STITCH_MAX,
+    WAYPOINT_DEBUG_MAX_DIST,
+    WAYPOINT_MERGE_DIST,
 )
 from beamng_tech_env.core.obs import bev_rotation_angle, drift_from_state
 
@@ -137,9 +149,12 @@ def car_grid_axes(state, gear=0, drift=None, angle=None):
     caller already has this step's value (the rig caches it per step, the
     damage freeze included); it is derived from ``drift`` and ``gear`` when
     omitted."""
-    dirv = np.asarray(state["dir"], float); dirv /= np.linalg.norm(dirv)
-    up = np.asarray(state["up"], float); up /= np.linalg.norm(up)
-    left = np.cross(up, dirv); left /= np.linalg.norm(left)
+    dirv = np.asarray(state["dir"], float)
+    dirv /= np.linalg.norm(dirv)
+    up = np.asarray(state["up"], float)
+    up /= np.linalg.norm(up)
+    left = np.cross(up, dirv)
+    left /= np.linalg.norm(left)
     if angle is None:
         if drift is None:
             drift = drift_from_state(state)
@@ -147,7 +162,8 @@ def car_grid_axes(state, gear=0, drift=None, angle=None):
     else:
         theta = np.deg2rad(float(angle))
     fwd = np.cos(theta) * dirv + np.sin(theta) * left
-    left_grid = np.cross(up, fwd); left_grid /= np.linalg.norm(left_grid)
+    left_grid = np.cross(up, fwd)
+    left_grid /= np.linalg.norm(left_grid)
     return fwd, left_grid
 
 
@@ -611,9 +627,10 @@ class Navigraph:
         # cached packed per-segment data for the road_surface_mask kernel
         # (see _seg_data_all); None until first use
         self._seg_cache = None
-        # the routing graph (the game's pathfinding input, see plan_route): a
-        # CSR adjacency over the graph's nodes, with the per-edge fields
-        # graphpath.getPath uses for its costs (len, oneWay, inNode)
+        # the routing graph: a CSR adjacency over the graph's nodes, with the
+        # per-edge fields graphpath.getPath uses for its costs (len, oneWay,
+        # inNode). It is what road_distances walks to rank candidate route
+        # goals; the routes themselves come from the game (plan_route_game)
         node_names = sorted(coords)
         node_index = {n: i for i, n in enumerate(node_names)}
         self._route_nodes = node_names
@@ -831,9 +848,6 @@ class Navigraph:
         ``z_tol`` (metres) is the vertical tolerance of the segment filter;
         None (the default) uses ``span_m``: a segment further away than the
         encoding span would clamp to 0/255 anyway, so it is dropped.
-
-        TODO: using this channel in the observation is planned (it is not
-        part of the observation space yet).
         """
         pos = np.asarray(pos, float)
         fwd = np.ones(3) if fwd is None else np.asarray(fwd, float)
@@ -992,8 +1006,8 @@ class Navigraph:
         same LIDAR_MAX_DIST / ROAD_BEV_Z_TOL filter as here): the per-step
         callers share one mask across their queries instead of recomputing
         it.
-        TODO: expose as an observation channel ("on_road") - for now it is a
-        debug window information point only (see rig.on_road).
+        The reward's off-road penalty uses it (see rig.on_road); it is not an
+        observation channel.
         """
         pos = np.asarray(pos, float)
         if self.a.shape[0] == 0:
@@ -1156,24 +1170,6 @@ class Navigraph:
         mask = comp == comp[int(_numpy.argmin(dists))]
         return to_gpu(mask)
 
-    def plan_route(self, start, end, dir_mult=1.0):
-        """Plan a route from world position ``start`` to ``end`` with the
-        game's own pathfinding: Dijkstra on the navigraph graph, the same
-        graph and edge costs the game's AI routes on (see the game's
-        ``graphpath.getPath``), including its one-way direction penalty
-        (``dir_mult``; 1.0 is the game's default, no penalty). The endpoints
-        are snapped to their nearest graph node. Pure in-memory computation
-        on the cached graph (no game round trip). Returns a :class:`Route`,
-        or None when the graph is empty or no path exists."""
-        if self._route_coords.shape[0] == 0:
-            return None
-        path = self._dijkstra(
-            self._nearest_node(start), self._nearest_node(end), dir_mult
-        )
-        if path is None:
-            return None
-        return Route(self, start, path, end)
-
     def _nearest_node(self, pos):
         """The index of the graph node nearest world position ``pos`` (3D
         distance, so a car on an overpass snaps to the overpass, not the
@@ -1182,64 +1178,15 @@ class Navigraph:
         d2 = ((self._route_coords - pos) ** 2).sum(axis=1)
         return int(_numpy.argmin(d2))
 
-    def _dijkstra(self, s, g, dir_mult):
-        """The game's pathfinding (``graphpath.getPath``) as Dijkstra on the
-        CSR routing graph: the node-index path from ``s`` to ``g``, or None
-        when unreachable. The per-edge cost mirrors the game: ``len``, times
-        ``dir_mult`` when traversing a oneWay edge against its
-        inNode->outNode direction."""
-        if self._route_lists is None:
-            self._route_lists = (
-                self._route_csr_indptr.tolist(),
-                self._route_csr_indices.tolist(),
-                self._route_edge_len.tolist(),
-                self._route_edge_oneway.tolist(),
-                self._route_edge_innode.tolist())
-        indptr, indices, lens, oneway, innode = self._route_lists
-        n = len(indptr) - 1
-        if not (0 <= s <= n and 0 <= g <= n):
-            return None
-        mult = float(dir_mult) if dir_mult else 1.0
-        dist = [float("inf")] * (n + 1)
-        parent = [-1] * (n + 1)
-        done = [False] * (n + 1)
-        dist[s] = 0.0
-        heap = [(0.0, s)]
-        while heap:
-            c, u = heapq.heappop(heap)
-            if done[u]:
-                continue
-            done[u] = True
-            if u == g:
-                break
-            for k in range(indptr[u], indptr[u + 1]):
-                v = indices[k]
-                if done[v]:
-                    continue
-                coeff = mult if (oneway[k] and innode[k] == v) else 1.0
-                nc = c + lens[k] * coeff
-                if nc < dist[v]:
-                    dist[v] = nc
-                    parent[v] = u
-                    heapq.heappush(heap, (nc, v))
-        if not done[g]:
-            return None
-        path = []
-        u = g
-        while u != -1:
-            path.append(u)
-            u = parent[u]
-        path.reverse()
-        return path
-
     def road_distances(self, start, dir_mult=1.0):
         """The shortest road distance (metres) from world position ``start``
         to every graph node, as a (n,) float array (inf where unreachable): a
-        full Dijkstra on the CSR routing graph (no early exit), the same
-        per-edge costs as :meth:`plan_route`. ``start`` is snapped to its
-        nearest node. Used to rank candidate route goals by how far away they
-        are on the network, so the env always plans toward a far waypoint (a
-        short route is unlikely)."""
+        full Dijkstra on the CSR routing graph, with the game's one-way
+        direction penalty (``dir_mult``) on the per-edge cost. ``start`` is
+        snapped to its nearest node. Only used to rank candidate route goals by
+        how far away they are on the network, so the env always plans toward a
+        far waypoint (a short route is unlikely); the route itself is always
+        planned by the game (see :func:`plan_route_game`)."""
         if self._route_coords.shape[0] == 0:
             return _numpy.empty(0, float)
         if self._route_lists is None:
@@ -1288,8 +1235,8 @@ class Navigraph:
         """Load a network saved by :meth:`save` (no game needed). A file saved
         before the surface normals were added (no "normal" key) loads with the
         flat (unbanked) normals as the fallback; a file saved before the
-        routing graph was added loads with an empty one (plan_route returns
-        None)."""
+        routing graph was added loads with an empty one (road_distances then
+        finds no reachable nodes)."""
         with np.load(path) as z:
             nav = cls.__new__(cls)
             nav.a = z["a"]
@@ -1304,8 +1251,9 @@ class Navigraph:
                 nav.normal = _flat_normals(nav.a, nav.b)
             nav._seg_cache = None
             try:
-                # the routing graph stays on the CPU (plan_route runs Dijkstra
-                # in plain python; np.load returns GPU arrays under cupy)
+                # the routing graph stays on the CPU (road_distances runs its
+                # Dijkstra in plain python; np.load returns GPU arrays under
+                # cupy)
                 nav._route_coords = to_cpu(z["route_coords"])
                 nav._route_csr_indptr = to_cpu(z["route_indptr"])
                 nav._route_csr_indices = to_cpu(z["route_indices"])
@@ -1325,12 +1273,39 @@ class Navigraph:
             return nav
 
 
+def polyline_distances(pts, points, chunk=1024):
+    """The distance (metres) from each of the (M, 3) ``points`` to the polyline
+    ``pts`` (N, 3): the distance to the nearest segment, clamped to its ends.
+    Computed in chunks of ``chunk`` points so a long recording checked against
+    a long route stays memory-friendly."""
+    pts = _numpy.asarray(pts, float)
+    points = _numpy.asarray(points, float)
+    if pts.shape[0] == 0 or points.shape[0] == 0:
+        return _numpy.full(points.shape[0], float("nan"))
+    if pts.shape[0] == 1:
+        return _numpy.linalg.norm(points - pts[0], axis=1)
+    seg = pts[1:] - pts[:-1]
+    seg2 = (seg * seg).sum(axis=1)
+    seg2 = _numpy.where(seg2 <= 1e-12, 1e-12, seg2)
+    out = _numpy.empty(points.shape[0], float)
+    for i in range(0, points.shape[0], chunk):
+        block = points[i:i + chunk]
+        t = (((block[:, None, :] - pts[:-1][None, :, :]) * seg[None, :, :])
+             .sum(axis=2) / seg2[None, :])
+        t = _numpy.clip(t, 0.0, 1.0)
+        closest = pts[:-1][None, :, :] + t[:, :, None] * seg[None, :, :]
+        out[i:i + chunk] = _numpy.linalg.norm(closest - block[:, None, :],
+                                             axis=2).min(axis=1)
+    return out
+
+
 class Route:
-    """A route planned by :meth:`Navigraph.plan_route` (the game's own
-    pathfinding): the graph nodes it passes through, its dense 3D centerline
-    (the node polyline resampled every metre, connected to the actual start
-    and goal positions so it starts at the car and ends at the goal), its
-    waypoints (targets evenly spaced along the route plus one at every node,
+    """A route the game planned (see :func:`plan_route_game`): the polyline it
+    ran through, its dense 3D centerline (that polyline resampled every metre,
+    connected to the actual start and goal positions so it starts at the car
+    and ends at the goal), its waypoints (targets evenly spaced along the route
+    plus one at every planned node, the route start and end always included),
+    its length, and the distance
     the route start and end always included), its length, and the distance
     from a world position to the nearest waypoint. The waypoints double as
     gates: update_gates marks each one green when the car's progress along
@@ -1339,22 +1314,59 @@ class Route:
     queries (centerline / waypoints / distance) are pure in-memory array
     math."""
 
-    def __init__(self, nav, start, node_path, end):
-        self.node_path = list(node_path)
-        pts = _numpy.asarray(nav._route_coords[self.node_path], float)
-        self._init_from_points(nav, start, pts, end)
-
     @classmethod
     def from_points(cls, nav, start, points, end):
-        """Build a route from a dense list of 3D points (the game's planned
-        node positions, in order) instead of navigraph node indices: the
-        points are the route's node polyline (see _init_from_points). Used by
-        plan_route_game, which defers the pathfinding to the game, so the
-        route follows exactly the road sections the in-game navigation
-        would."""
+        """The route a planned path defines: ``points`` is the polyline the
+        game's pathfinding returned (``plan_route_game``), in order, from the
+        road node nearest ``start`` to the one nearest ``end``; the ends are
+        stitched to the actual start/goal so the route begins at the car and
+        finishes at the goal."""
         self = cls.__new__(cls)
         self.node_path = []
         self._init_from_points(nav, start, _numpy.asarray(points, float), end)
+        return self
+
+    @classmethod
+    def from_geometry(cls, nav, centerline, waypoints=None, gate_s=None):
+        """Rebuild a route from recorded geometry: its dense world-coordinate
+        centerline (the metre-spaced polyline, in order) and, when they were
+        recorded too, its exact gates (``waypoints`` with their arc lengths
+        ``gate_s``). Used to restore the route an episode was driven on (see
+        data.collector / data.regenerate) so every route query - progress,
+        centerline, gates, attack angle, turn windows - works offline, without
+        the game. The recorded centerline is already dense, so it doubles as
+        the node polyline; without recorded gates they are regenerated every
+        10 m along it."""
+        pts = _numpy.asarray(centerline, float)
+        if pts.shape[0] < 2:
+            raise ValueError("a route needs at least two centerline points")
+        self = cls.__new__(cls)
+        self.node_path = []
+        self._nav = nav
+        # the recorded centerline starts at the spawn and ends at the goal, so
+        # its ends are the route's ends (no endpoint stitching, unlike
+        # _init_from_points)
+        self._pts = pts
+        seg = _numpy.linalg.norm(_numpy.diff(pts, axis=0), axis=1)
+        self._cum = _numpy.concatenate(([0.0], _numpy.cumsum(seg)))
+        self.length = float(self._cum[-1])
+        self._centerline = pts
+        if waypoints is not None and gate_s is not None:
+            wps = _numpy.asarray(waypoints, float)
+            s = _numpy.asarray(gate_s, float)
+            if wps.shape[0] >= 2 and wps.shape[0] == s.shape[0]:
+                self._waypoints, self._gate_s = wps, s
+            else:
+                self._waypoints, self._gate_s = self._resample(10.0)
+        else:
+            self._waypoints, self._gate_s = self._resample(10.0)
+        self._gate_state = _numpy.zeros(self._waypoints.shape[0], _numpy.int8)
+        self._last_s = None
+        self._progress_pos = None
+        self._progress_val = 0.0
+        self._progress_route_pos = None
+        self._progress_route_val = float("nan")
+        self._progress_route_near = None
         return self
 
     def _init_from_points(self, nav, start, pts, end):
@@ -1394,6 +1406,9 @@ class Route:
         # avoids re-running the O(N) projection
         self._progress_pos = None
         self._progress_val = 0.0
+        self._progress_route_pos = None
+        self._progress_route_val = float("nan")
+        self._progress_route_near = None
 
     def _resample(self, spacing, extra=()):
         """Points on the route polyline at arc-lengths 0, spacing,
@@ -1468,25 +1483,191 @@ class Route:
         self._progress_val = s
         return s
 
-    def tangent(self, pos):
+
+    def progress_on_route(self, pos, max_dist=ROUTE_PROGRESS_MAX_DIST,
+                          end_margin=ROUTE_PROGRESS_END_MARGIN, near_s=None):
+        """Where the car is along the route, measured on the line through
+        ``pos`` perpendicular to the route polyline.
+
+        Unlike :meth:`progress` (the nearest route point, which simply saturates
+        at the route's ends and never says whether the car is on the route at
+        all), this returns NaN when no perpendicular from ``pos`` lands on the
+        route - the car is beyond either end of it - or when the foot lands more
+        than ``max_dist`` metres away - the car has left the route. A step with
+        no such point has no route progress to reward, and the episode is
+        truncated there (see reward.compute_reward's ``off_route`` flag and the
+        truncation in the envs' step). Cached per position, like progress.
+
+        Two allowances keep a car that is genuinely on the route from reading as
+        off it: the route's first and last segments are treated as extended by
+        ``end_margin`` metres beyond their ends (a car idling a few metres behind
+        the spawn point, or one that has just crossed the finish point, is still
+        on the route, with its progress clamped to the route's ends), and at a
+        corner the nearest route point can be the vertex between two segments
+        while the perpendicular meets neither - an interior vertex within
+        ``max_dist`` is a corner of the route the car is at (a hairpin, a cut
+        corner), not a missed route.
+
+        ``near_s`` is the car's progress as of the previous step. When given,
+        only the segments within ROUTE_PROGRESS_TRACK_WINDOW metres of it are
+        considered: a step moves the car a couple of metres at most, so its
+        progress has to be near the last one. Without it, a route that passes
+        close to a part of itself further along (a hairpin, a road it comes back
+        onto) puts the car on that distant part, and the reward then measures
+        progress along - and the attack angle against - the wrong stretch. When
+        nothing in the window qualifies the search is the global one, so a car
+        that really jumps (a corner cut, a respawn) is still placed correctly.
+        """
+        pos = _numpy.asarray(to_cpu(pos), float)
+        pts = self._pts
+        if pts.shape[0] < 2:
+            return float("nan")
+        near = None if near_s is None else float(near_s)
+        if self._progress_route_pos is not None \
+                and _numpy.array_equal(pos, self._progress_route_pos) \
+                and self._progress_route_near == near:
+            return self._progress_route_val
+        d = pts[1:] - pts[:-1]
+        dd = (d * d).sum(axis=1)
+        usable = dd > 1e-12
+        # how far along each segment's line the perpendicular from pos lands
+        t = ((pos - pts[:-1]) * d).sum(axis=1) / _numpy.where(usable, dd, 1.0)
+        foot = pts[:-1] + t[:, None] * d
+        dist = _numpy.linalg.norm(foot - pos, axis=1)
+        # metres the foot sits past the nearer end of its segment (0 when it
+        # lands between the ends)
+        seg_len = _numpy.sqrt(_numpy.where(usable, dd, 0.0))
+        overshoot = _numpy.where(t < 0.0, -t, t - 1.0) * seg_len
+        # only the two end segments may be overshot, and only by end_margin
+        is_end = _numpy.zeros(d.shape[0], dtype=bool)
+        is_end[0] = is_end[-1] = True
+        on_segment = (usable & (dist <= max_dist)
+                      & ((t >= 0.0) & (t <= 1.0)
+                         | (is_end & (overshoot <= end_margin))))
+        if near is not None:
+            window = ROUTE_PROGRESS_TRACK_WINDOW
+            cum = self._cum
+            candidates = (on_segment
+                         & (cum[1:] >= near - window)
+                         & (cum[:-1] <= near + window))
+            if candidates.any():
+                on_segment = candidates
+        if on_segment.any():
+            i = int(_numpy.argmin(_numpy.where(on_segment, dist, _numpy.inf)))
+            # the extended ends land outside the route, so the arc length is the
+            # segment's own: overshooting an end counts as being on the route,
+            # not as extra progress along it
+            t_on = _numpy.clip(t[i], 0.0, 1.0)
+            s = float(self._cum[i] + t_on * (self._cum[i + 1] - self._cum[i]))
+        else:
+            # no perpendicular meets a segment, so the nearest route point is a
+            # vertex: an interior one is a corner of the route the car is at (a
+            # hairpin, a cut corner), while being past the route's first or last
+            # point means the car is off it
+            vd = _numpy.linalg.norm(pts - pos, axis=1)
+            i = int(_numpy.argmin(vd))
+            if i == 0 or i == pts.shape[0] - 1 or float(vd[i]) > max_dist:
+                s = float("nan")
+            else:
+                s = float(self._cum[i])
+        self._progress_route_pos = pos
+        self._progress_route_near = near
+        self._progress_route_val = s
+        return s
+
+    def distance(self, pos):
+        """The distance (metres) from world position ``pos`` to the route
+        polyline: how far that position strays from the route. Used to tell
+        whether a route still matches a recording's driving (see
+        recording_route), and by the rig's on-road fast track."""
+        pts = self._pts
+        if pts.shape[0] == 0:
+            return float("nan")
+        return float(polyline_distances(pts, [_numpy.asarray(to_cpu(pos), float)])[0])
+
+    def _point_at(self, s):
+        """The point on the route's polyline ``s`` metres of arc from its start,
+        clamped to the route's ends."""
+        pts = self._pts
+        cum = self._cum
+        if pts.shape[0] < 2:
+            return None
+        s = float(min(max(float(s), 0.0), float(cum[-1])))
+        i = int(_numpy.searchsorted(cum, s, side="right")) - 1
+        i = min(max(i, 0), pts.shape[0] - 2)
+        span = cum[i + 1] - cum[i]
+        f = 0.0 if span <= 1e-12 else (s - cum[i]) / span
+        return pts[i] + f * (pts[i + 1] - pts[i])
+
+
+    def tangent(self, pos, s=None):
         """The unit direction (3D) of the route at the point nearest world
         position ``pos``: the direction of the route segment containing the
         car's progress (progress). Feeds the attack angle (the signed angle
         between the car's heading and this, see
         VehicleRig.route_attack_angle): 0 when aligned, ±180 when facing back
-        from the route direction. None when the route has fewer than two
-        points or the segment is degenerate."""
+        from the route direction. ``s``, when given, is the route arc length the
+        car is on (the progress already computed for this step, see
+        progress_on_route) and is used instead of the nearest point, so the
+        direction comes from the stretch of route the car is really driving.
+        A segment shorter than ROUTE_STITCH_MAX is a stitch join (the game's
+        pathfinding links the car to the nearest graph node, and sometimes
+        stitches two nodes a metre apart) rather than a stretch the route
+        travels, so there the direction is read off the arc ahead instead: a
+        spawn facing along its own route would otherwise measure as facing back
+        along it. None when the route has fewer than two points or no usable
+        segment."""
         pts = self._pts
         if pts.shape[0] < 2:
             return None
-        s = self.progress(pos)
+        s = self.progress(pos) if s is None else float(s)
+        if not _numpy.isfinite(s):
+            return None
         cum = self._cum
         i = int(_numpy.searchsorted(cum, s, side="right")) - 1
         i = min(max(i, 0), pts.shape[0] - 2)
         d = pts[i + 1] - pts[i]
         n = float(_numpy.linalg.norm(d))
-        if n < 1e-9:
+        if n >= ROUTE_STITCH_MAX:
+            return d / n
+        # the car sits on a stitch: the direction of the route over the stretch
+        # ahead of it is the one it is really driving along
+        span = min(ROUTE_ORIENT_DIST, float(cum[-1]) - s)
+        if span > 0.0:
+            ahead = self._point_at(s + span) - self._point_at(s)
+            n = float(_numpy.linalg.norm(ahead))
+            if n >= 1e-9:
+                return ahead / n
+        # nothing usable ahead: the nearest non-degenerate segment decides
+        for k in (i + 1, i - 1):
+            if 0 <= k < pts.shape[0] - 1:
+                dk = pts[k + 1] - pts[k]
+                nk = float(_numpy.linalg.norm(dk))
+                if nk >= 1e-9:
+                    return dk / nk
+        return None
+    def start_direction(self, dist=ROUTE_ORIENT_DIST):
+        """The unit direction (3D) a car spawning at the route's start should
+        face: the direction of the first ``dist`` metres of the centerline, as
+        the chord from the start to the point ``dist`` metres along the route.
+        The waypoints are targets a few metres apart plus one at every planned
+        graph node, so the second one can sit within a metre of the spawn and
+        its direction is noise, and the game's polyline can start with a short
+        stitch from the car to the nearest node that is not the direction the
+        route travels - reading the direction off the arc length instead of off
+        a polyline vertex avoids both. Falls back to the whole route when it is
+        shorter than ``dist``, to the tangent at ``dist`` when the chord is
+        degenerate (a route that doubles back within ``dist`` metres), and
+        returns None when there is no usable stretch."""
+        pts = self._pts
+        cum = self._cum
+        if pts.shape[0] < 2:
             return None
+        target = min(float(dist), float(cum[-1]))
+        d = self._point_at(target) - pts[0]
+        n = float(_numpy.linalg.norm(d))
+        if n < 1e-6:
+            return self.tangent(pts[0], target)
         return d / n
 
     def update_gates(self, pos):
@@ -1580,6 +1761,78 @@ class Route:
             return None
         return int(ahead[0])
 
+    def next_waypoint_delta(self, pos):
+        """The raw world-coordinate delta (x, y, z) from the position ``pos``
+        to the next gate ahead of the car's progress (see
+        next_waypoint_index): that gate's position minus ``pos``.
+        [NaN, NaN, NaN] when the route has no gate ahead (the car is at or
+        past the route end). The route channels built from this are
+        normalized in wrappers.route_channels."""
+        i = self.next_waypoint_index(pos)
+        if i is None:
+            return [float("nan")] * 3
+        pos = _numpy.asarray(to_cpu(pos), float)
+        return (to_cpu(self._waypoints[i]) - pos).tolist()
+
+    def attack_angle(self, pos, fwd, s=None):
+        """The attack angle (degrees, signed) on the route centerline at the
+        pose (world position ``pos``, heading ``fwd``): the angle from the
+        route's direction at ``pos`` (tangent) to the heading, in the
+        horizontal plane - 0 when aligned with the route, ±180 facing back
+        along it, ±90 perpendicular (positive = rotated left of the route).
+        ``s`` (the car's progress along the route, as already computed for this
+        step) picks which stretch of the route the angle is measured against;
+        without it, the nearest point decides. NaN when the route has no usable
+        segment or the heading is degenerate.
+        """
+        t = self.tangent(pos, s)
+        if t is None:
+            return float("nan")
+        f = _numpy.asarray(to_cpu(fwd), float)
+        n = float(_numpy.linalg.norm(f))
+        if n < 1e-9:
+            return float("nan")
+        f = f / n
+        cross = float(t[0] * f[1] - t[1] * f[0])
+        dot = float(t[0] * f[0] + t[1] * f[1])
+        return float(_numpy.degrees(_numpy.arctan2(cross, dot)))
+
+    def turn_windows(self, pos, normalize=True):
+        """The cumulative signed angle change (degrees) of the route over the
+        three lookahead windows of the upcoming gates (the next 2, the gates
+        3-5 and the gates 5-10 in route order), each anchored on the segment
+        into the first gate ahead (see VehicleRig.route_turn_windows, which
+        delegates here). Positive = a net left turn, negative a net right one;
+        a left-right chicane cancels. With ``normalize`` each window sum is
+        wrapped to [-180, 180]. [0, 0, 0] when the route has no gates ahead or
+        fewer than three of them."""
+        i0 = self.next_waypoint_index(pos)
+        if i0 is None:
+            return [0.0, 0.0, 0.0]
+        wps = to_cpu(self._waypoints[i0 - 1:i0 + 10])
+        if wps.shape[0] < 3:
+            return [0.0, 0.0, 0.0]
+        # the horizontal plane only (steering is planar)
+        pts = wps[:, :2]
+        d = _numpy.diff(pts, axis=0)
+        n = _numpy.linalg.norm(d, axis=1)
+        if (n < 1e-9).any():
+            return [0.0, 0.0, 0.0]
+        d = d / n[:, None]
+        cross = d[:-1, 0] * d[1:, 1] - d[:-1, 1] * d[1:, 0]
+        dot = d[:-1, 0] * d[1:, 0] + d[:-1, 1] * d[1:, 1]
+        # turns[k] is the heading change at pts[k + 1] (the (k + 1)th upcoming
+        # gate, 1-based): the angle between the segments into and out of it
+        turns = _numpy.degrees(_numpy.arctan2(cross, dot))
+        # the windows (1-based gate numbers) 1-2, 3-5 and 5-10: the turn at
+        # gate k is turns[k - 1], so a window (a, b) sums turns[a - 1:b]
+        sums = [float(turns[0:2].sum()),
+                float(turns[2:5].sum()),
+                float(turns[4:10].sum())]
+        if normalize:
+            sums = [((s + 180.0) % 360.0) - 180.0 for s in sums]
+        return sums
+
     def tail(self, waypoint_index):
         """A new route starting at waypoint ``waypoint_index`` (0-based):
         the leading segment (the first ``waypoint_index`` waypoints) is
@@ -1607,6 +1860,16 @@ class Route:
             return None
         return Route.from_points(self._nav, tail_pts[0], tail_pts,
                                  tail_pts[-1])
+
+    def extend(self, other):
+        """This route followed by ``other``, as one route: the two dense
+        polylines are joined end to end (``other`` starts where this one ends,
+        since the legs come from consecutive pathfinding calls), and the
+        centerline, waypoints/gates and length are recomputed from the joined
+        polyline. Used by the env to grow a route that is too short by
+        continuing the search from its destination (see BeamNGTechEnv._plan_route)."""
+        pts = _numpy.vstack((self._pts, other._pts))
+        return Route.from_points(self._nav, self._pts[0], pts, other._pts[-1])
 
 
 # the full navigraph, fetched once per (key) and kept in memory: the fetch is
@@ -1636,25 +1899,51 @@ def get_navigraph(bng, key="default", refresh=False):
 GAME_DIR_MULT = 1e3
 GAME_WZ = 4
 
+# Building the route of a recording switches the direction penalty off. The
+# navigation default reroutes around roads the graph marks one-way, so a
+# recording that drove the other way gets a loop around the block instead of the
+# road the car took - a route that does not describe the recording. The graph
+# search is still the game's; only the direction penalty differs.
+RECORDING_DIR_MULT = 1.0
 
-def plan_route_game(bng, nav, start, end):
+
+def _trim_to_span(pts, start, end):
+    """The stretch of a planned node path that runs between ``start`` and ``end``.
+
+    The game anchors a path at the graph node nearest the source, which can sit
+    behind it, so a raw path sometimes starts by doubling back before heading to
+    the goal. Keeping the nodes between the ones nearest the two ends drops that
+    spur: the result is still the same graph path, just the part of it the route
+    is meant to follow."""
+    if len(pts) < 2:
+        return list(pts)
+    arr = _numpy.asarray(pts, float)
+    i = int(_numpy.argmin(_numpy.linalg.norm(arr - _numpy.asarray(start, float),
+                                            axis=1)))
+    arr = arr[i:]
+    j = int(_numpy.argmin(_numpy.linalg.norm(arr - _numpy.asarray(end, float),
+                                            axis=1)))
+    return [tuple(p) for p in arr[:j + 1]]
+
+
+def plan_route_game(bng, nav, start, end, dir_mult=GAME_DIR_MULT, wz=GAME_WZ):
     """Plan a route from world position ``start`` to ``end`` with the game's
     own pathfinding: a single ``QueueLuaCommandGE`` round trip runs the
     game's ``map.getPointToPointPath`` (the same function the in-game route
-    planner and navigation use, with the game's parameters - see
-    GAME_DIR_MULT / GAME_WZ) and returns the planned node positions. The
+    planner and navigation use) and returns the planned node positions. The
     route is built from those positions (Route.from_points), so it follows
-    exactly the road sections the in-game navigation would (unlike
-    Navigraph.plan_route's own Dijkstra, which uses a simpler cost model and
-    node snapping and can combine road sections with different headings).
-    Returns a :class:`Route`, or None when the game finds no path."""
+    exactly the road sections the in-game navigation would. ``dir_mult`` is the
+    penalty the graph search puts on travelling a one-way road backwards; the
+    game's navigation default (GAME_DIR_MULT) is used unless a caller wants the
+    shortest road path regardless of direction. Returns a :class:`Route`, or
+    None when the game finds no path."""
     from beamngpy.connection.comm_base import CommBase
     sx, sy, sz = (float(c) for c in to_cpu(start))
     ex, ey, ez = (float(c) for c in to_cpu(end))
     chunk = (
         "local p = map.getPointToPointPath("
         f"vec3({sx}, {sy}, {sz}), vec3({ex}, {ey}, {ez}), "
-        f"nil, {GAME_DIR_MULT}, nil, nil, nil, {GAME_WZ})\n"
+        f"nil, {dir_mult}, nil, nil, nil, {wz})\n"
         "if not p or #p == 0 then return '' end\n"
         "local nodes = map.getMap().nodes\n"
         "local out = {}\n"
@@ -1672,11 +1961,167 @@ def plan_route_game(bng, nav, start, end):
     text = resp.get("resp", "")
     if not text:
         return None
-    pts = [tuple(float(v) for v in part.split(","))
-           for part in text.split(";") if part]
-    if len(pts) < 2:
+    nodes = [tuple(float(v) for v in part.split(","))
+             for part in text.split(";") if part]
+    if not nodes:
         return None
-    return Route.from_points(nav, start, pts, end)
+    return Route.from_points(nav, start, _trim_to_span(nodes, start, end), end)
+
+
+def recording_route(planner, positions, max_divergence=ROUTE_DIVERGENCE_MAX,
+                    max_legs=ROUTE_LEG_LIMIT, min_leg_arc=ROUTE_MIN_LEG_ARC,
+                    max_hops=ROUTE_HOP_LEG_LIMIT):
+    """The route a recording was driven on, built only from routes ``planner``
+    can generate (``planner(start, end) -> Route | None`` - the game's own
+    pathfinding, see :func:`plan_route_game`).
+
+    It starts as the single leg between the recording's first and last pose.
+    Where that leg and the driving part company - the poses stray more than
+    ``max_divergence`` metres from the leg, or the leg runs more than that far
+    from the poses - the leg is split in two at the pose where they diverge and
+    each half is planned as a route of its own, recursively, until the two agree
+    everywhere. The route is never fitted to the car's path: every leg is a
+    route the game can plan, and legs are only joined where the driving really
+    diverges (:meth:`Route.extend`).
+
+    The number of legs is deepened 1, 2, 4, ... up to ``max_legs``, so the
+    recording gets the simplest chain that matches it: a route the game plans
+    between two poses can loop around a one-way road, and the fewer the legs, the
+    less of that looping ends up in the route. ``positions`` is the (N, 3)
+    recorded poses. Returns a :class:`Route` that stays within ``max_divergence``
+    of the recording in both directions - no recorded pose further from it, and
+    no point of it further from the driving - or None when the game plans no
+    route between the recording's ends, or no chain of at most ``max_legs`` legs
+    is that close: a route the driving does not follow is worse than no route.
+    When the splitting never converges, the recording is tried once more as a
+    chain of hops spaced a fixed distance of arc apart (40, 20, 10 m and finally
+    ``min_leg_arc``), which gets the game to route the short stretches of road
+    the car took that a half-leg would not; that chain may run up to ``max_hops``
+    legs.
+    """
+    pts = _numpy.asarray(to_cpu(positions), float)
+    if pts.shape[0] < 2:
+        return None
+    # how far along the recording each pose sits, so a split can be checked for
+    # the road it leaves on each side rather than for the number of poses
+    arc = _numpy.concatenate(
+        [[0.0], _numpy.cumsum(_numpy.linalg.norm(_numpy.diff(pts, axis=0),
+                                                 axis=1))])
+    # legs are planned per pair of poses, and the budgets below reuse them, so
+    # each pair costs one game round trip
+    planned = {}
+
+    def plan(i0, i1):
+        key = (i0, i1)
+        if key not in planned:
+            planned[key] = planner(pts[i0], pts[i1])
+        return planned[key]
+
+    def legs(i0, i1, budget):
+        leg = plan(i0, i1)
+        if leg is None:
+            return None
+        span = pts[i0:i1 + 1]
+        inside = span[1:-1]
+        # both ways: how far the poses sit from the leg, and how far the leg runs
+        # away from the driving (the game can loop around a one-way road while
+        # still passing close to every pose)
+        pose_off = (float(polyline_distances(leg._pts, inside).max())
+                    if inside.shape[0] else 0.0)
+        route_off = float(polyline_distances(span, leg._pts).max())
+        if max(pose_off, route_off) <= max_divergence:
+            return [leg]
+        if budget <= 1 or i1 - i0 < 2:
+            # no legs left to spend, or no pose to split at
+            return None
+        if pose_off > max_divergence:
+            # the pose the driving is furthest from this leg: splitting there
+            # (rather than at the first pose over the line) keeps both halves
+            # long, and long halves are the ones the game plans along the road
+            # instead of looping around it
+            j = i0 + 1 + int(_numpy.argmax(polyline_distances(leg._pts, inside)))
+        else:
+            # the leg's own vertex furthest from the driving: split at the pose
+            # the driving passes nearest to it, so each half is planned to the
+            # place the car actually went
+            far = leg._pts[int(_numpy.argmax(polyline_distances(span, leg._pts)))]
+            j = i0 + int(_numpy.argmin(_numpy.linalg.norm(span - far, axis=1)))
+        # both halves need real road between their ends: the game plans nothing
+        # for two poses that are effectively the same point, so a split that
+        # shaves a stub off one end loses the whole chain
+        lo = int(_numpy.searchsorted(arc, arc[i0] + min_leg_arc))
+        hi = int(_numpy.searchsorted(arc, arc[i1] - min_leg_arc, side="right")) - 1
+        if lo > hi:
+            # this span is too short to split into two plausibly routed halves
+            return None
+        j = min(max(j, lo), hi)
+        left = legs(i0, j, budget - 1)
+        if left is None:
+            return None
+        right = legs(j, i1, max(1, budget - len(left)))
+        if right is None:
+            return None
+        return left + right
+
+    def accept(route):
+        # the joined chain is checked as a whole: a leg that only matched on its
+        # own can still leave a pose stranded once stitched, and vice versa
+        if route is None:
+            return None
+        if (polyline_distances(route._pts, pts).max() <= max_divergence
+                and polyline_distances(pts, route._pts).max() <= max_divergence):
+            return route
+        return None
+
+    budgets = [b for b in (1, 2, 4, 8, 16, 32, 64) if b <= max_legs]
+    if max_legs not in budgets:
+        budgets.append(max_legs)
+    for budget in budgets:
+        joined = legs(0, pts.shape[0] - 1, budget)
+        if joined:
+            route = joined[0]
+            for leg in joined[1:]:
+                route = route.extend(leg)
+            route = accept(route)
+            if route is not None:
+                return route
+
+    # splitting at the worst pose can leave one half too short for the game to
+    # plan anything along, losing the chain. Chopping the recording into hops of
+    # a fixed length is the other way to get a chain of legs the game routes
+    # along the road the car took: each hop is short enough that its path stays
+    # on that road, and the hops are joined in the order they were driven. The
+    # coarse spacing is tried first because it costs the fewest round trips and
+    # the simplest route.
+    for spacing in (40.0, 20.0, 10.0, min_leg_arc):
+        if spacing < min_leg_arc:
+            continue
+        hops = [0]
+        target = spacing
+        for i, a in enumerate(arc[1:], 1):
+            if a >= target:
+                hops.append(i)
+                target = a + spacing
+        last = pts.shape[0] - 1
+        # the last hop is whatever is left over, and a hop that short has no
+        # road for the pathfinder to route between its ends: fold it back into
+        # the previous hop instead of losing the whole chain
+        if hops[-1] != last:
+            while len(hops) > 1 and arc[hops[-1]] + min_leg_arc > arc[last]:
+                hops.pop()
+            hops.append(last)
+        if len(hops) - 1 > max_hops:
+            continue
+        route = None
+        for a, b in zip(hops, hops[1:]):
+            leg = plan(a, b)
+            if leg is None:
+                break
+            route = leg if route is None else route.extend(leg)
+        route = accept(route)
+        if route is not None:
+            return route
+    return None
 
 
 def display_route_game(bng, goal):
