@@ -104,6 +104,18 @@ class BeamNGBaseEnv(gym.Env):
 
         self.action_space = make_action_space()
         self.observation_space = make_observation_space()
+        # ceiling on the route-progress reward of one step: the metres the car
+        # covers in a tick at this speed (0 = no ceiling). None keeps the
+        # DISTANCE_REWARD_MAX_KMH default, so a run can raise, lower or drop the
+        # speed the distance term pays for (see core.reward.compute_reward).
+        self.distance_cap_kmh = (DISTANCE_REWARD_MAX_KMH if distance_cap_kmh is None
+                                 else float(distance_cap_kmh))
+        self._distance_cap = (None if self.distance_cap_kmh <= 0.0
+                              else self.distance_cap_kmh / 3.6 * TICK_DT)
+        # how often an episode cut by the reward floor gives up its respawn pose
+        # and so starts at a fresh waypoint (see _change_spawn_on_idle)
+        self.idle_spawn_chance = (IDLE_SPAWN_CHANGE_CHANCE if idle_spawn_chance is None
+                                  else min(1.0, max(0.0, float(idle_spawn_chance))))
 
         assert render_mode is None or render_mode in self.metadata["render_modes"]
         self.render_mode = render_mode
@@ -116,6 +128,7 @@ class BeamNGBaseEnv(gym.Env):
             distance=0.0,
             centerline_dist=float("nan"),
             route_progress=float("nan"),
+            attack_angle=float("nan"),
             on_road=None,
             reversing=False,
         )
@@ -128,6 +141,7 @@ class BeamNGBaseEnv(gym.Env):
             distance=0.0,
             centerline_dist=float("nan"),
             route_progress=float("nan"),
+            attack_angle=float("nan"),
             on_road=None,
             reversing=False,
         )
@@ -155,6 +169,14 @@ class BeamNGBaseEnv(gym.Env):
         # rolling window of per-step distances, for the progress timeout
         self._dist_window = deque(maxlen=int(PROGRESS_WINDOW_SECONDS * FPS))
         self._dist_window_sum = 0.0
+        # rolling window of per-step rewards, for the reward-floor truncation
+        # (see REWARD_MIN_PER_STEP)
+        self._reward_window = deque(maxlen=int(REWARD_WINDOW_SECONDS * FPS))
+        self._reward_window_sum = 0.0
+        # the car's arc length along the route as of the last step: the route
+        # progress and the attack angle are measured against the stretch of the
+        # route the car is on (see Route.progress_on_route's near_s)
+        self._progress_s = 0.0
         # last undamaged (pos, quat) checkpoint; persists across episodes
         self._checkpoint = None
         # human mode: the pose to resume from on the next reset, saved when an
@@ -270,12 +292,27 @@ class BeamNGBaseEnv(gym.Env):
         # (fast track) and the debug window; NaN when there is no road nearby
         # (off-road) or the navigraph is missing
         self.current["centerline_dist"] = self.rig.road_centerline_dist()
-        # arc length (m) along the route of the car's nearest point on the
-        # route (the progress potential for the signed distance reward): it
-        # increases monotonically while the car drives forward on the route,
-        # unlike the distance to the nearest gate (which oscillates per gate).
-        # NaN when there is no route
-        self.current["route_progress"] = self.rig.route_progress()
+        # arc length (m) along the route, measured at the point where the line
+        # through the car perpendicular to the route meets it (the progress
+        # potential for the signed distance reward): it increases monotonically
+        # while the car drives forward on the route, unlike the distance to the
+        # nearest gate (which oscillates per gate). NaN when there is no route,
+        # and also when that perpendicular meets no part of the route - the car
+        # is past either end of it or outside the corridor - which means the
+        # step has no route progress to reward (see compute_reward's off_route).
+        # The search is anchored on the previous step's progress: a step moves
+        # the car a couple of metres, so its progress has to be near the last
+        # one, and a route that passes close to a part of itself further along
+        # would otherwise put the car a kilometre into its own route
+        progress = self.rig.route_progress_on_route(near_s=self._progress_s)
+        self.current["route_progress"] = progress
+        if not math.isnan(progress):
+            self._progress_s = progress
+        # attack angle (deg) on the route centerline: while the car reverses its
+        # reward is the drop in this angle's magnitude (see reward.compute_reward)
+        # - measured against the stretch of route the car is on
+        self.current["attack_angle"] = self.rig.route_attack_angle(
+            s=None if math.isnan(progress) else progress)
         # on-road determination: the fast-track reuses the centerline distance
         # just computed for the reward (within ON_ROAD_FAST_TRACK_DIST of the
         # centerline -> on road, no strict edge check); otherwise the strict
@@ -347,43 +384,94 @@ class BeamNGBaseEnv(gym.Env):
             self.current["damage"] - self.previous["damage"],
             wp_delta,
             offroad=self.current["on_road"] is False,
-            reversing=self.current["reversing"])
+            reversing=self.current["reversing"],
+            attack_delta=attack_delta,
+            off_route=off_route,
+            distance_cap=self._distance_cap)
+        # spawn grace: the route progress jitters as the game settles the car
+        # into the spawn pose, so the first steps can read negative without the
+        # car having done anything wrong. Flooring them keeps an episode from
+        # opening on a loss, which would otherwise drag the reward-floor window
+        # and cut a fresh episode before it has a chance to drive
+        # _update_reward_state counts the step just run, so 0 means no step has
+        # happened since the reset yet and there is nothing to floor
+        comps["spawn_grace"] = 0 < self._steps_since_reset <= SPAWN_GRACE_STEPS
+        if comps["spawn_grace"] and total < 0.0:
+            total = 0.0
         # copy, not a reference: _update_reward_state mutates self.current in
         # place, so a reference would make every delta zero after the first step
         self.previous = dict(self.current)
+        # keep the rolling reward window: evict the oldest sample once the
+        # window is full, then add this step's total
+        if len(self._reward_window) == self._reward_window.maxlen:
+            self._reward_window_sum -= self._reward_window[0]
+        self._reward_window.append(total)
+        self._reward_window_sum += total
         return total, comps
+
+    def _read_wheel_deg(self) -> float:
+        """The steering wheel position (deg) the car is at, in the steering
+        action's convention (negative = left, positive = right), clamped to
+        the wheel lock. The electrics sensor reports the wheel angle negated
+        relative to the steering input, so it is flipped back here (see
+        constants.wheel_position_deg). Returns 0.0 when the sensor has no
+        steering field."""
+        try:
+            value = self.ego.sensors["electrics"].get("steering")
+        except (KeyError, TypeError, AttributeError):
+            return 0.0
+        return float(np.clip(wheel_position_deg(value), -self._steering_wheel_lock,
+                             self._steering_wheel_lock))
 
     def _read_human_action(self):
         """Reconstruct the applied action from the electrics sensor.
 
-        The wheel angle (electrics.steering, in degrees) is normalised by the
-        car's steering wheel lock into the [-1, 1] steering axis. Throttle and
-        brake are read from the ``*_input`` fields (the actual pedal input, each
-        0..1) rather than the applied values, which carry a non-zero baseline
-        (e.g. ``brake`` idles at ~0.3); they are combined into the single
-        [-1, 1] throttle/brake axis (positive = throttle, negative = brake),
-        matching the action the env would have sent via tcom Control. The gear
-        is one [0, 1] value per allowed gear, encoding the absolute gear the
-        driver selected via ``gear_to_action`` (the nearest allowed gear).
+        The steering pair encodes the wheel position the driver actually has
+        (``_read_wheel_deg``, which flips the electrics angle back into the
+        action's convention) as a fraction of that car's wheel lock on the axis
+        of its direction (see steering_action_from_position). Throttle
+        and brake are read from the ``*_input`` fields (the actual pedal input,
+        each 0..1) rather than the applied values, which carry a non-zero
+        baseline (e.g. ``brake`` idles at ~0.3); the brake becomes the action's
+        brake pedal and the throttle is carried by the gear the driver is in
+        (see constants.pedals_from_action). The gear is one [0, 1] value per
+        allowed gear, encoding the absolute gear the driver selected via
+        ``gear_to_action`` (the nearest allowed gear) with the recorded throttle
+        as its value.
         """
         e = self.ego.sensors["electrics"]
-        steering = float(e.get("steering", 0.0)) / self._steering_wheel_lock
-        combined = float(e.get("throttle_input", 0.0)) - float(e.get("brake_input", 0.0))
+        steering = steering_action_from_position(self._read_wheel_deg(),
+                                                self._steering_wheel_lock)
+        throttle = float(e.get("throttle_input", 0.0))
+        brake = float(e.get("brake_input", 0.0))
         parkingbrake = float(e.get("parkingbrake_input", 0.0))
         gear = int(round(float(e.get("gear", 0))))
         return np.concatenate([
+            steering,
             np.array([
-                float(np.clip(steering, -1.0, 1.0)),
-                float(np.clip(combined, -1.0, 1.0)),
-                float(np.clip(parkingbrake, -1.0, 1.0)),
+                float(np.clip(brake, 0.0, 1.0)),
+                float(np.clip(parkingbrake, 0.0, 1.0)),
             ], dtype=np.float32),
-            gear_to_action(gear),
+            gear_to_action(gear, throttle),
         ])
 
     def _get_info(self):
         return {}
 
     # -- recovery (shared) --------------------------------------------------
+    def _setup_timeout(self):
+        """How long this env's first setup may take.
+
+        A game that is already connected just re-loads the scenario (tens of
+        seconds), but a setup that has to launch the game and load the map cold
+        can run for several minutes. Treating that as a wedge kills a healthy
+        game and relaunches it, which is what makes a test run start BeamNG over
+        and over.
+        """
+        if self.driver.beamng is not None:
+            return SETUP_TIMEOUT
+        return FIRST_SETUP_TIMEOUT
+
     def _recover_from_hang(self, err):
         """The game stopped answering tcom (or the ego was lost): clear the
         env's vehicle/rig and force a full re-setup on the next reset, so the

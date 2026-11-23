@@ -10,9 +10,12 @@ import numpy as np
 import pytest
 
 from beamng_tech_env.core.constants import (
+    ALIGN_REWARD_MAX_DELTA,
+    ALIGN_REWARD_RATE,
     BEV_N,
     CHECKPOINT_DAMAGE,
     DAMAGE_HIT_DELTA,
+    OFFROAD_REWARD_MULT,
     SPAWN_DAMAGE_STEPS,
 )
 from beamng_tech_env.envs.base import BeamNGBaseEnv
@@ -793,8 +796,10 @@ def test_compute_reward_signed_waypoint_delta():
     """The distance reward is a signed delta on the arc-length progress along
     the route: positive when the car advances forward along it, negative when
     it moves backward (clamped to the distance travelled in the step), 0.0
-    when either side has no route (NaN)."""
-    from beamng_tech_env.core.constants import WAYPOINT_RATE
+    when either side has no route (NaN). Forward progress is additionally
+    capped at the distance one step covers at the speed cap (default 50 kph),
+    so driving faster stops paying."""
+    from beamng_tech_env.core.constants import DISTANCE_REWARD_MAX_DELTA, WAYPOINT_RATE
 
     env = BeamNGBaseEnv()
     try:
@@ -806,23 +811,335 @@ def test_compute_reward_signed_waypoint_delta():
                                 damage=0.0)
             return env._compute_reward()
 
-        # advancing forward along the route: positive
+        # advancing below the cap (0.5 m in a step is 36 kph) is credited in full
+        total, comps = step(0.5, 10.0, 10.5)
+        assert comps["wp_delta"] == 0.5
+        assert comps["distance_reward"] == WAYPOINT_RATE * 0.5
+        assert total == WAYPOINT_RATE * 0.5
+        # 1 m in a step is 72 kph, so the credit stops at the cap
         total, comps = step(1.0, 10.0, 11.0)
-        assert comps["wp_delta"] == 1.0
-        assert comps["distance_reward"] == WAYPOINT_RATE * 1.0
-        assert total == WAYPOINT_RATE * 1.0
-        # moving backward: negative
+        assert comps["wp_delta"] == DISTANCE_REWARD_MAX_DELTA
+        assert comps["distance_reward"] == WAYPOINT_RATE * DISTANCE_REWARD_MAX_DELTA
+        assert total == WAYPOINT_RATE * DISTANCE_REWARD_MAX_DELTA
+        # moving backward: negative, and the cap does not soften it
         total, comps = step(1.0, 11.0, 10.0)
         assert comps["wp_delta"] == -1.0
         assert total == -WAYPOINT_RATE
         # an off-route progress jump (18 m forward but only 1 m travelled) is
-        # clamped to the distance travelled in the step
+        # clamped to the distance travelled in the step, then capped
         total, comps = step(1.0, 1.0, 19.0)
-        assert comps["wp_delta"] == 1.0
-        assert total == WAYPOINT_RATE
+        assert comps["wp_delta"] == DISTANCE_REWARD_MAX_DELTA
+        assert total == WAYPOINT_RATE * DISTANCE_REWARD_MAX_DELTA
         # no route on either side (NaN): the delta is 0.0
         total, comps = step(1.0, float("nan"), float("nan"))
         assert comps["wp_delta"] == 0.0
         assert total == 0.0
+    finally:
+        env.close()
+
+
+def test_compute_reward_distance_cap_can_be_disabled():
+    """An env built with the cap at 0 credits route progress without limit."""
+    from beamng_tech_env.core.constants import WAYPOINT_RATE
+
+    env = BeamNGBaseEnv(distance_cap_kmh=0.0)
+    try:
+        env.current.update(distance=5.0, score=0.0, damage=0.0,
+                           route_progress=15.0, on_road=True, reversing=False)
+        env.previous.update(route_progress=10.0, score=0.0, damage=0.0)
+        total, comps = env._compute_reward()
+        assert comps["wp_delta"] == 5.0
+        assert total == WAYPOINT_RATE * 5.0
+    finally:
+        env.close()
+
+
+def test_compute_reward_off_route():
+    """A step where no perpendicular through the car meets the route (the car
+    past either end of it, or outside the corridor) earns nothing but the
+    damage penalty. A route-less episode is not off the route, so its drift
+    reward is unaffected."""
+    from beamng_tech_env.core.roads import Route
+
+    env = BeamNGBaseEnv()
+    try:
+        env.rig.set_route(Route.from_geometry(
+            None, [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0)]))
+
+        def step(prog, prev_prog, score, damage):
+            env.current.update(distance=5.0, score=score, damage=damage,
+                               route_progress=prog, attack_angle=0.0,
+                               on_road=True, reversing=False)
+            env.previous.update(route_progress=prev_prog, score=0.0,
+                                damage=0.0, attack_angle=0.0)
+            return env._compute_reward()
+
+        # drifting hard while off the route: nothing is credited
+        total, comps = step(float("nan"), 10.0, 200.0, 0.0)
+        assert comps["off_route"] is True
+        assert comps["drift_reward"] == 0.0
+        assert comps["distance_reward"] == 0.0
+        assert total == 0.0
+        # the damage penalty still applies
+        total, comps = step(float("nan"), 10.0, 200.0, 100.0)
+        assert total == pytest.approx(-0.5)
+        # back on the route, the drift pays again
+        total, comps = step(11.0, 10.0, 200.0, 0.0)
+        assert comps["off_route"] is False
+        assert total > 0.0
+        # no route at all: the episode is not off route, so the drift pays
+        env.rig.set_route(None)
+        total, comps = step(float("nan"), float("nan"), 200.0, 0.0)
+        assert comps["off_route"] is False
+        assert total > 0.0
+    finally:
+        env.close()
+
+
+def test_off_route_flags_the_episode_end():
+    """The env's off-route test, the one the reward and the truncation share:
+    NaN strict progress while a route exists means no perpendicular through the
+    car meets the route, so the car has left it; an episode with no route is
+    never off route."""
+    from beamng_tech_env.core.roads import Route
+
+    env = BeamNGBaseEnv()
+    try:
+        env.rig.set_route(Route.from_geometry(
+            None, [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0)]))
+        env.current["route_progress"] = 10.0
+        assert env._off_route() is False
+        env.current["route_progress"] = float("nan")
+        assert env._off_route() is True
+        env.rig.set_route(None)
+        assert env._off_route() is False
+    finally:
+        env.close()
+
+
+def test_route_progress_follows_the_stretch_the_car_is_on():
+    """The step's route progress and attack angle are measured near the
+    previous step's progress, not at the globally nearest route point: a route
+    that comes back close to a stretch it drove long ago would otherwise put
+    the car a kilometre into its own route and measure the attack angle against
+    the wrong part of it."""
+    from beamng_tech_env.core.roads import Route
+
+    env = BeamNGBaseEnv()
+    try:
+        # a hairpin: out 300 m, back 300 m, the return leg 4 m from the start
+        route = Route.from_geometry(
+            None, [(0.0, 0.0, 0.0), (300.0, 0.0, 0.0),
+                   (300.0, 4.0, 0.0), (0.0, 4.0, 0.0)])
+        env.rig.set_route(route)
+        env.rig.vehicle = env.ego = _fake_ego(pos=(0.0, 3.0, 0.0))
+        env._progress_s = 0.0
+        env._update_reward_state()
+        # the globally nearest route point is the return leg, 604 m in
+        assert route.progress_on_route((0.0, 3.0, 0.0)) == pytest.approx(604.0)
+        # anchored on the start of the episode, the car is at the beginning
+        assert env.current["route_progress"] == pytest.approx(0.0)
+        # and the attack angle is against the leg it is on (facing along it)
+        assert env.current["attack_angle"] == pytest.approx(0.0, abs=1e-6)
+        assert env._progress_s == pytest.approx(0.0)
+        # driving forward carries the anchor along
+        env.ego.state["pos"] = [10.0, 3.0, 0.0]
+        env._update_reward_state()
+        assert env.current["route_progress"] == pytest.approx(10.0)
+    finally:
+        env.close()
+
+
+def test_reversing_reward_is_the_alignment_gain():
+    """While reversing, the reward is the gain in alignment with the route
+    centerline (the attack angle's magnitude closing), not the drift/distance
+    formula; the damage penalty and the off-road multiplier still apply, a step
+    that swings further away is punished, and the per-step gain is capped."""
+    env = BeamNGBaseEnv()
+    try:
+        def step(prev_angle, curr_angle, reversing, dmg_delta=0.0,
+                 on_road=True, distance=1.0):
+            # a drifting car that also advances along the route, so the usual
+            # terms are clearly nonzero and their absence is visible
+            env.current.update(distance=distance, score=200.0, damage=dmg_delta,
+                               route_progress=11.0, on_road=on_road,
+                               reversing=reversing, attack_angle=curr_angle)
+            env.previous.update(route_progress=10.0, score=100.0,
+                                damage=0.0, attack_angle=prev_angle)
+            return env._compute_reward()
+
+        # rotating back toward the centerline: 120 deg -> 80 deg
+        total, comps = step(120.0, 80.0, reversing=True)
+        assert comps["attack_delta"] == pytest.approx(40.0)
+        assert comps["align_reward"] == pytest.approx(ALIGN_REWARD_RATE * 40.0)
+        assert comps["drift_reward"] > 0.0
+        assert comps["distance_reward"] > 0.0
+        assert total == pytest.approx(ALIGN_REWARD_RATE * 40.0)
+        # the sign of the attack angle does not matter, only its magnitude
+        total, comps = step(-120.0, -80.0, reversing=True)
+        assert comps["attack_delta"] == pytest.approx(40.0)
+        assert total == pytest.approx(ALIGN_REWARD_RATE * 40.0)
+        # swinging further away is punished (a potential difference, so
+        # oscillating around the centerline nets out)
+        total, comps = step(80.0, 120.0, reversing=True)
+        assert comps["attack_delta"] == pytest.approx(-40.0)
+        assert total == pytest.approx(-ALIGN_REWARD_RATE * 40.0)
+        # a tangent flip at a junction can swing the angle nearly 180 deg in one
+        # step; only ALIGN_REWARD_MAX_DELTA of it is paid
+        total, comps = step(175.0, 0.0, reversing=True)
+        assert comps["attack_delta"] == ALIGN_REWARD_MAX_DELTA
+        assert total == pytest.approx(ALIGN_REWARD_RATE * ALIGN_REWARD_MAX_DELTA)
+        # damage still counts while reversing
+        total, comps = step(120.0, 80.0, reversing=True, dmg_delta=200.0)
+        assert total == pytest.approx(ALIGN_REWARD_RATE * 40.0 - 1.0)
+        # a repair (damage going down) is not a bonus
+        total, comps = step(120.0, 80.0, reversing=True, dmg_delta=-2000.0)
+        assert comps["dmg_reward"] == 0.0
+        assert total == pytest.approx(ALIGN_REWARD_RATE * 40.0)
+        # off-road reversing scales the alignment gain down
+        total, comps = step(120.0, 80.0, reversing=True, on_road=False)
+        assert total == pytest.approx(ALIGN_REWARD_RATE * 40.0 * OFFROAD_REWARD_MULT)
+        # no route (NaN attack angle): no alignment reward
+        total, comps = step(float("nan"), 70.0, reversing=True)
+        assert comps["attack_delta"] == 0.0
+        assert total == 0.0
+        # not reversing: the usual formula, alignment ignored
+        total, comps = step(120.0, 80.0, reversing=False)
+        assert comps["align_reward"] == pytest.approx(ALIGN_REWARD_RATE * 40.0)
+        assert total == pytest.approx(comps["drift_reward"] + comps["distance_reward"])
+    finally:
+        env.close()
+
+
+def test_reward_floor_truncates_an_idle_episode():
+    """The reward window cuts an episode once every step of it has earned less
+    than REWARD_MIN_PER_STEP: a stopped car earns nothing, so the floor trips as
+    soon as the window is full, and driving along the route lifts the mean back
+    over it as the window slides."""
+    from beamng_tech_env.core.constants import (
+        FPS,
+        REWARD_MIN_PER_STEP,
+        REWARD_WINDOW_SECONDS,
+        WAYPOINT_RATE,
+    )
+
+    env = BeamNGBaseEnv()
+    try:
+        window = int(REWARD_WINDOW_SECONDS * FPS)
+        assert env._reward_window.maxlen == window
+
+        def step(distance):
+            env.current.update(distance=distance, score=0.0, damage=0.0,
+                               route_progress=10.0 + distance, on_road=True,
+                               reversing=False)
+            env.previous.update(route_progress=10.0, score=0.0, damage=0.0)
+            return env._compute_reward()[0]
+
+        # an idle car: nothing earned, but the episode is not judged until the
+        # whole window has been observed
+        for _ in range(window - 1):
+            assert step(0.0) == 0.0
+        assert env._low_reward() is False
+        step(0.0)
+        assert env._low_reward() is True
+
+        # driving 0.5 m per step (36 kph) pays WAYPOINT_RATE * 0.5 per step: the
+        # floor clears once enough of the window is good
+        needed = int(REWARD_MIN_PER_STEP * window / (WAYPOINT_RATE * 0.5)) + 1
+        for _ in range(needed):
+            step(0.5)
+        assert env._low_reward() is False
+    finally:
+        env.close()
+
+
+def test_reward_window_resets_with_the_episode():
+    """A new episode is judged on its own steps: _finish_reset empties the
+    reward window, so the previous episode's idle seconds do not truncate the
+    fresh spawn at its first step."""
+    from beamng_tech_env.core.constants import FPS, REWARD_WINDOW_SECONDS
+
+    env = BeamNGBaseEnv()
+    try:
+        env.ego = _fake_ego()
+        for _ in range(int(REWARD_WINDOW_SECONDS * FPS)):
+            env.current.update(distance=0.0, score=0.0, damage=0.0,
+                               route_progress=float("nan"), on_road=True,
+                               reversing=False)
+            env.previous.update(route_progress=float("nan"), score=0.0,
+                                damage=0.0)
+            env._compute_reward()
+        assert env._low_reward() is True
+        env.rig.get_obs = lambda: {"bev": np.zeros((1, BEV_N, BEV_N), np.uint8)}
+        env._finish_reset()
+        assert env._reward_window_sum == 0.0
+        assert env._low_reward() is False
+    finally:
+        env.close()
+
+
+def test_idle_spawn_chance_is_a_configurable_probability():
+    """The chance an idle-truncated episode gives up its respawn pose comes
+    from the env constructor and is clamped to a legal probability, so a run
+    can turn the spawn change off (0) or force it (1)."""
+    from beamng_tech_env.core.constants import IDLE_SPAWN_CHANGE_CHANCE
+
+    for value, expected in ((None, IDLE_SPAWN_CHANGE_CHANCE), (0.0, 0.0),
+                            (1.0, 1.0), (2.0, 1.0), (-1.0, 0.0)):
+        env = BeamNGBaseEnv(idle_spawn_chance=value)
+        try:
+            assert env.idle_spawn_chance == expected
+        finally:
+            env.close()
+
+
+def test_idle_spawn_change_follows_the_chance():
+    """0 never changes the spawn, 1 always, and a middling value rolls about
+    that often - the checkpoint drop is a probability, not a certainty."""
+    env = BeamNGBaseEnv(idle_spawn_chance=0.0)
+    try:
+        assert not any(env._change_spawn_on_idle() for _ in range(100))
+        env.idle_spawn_chance = 1.0
+        assert all(env._change_spawn_on_idle() for _ in range(100))
+        env.idle_spawn_chance = 0.5
+        fraction = sum(env._change_spawn_on_idle() for _ in range(2000)) / 2000
+        assert 0.4 < fraction < 0.6
+    finally:
+        env.close()
+
+
+def test_first_steps_after_a_spawn_cannot_reward_negatively():
+    """The spawn grace floors the step total at 0.0 for SPAWN_GRACE_STEPS, so
+    an episode never opens on a loss; once the window closes a backward step is
+    charged normally, and a forward step during the grace is unaffected."""
+    from beamng_tech_env.core.constants import SPAWN_GRACE_STEPS
+
+    env = BeamNGBaseEnv()
+    try:
+        env.ego = _fake_ego()
+        for step in (1, SPAWN_GRACE_STEPS):
+            env.current.update(distance=1.0, score=0.0, damage=0.0,
+                               route_progress=0.0, on_road=True,
+                               reversing=False)
+            env.previous.update(route_progress=1.0, score=0.0, damage=0.0)
+            env._steps_since_reset = step
+            total, comps = env._compute_reward()
+            assert total == 0.0 and comps["spawn_grace"] is True
+
+        # a forward step inside the grace still earns its reward
+        env.current.update(distance=1.0, score=0.0, damage=0.0,
+                           route_progress=1.0, on_road=True, reversing=False)
+        env.previous.update(route_progress=0.0, score=0.0, damage=0.0)
+        env._steps_since_reset = SPAWN_GRACE_STEPS
+        total, comps = env._compute_reward()
+        assert total > 0.0 and comps["spawn_grace"] is True
+
+        # past the grace the same backward step is charged
+        env.current.update(distance=1.0, score=0.0, damage=0.0,
+                           route_progress=0.0, on_road=True, reversing=False)
+        env.previous.update(route_progress=1.0, score=0.0, damage=0.0)
+        env._steps_since_reset = SPAWN_GRACE_STEPS + 1
+        total, comps = env._compute_reward()
+        assert total < 0.0 and comps["spawn_grace"] is False
     finally:
         env.close()
