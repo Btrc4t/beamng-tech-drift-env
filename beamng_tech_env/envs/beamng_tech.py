@@ -21,8 +21,10 @@ from beamngpy.logging import BNGDisconnectedError, BNGError, BNGValueError
 
 from beamng_tech_env.core.constants import (
     AI_SPAWN_EXCLUDE,
+    DEFAULT_LEVEL,
     DEFAULT_STEERING_WHEEL_LOCK,
     ENGINE_STALL_RPM,
+    EPISODE_TIMEOUT,
     FIXED_CAR,
     FPS,
     GEAR_RESEND_DT,
@@ -32,18 +34,24 @@ from beamng_tech_env.core.constants import (
     RESET_TIMEOUT,
     ROUTE_MIN_LENGTH,
     ROUTE_PLAN_ATTEMPTS,
+    ROUTE_SKIP_BACK_DIST,
+    ROUTE_SKIP_TURN_ANGLE,
     ROUTE_SKIP_WAYPOINTS,
-    SETUP_TIMEOUT,
+    STEERING_AXES,
     STEP_TIMEOUT,
     TCOM_PORT,
-    EPISODE_TIMEOUT,
     action_to_gear,
     gear_mask,
+    pedals_from_action,
+    steering_position_from_action,
 )
 from beamng_tech_env.core.game import _dbg
 from beamng_tech_env.core.obs import reset_is_eval
 from beamng_tech_env.core.roads import (
-    GAME_DIR_MULT, display_route_game, get_navigraph, plan_route_game,
+    GAME_DIR_MULT,
+    display_route_game,
+    get_navigraph,
+    plan_route_game,
 )
 from beamng_tech_env.core.rpl import (
     _quat_from_dir_up,
@@ -70,14 +78,28 @@ class BeamNGTechEnv(BeamNGBaseEnv):
     launch:
         Whether the env may launch a local game when nothing is listening.
         Set to False for a hosted instance (launched by ``host_game.py``).
+    level:
+        The BeamNG.tech level whose scenario the env drives on.
+    route_random:
+        Pick each episode's route goal at random from the scenario waypoints
+        instead of always the farthest one, so consecutive episodes run a
+        different route (see _next_goal). Routes stay long: a goal that is too
+        close is chained with further legs until the route reaches
+        ROUTE_MIN_LENGTH.
     """
 
     def __init__(self, render_mode=None, human_mode=False, ai_mode=False,
                  ai_speed=None, ai_aggression=0.3, host="localhost",
-                 tcom_port=TCOM_PORT, launch=True):
+                 tcom_port=TCOM_PORT, launch=True, level=DEFAULT_LEVEL,
+                 distance_cap_kmh=None, route_random=False,
+                 idle_spawn_chance=None):
         super().__init__(render_mode=render_mode, human_mode=human_mode,
-                         ai_mode=ai_mode, host=host, tcom_port=tcom_port,
-                         launch=launch)
+                        ai_mode=ai_mode, host=host, tcom_port=tcom_port,
+                        launch=launch, distance_cap_kmh=distance_cap_kmh,
+                        idle_spawn_chance=idle_spawn_chance)
+        self.level = level
+        # how each episode's route goal is chosen (see _next_goal)
+        self.route_random = bool(route_random)
         # AI mode settings (beamngpy's Vehicle.ai): True means the "span"
         # mode (drive the whole road network); a string selects a specific
         # mode ("route" - drive the env's planned route, "random", "traffic",
@@ -96,14 +118,16 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         # True while a re-reset (route-planning failure) should force a fresh
         # navigraph fetch on its first _plan_route attempt (consumed there)
         self._nav_refresh_pending = False
+        # how many waypoints the last reset's route skip treated as passed
+        self._route_skip_count = 0
 
     # -- reset --------------------------------------------------------------
     def _first_time_setup(self):
         self.driver.connect()
         # Reuse the scenario if the game already has it loaded (saves the
         # ~35 s map load); otherwise load it fresh.
-        if not self.driver.reuse_scenario("west_coast_usa", "Gymnasium"):
-            self.driver.load_scenario("west_coast_usa", "Gymnasium")
+        if not self.driver.reuse_scenario(self.level, "Gymnasium"):
+            self.driver.load_scenario(self.level, "Gymnasium")
 
         # done in reset (the actual spawn); pick a waypoint and a vehicle.
         # The waypoint's .rot is in the scene convention, so convert it to the
@@ -169,6 +193,12 @@ class BeamNGTechEnv(BeamNGBaseEnv):
             car = options["car"]
         if "eval" in options and options["eval"] is True:
             self.key = waypoint_keys[self.np_random.integers(len(waypoint_keys))]
+        # fresh_spawn (set by the data collector) starts every episode from
+        # scratch: it ignores the checkpoint and the human resume pose and
+        # spawns at the random waypoint picked above, so recorded episodes are
+        # independent. Training keeps the resume so a crash mid-episode does not
+        # throw away the whole run
+        fresh_spawn = bool(options.get("fresh_spawn", False))
         # respawn at the last undamaged checkpoint if we have one, otherwise
         # fall back to the fixed spawn waypoint
         # on eval switch the spawn point
@@ -179,7 +209,8 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         # quats come from the State sensor's rotation, which _quat_from_dir_up
         # already builds in the add_vehicle convention
         if self.free_driving:
-            if self.human_mode and self._resume_pose is not None:
+            if (self.human_mode and not fresh_spawn
+                    and self._resume_pose is not None):
                 spawn_pos, spawn_quat = self._resume_pose
                 spawn_desc = "resume"
                 self.key = "resume"
@@ -188,7 +219,8 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                 spawn_quat = _scene_to_add_vehicle(
                     self.driver.waypoints[self.key].rot)
                 spawn_desc = f"waypoint {self.key}"
-        elif ("eval" not in options or options["eval"] is False) and self._checkpoint is not None:
+        elif (not fresh_spawn and self._checkpoint is not None
+              and not options.get("eval", False)):
             spawn_pos, spawn_quat = self._checkpoint
             spawn_desc = "checkpoint"
         else:
@@ -196,18 +228,18 @@ class BeamNGTechEnv(BeamNGBaseEnv):
             spawn_quat = _scene_to_add_vehicle(
                 self.driver.waypoints[self.key].rot)
             spawn_desc = f"waypoint {self.key}"
-        # plan the route before spawning, skip its leading segment (the
-        # game's pathfinding can start backwards from the spawn, see
-        # _apply_route_skip), then re-orient the spawn to face the second
-        # route waypoint (see _orient_to_route): the car sits on the first
-        # route waypoint (the route starts at the spawn) and faces the
-        # second one, whatever the checkpoint/waypoint's own orientation
-        # was. A missing route keeps the (already add_vehicle-convention)
-        # pose.
+        # plan the route before spawning, skip its leading segment (the game's
+        # pathfinding can start by running back over ground the route already
+        # covered, see _apply_route_skip), then re-orient the spawn to face the
+        # direction of the tail's first stretch of centerline (see
+        # _orient_to_route): the car sits on the first route point (the route
+        # starts at the spawn) and faces along the route, whatever the
+        # checkpoint/waypoint's own orientation was. A missing route keeps the
+        # (already add_vehicle-convention) pose.
         self._plan_route(spawn_pos)
         spawn_pos, route_skipped = self._apply_route_skip(spawn_pos)
         if route_skipped:
-            spawn_desc += f" +route{ROUTE_SKIP_WAYPOINTS}"
+            spawn_desc += f" +route{self._route_skip_count}"
         spawn_quat = self._orient_to_route(spawn_pos, spawn_quat)
         # remember where this episode spawned from, for the TB callback
         self._reset_spawn = spawn_desc
@@ -251,23 +283,20 @@ class BeamNGTechEnv(BeamNGBaseEnv):
             self.driver.pause()
 
     def _orient_to_route(self, spawn_pos, spawn_quat):
-        """A spawn quaternion (add_vehicle convention) facing the second route
-        waypoint: the car is placed on the first route waypoint (the route
-        starts at the spawn position) and oriented toward the second one. The
-        quaternion is built from the waypoint direction (_quat_from_dir_up)
-        instead of read from the checkpoint/waypoint quaternion, so the
-        orientation is correct whatever the spawn's own orientation was. The
-        pose is kept as-is (already add_vehicle convention) when there is no
-        route (nothing to face), fewer than two waypoints, or a degenerate
-        direction."""
+        """A spawn quaternion (add_vehicle convention) facing along the route:
+        the car is placed on the first route point (the route starts at the
+        spawn) and turned to the direction of the route's first stretch, read
+        off the centerline (Route.start_direction, ROUTE_ORIENT_DIST metres of
+        it) rather than off the second waypoint - waypoints are a few metres
+        apart plus one at every planned graph node, so the next one can sit
+        within a metre of the spawn and its direction is mostly noise. The pose
+        is kept as-is (already add_vehicle convention) when there is no route
+        (nothing to face) or the route has no usable start direction."""
         route = self.rig.route
         if route is None:
             return spawn_quat
-        wps = route.waypoints
-        if len(wps) < 2:
-            return spawn_quat
-        to_gate = np.asarray(wps[1], float) - np.asarray(wps[0], float)
-        if float(np.linalg.norm(to_gate)) < 1e-6:
+        to_gate = route.start_direction()
+        if to_gate is None:
             return spawn_quat
         return _quat_from_dir_up(to_gate, (0.0, 0.0, 1.0))
 
@@ -300,6 +329,37 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         scored.sort(key=lambda t: t[0])
         return [pos for _, pos in scored]
 
+    def _next_goal(self, keys, start, visited):
+        """The goal of a route leg starting at ``start``: by default the farthest
+        candidate waypoint by road distance from ``start`` that the chain has not
+        used yet (see _ranked_goals), a random waypoint when the navigraph is
+        unavailable, and the farthest one again when every candidate has already
+        been used. Skipping the visited waypoints keeps a chained route from
+        turning straight back over the segment it just crossed.
+
+        With ``route_random`` the goal is drawn from the unvisited candidates
+        with a weight that falls off with rank (1/rank of the distance order):
+        the farthest waypoint is still the most likely goal, so routes stay long,
+        but any candidate can win, so each episode's route is a different one.
+        A goal that turns out too short is chained with further legs by
+        _plan_route, so the route still reaches ROUTE_MIN_LENGTH."""
+        goals = self._ranked_goals(start, keys)
+        if goals:
+            pool = [pos for pos in goals
+                    if not any(float(np.linalg.norm(np.asarray(pos, float)
+                                                   - np.asarray(v, float))) <= 1.0
+                               for v in visited)]
+            if not pool:
+                return goals[0]
+            if self.route_random and len(pool) > 1:
+                weights = 1.0 / np.arange(1, len(pool) + 1, dtype=np.float64)
+                index = int(self.np_random.choice(len(pool),
+                                                 p=weights / weights.sum()))
+                return pool[index]
+            return pool[0]
+        return self.driver.waypoints[
+            keys[self.np_random.integers(len(keys))]].pos
+
     def _plan_route(self, spawn_pos):
         """Plan a route from the spawn point to a far other scenario waypoint,
         deferring the pathfinding to the game (core.roads.plan_route_game
@@ -310,22 +370,27 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         route identical to the in-game navigation (our own Dijkstra used a
         simpler cost model and node snapping, which could combine road
         sections with different headings). The goal is the farthest candidate
-        waypoint by road distance (see _ranked_goals), so the route is long
-        and the "too short" retries are rare; a failed or too-short goal is
-        retried with the next farthest (a random goal when the navigraph is
-        unavailable). The route must also be long enough that a full episode
-        (EPISODE_TIMEOUT at the car's top speed) cannot traverse it: the car
-        drives the tail after the start skip (see _apply_route_skip), so the
-        length check applies to the tail; past ROUTE_PLAN_ATTEMPTS the
-        longest route found is kept (a short route still works, the episode
-        just ends at the goal). The navigraph is fetched once and cached
+        waypoint by road distance (see _ranked_goals), or a rank-weighted random
+        one when the env was built with route_random, so the route is long
+        and the "too short" retries are rare. The route must also be long
+        enough that a full episode (EPISODE_TIMEOUT at half the car's top
+        speed) cannot traverse it: the car drives the tail after the start skip
+        (see _apply_route_skip), so the length check applies to the tail. A leg
+        that is too short is not thrown away: the search continues from that
+        leg's destination and the legs are joined (core.roads.Route.extend), so
+        the route grows along the road network until it is long enough. Past
+        ROUTE_PLAN_ATTEMPTS the longest route built is kept (a short route still
+        works, the episode just ends at the goal). The navigraph is fetched once and cached
         (core.roads.get_navigraph) for the route's geometry. If every attempt
         fails, raise _RoutePlanningFailed so the reset re-runs once (the
         worst case) before giving up - the rig then has no route (no
         centerline, NaN distance), never a fallback centerline."""
         keys = [k for k in self.driver.waypoints.keys() if k != self.key]
-        goals = self._ranked_goals(spawn_pos, keys)
         best = None
+        route = None
+        start = spawn_pos
+        visited = []  # the goals the chain already ran through
+        goal = None
         failed = False
         for attempt in range(ROUTE_PLAN_ATTEMPTS):
             if attempt and failed:
@@ -338,22 +403,23 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                 refresh = attempt > 0 or self._nav_refresh_pending
                 self._nav_refresh_pending = False
                 nav = get_navigraph(self.beamng, refresh=refresh)
-                if goals is not None:
-                    goal = goals[attempt % len(goals)]
-                else:
-                    goal = self.driver.waypoints[
-                        keys[self.np_random.integers(len(keys))]].pos
-                route = plan_route_game(self.beamng, nav, spawn_pos, goal)
+                goal = self._next_goal(keys, start, visited)
+                leg = plan_route_game(self.beamng, nav, start, goal)
             except Exception as exc:
                 _dbg(f"reset: route planning attempt {attempt + 1} "
                      f"failed: {exc}")
                 failed = True
                 continue
-            if route is None:
+            if leg is None:
                 _dbg(f"reset: route planning attempt {attempt + 1} "
                      f"found no path (goal {goal})")
                 failed = True
                 continue
+            # the legs join into one route: the too-short leg stays, the next
+            # one is searched from its destination
+            route = leg if route is None else route.extend(leg)
+            visited.append(goal)
+            start = goal
             if best is None or route.length > best[0].length:
                 best = (route, goal)
             # the car drives the tail after the start skip (see
@@ -363,7 +429,8 @@ class BeamNGTechEnv(BeamNGBaseEnv):
             if drive_len >= ROUTE_MIN_LENGTH:
                 break
             _dbg(f"reset: route planning attempt {attempt + 1} too short "
-                 f"({drive_len:.0f} m < {ROUTE_MIN_LENGTH:.0f} m)")
+                 f"({drive_len:.0f} m < {ROUTE_MIN_LENGTH:.0f} m); "
+                 f"continuing from its destination {goal}")
         if best is None:
             self.rig.set_route(None)
             self._route_goal = None
@@ -390,42 +457,100 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         cos = float(np.clip(np.dot(a, b) / (na * nb), -1.0, 1.0))
         return float(np.degrees(np.arccos(cos)))
 
-    def _apply_route_skip(self, spawn_pos):
-        """Skip the route's leading segment: the game's pathfinding can start
-        with a short "align with the road" segment that runs backwards from
-        the spawn (its start snap lands behind the car), so the car would
-        drive backwards through the first waypoints before heading to the
-        goal. The route is walked forward from the start and the waypoints
-        are treated as already passed up to the first sharp turn (the
-        differential angle between consecutive segments over 90 deg - the end
-        of that backwards segment), capped at ROUTE_SKIP_WAYPOINTS waypoints
-        (a straight route with no sharp turn skips the cap). The rig's route
-        is replaced by the tail (Route.tail - its progress, centerline and
-        gates restart at the cut) and the spawn moves to the cut waypoint; the
-        caller then re-orients the spawn to face the next one (see
-        _orient_to_route). A missing route, or a route with fewer than three
-        waypoints (too short to skip), is kept whole. Returns
-        (spawn_pos, skipped)."""
-        route = self.rig.route
-        if route is None:
-            return spawn_pos, False
+    @staticmethod
+    def _route_retraces(wps, gate_s, i, back_dist, turn_angle):
+        """True when waypoint ``i`` lands back within ``back_dist`` metres of an
+        earlier waypoint ``j`` the route ran through more than twice that far of
+        arc before, with the two stretches pointing more than ``turn_angle``
+        apart: the route is heading back over ground it already covered (an out
+        and back), not merely crossing it. Waypoints are a few metres apart, so
+        the arc-gap half of the test keeps ordinary gate spacing from reading as
+        a return. Used by _leading_detour."""
+        for j in range(i):
+            if gate_s[i] - gate_s[j] <= 2.0 * back_dist:
+                continue
+            if float(np.linalg.norm(wps[i] - wps[j])) > back_dist:
+                continue
+            if BeamNGTechEnv._segment_angle(wps, i, j) > turn_angle:
+                return True
+        return False
+
+    @staticmethod
+    def _segment_angle(wps, i, j):
+        """The angle (degrees) between the route's direction at waypoint ``i``
+        and at waypoint ``j`` (the direction of each waypoint's outgoing
+        segment): 0 when the two stretches run the same way, 180 when they are
+        head on. 0.0 for a degenerate (zero-length) segment."""
+        a = np.asarray(wps[i + 1], float) - np.asarray(wps[i], float)
+        b = np.asarray(wps[j + 1], float) - np.asarray(wps[j], float)
+        na = float(np.linalg.norm(a))
+        nb = float(np.linalg.norm(b))
+        if na < 1e-9 or nb < 1e-9:
+            return 0.0
+        cos = float(np.clip(np.dot(a, b) / (na * nb), -1.0, 1.0))
+        return float(np.degrees(np.arccos(cos)))
+
+    def _leading_detour(self, route, limit):
+        """The waypoint where the route's opening detour ends: the first waypoint
+        (of at most ``limit``) at which the route either turns more than
+        ROUTE_SKIP_TURN_ANGLE, or comes back over ground it already covered
+        heading the other way (within ROUTE_SKIP_BACK_DIST of an earlier
+        waypoint). None when the route's opening stretch is driven forward from
+        the spawn. Used by _apply_route_skip."""
         wps = route.waypoints
         m = wps.shape[0]
         if m < 3:
+            return None
+        gate_s = route.gate_s
+        for i in range(1, min(limit, m - 2) + 1):
+            if (self._differential_angle(wps, i) > ROUTE_SKIP_TURN_ANGLE
+                    or self._route_retraces(wps, gate_s, i, ROUTE_SKIP_BACK_DIST,
+                                           ROUTE_SKIP_TURN_ANGLE)):
+                return i
+        return None
+
+    def _apply_route_skip(self, spawn_pos):
+        """Skip the route's leading segment, but only when the route really
+        doubles back: the game's pathfinding can start with a segment that runs
+        backwards from the spawn (its start snap lands behind the car), so the
+        car would drive backwards through the first waypoints before heading to
+        the goal. The route is walked forward from the spawn and cut where the
+        doubled-back stretch ends: the first waypoint (of at most
+        ROUTE_SKIP_WAYPOINTS) where the route either turns more than
+        ROUTE_SKIP_TURN_ANGLE or comes back over ground it already covered
+        (see _leading_detour). A cut can leave a tail that doubles back again
+        (the detour continues past the first turn), so the tail is checked the
+        same way and cut again, until ROUTE_SKIP_WAYPOINTS waypoints in total
+        have been treated as passed. A route that does neither is driven whole:
+        the spawn is not moved and nothing is assumed to be behind the car. The
+        rig's route is replaced by the tail (Route.tail - its progress,
+        centerline and gates restart at the cut) and the spawn moves to the cut
+        waypoint; the caller then re-orients the spawn to the tail's first
+        stretch of centerline (see _orient_to_route). A missing route, or a
+        route with fewer than three waypoints (too short to skip), is kept
+        whole. Returns (spawn_pos, skipped)."""
+        route = self.rig.route
+        if route is None:
             return spawn_pos, False
-        cap = min(ROUTE_SKIP_WAYPOINTS, m - 2)
-        cut = cap
-        for i in range(1, cap + 1):
-            if self._differential_angle(wps, i) > 90.0:
-                cut = i
+        skipped = 0
+        while skipped < ROUTE_SKIP_WAYPOINTS:
+            cut = self._leading_detour(route, ROUTE_SKIP_WAYPOINTS - skipped)
+            if cut is None:
                 break
-        tail = route.tail(cut)
-        if tail is None:
+            tail = route.tail(cut)
+            if tail is None:
+                break
+            route = tail
+            skipped += cut
+        self._route_skip_count = skipped
+        if skipped == 0:
+            _dbg("reset: route skip: the route does not double back; "
+                 "driven whole from the spawn")
             return spawn_pos, False
-        self.rig.set_route(tail)
-        _dbg(f"reset: route skip: {cut} waypoints "
-             f"treated as passed (route {tail.length:.0f} m)")
-        return tuple(tail.waypoints[0]), True
+        self.rig.set_route(route)
+        _dbg(f"reset: route skip: {skipped} waypoints "
+            f"treated as passed (route {route.length:.0f} m)")
+        return tuple(route.waypoints[0]), True
 
     def _show_route_in_game(self):
         """Show the planned route in-game with the game's own navigation

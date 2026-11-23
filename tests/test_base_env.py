@@ -274,35 +274,128 @@ def test_apply_route_skip_moves_spawn_past_leading_segment():
         assert env._apply_route_skip((10.0, 0.0, 0.0)) == \
             ((10.0, 0.0, 0.0), False)
         env.rig.set_route(route)
-        spawn, skipped = env._apply_route_skip((10.0, 0.0, 0.0))
-        assert skipped
-        # a straight route has no sharp turn: it skips the cap
-        assert np.allclose(spawn, route.waypoints[ROUTE_SKIP_WAYPOINTS],
-                           atol=1e-6)
-        tail = env.rig.route
-        assert tail is not route
-        assert np.allclose(tail.waypoints[0], spawn, atol=1e-6)
-        # the re-orientation faces the next waypoint
-        q = env._orient_to_route(spawn, (0.0, 0.0, 0.0, 1.0))
-        fwd, _, _ = quat_to_axes(q)
-        to_next = np.asarray(tail.waypoints[1]) - np.asarray(tail.waypoints[0])
-        to_next /= np.linalg.norm(to_next)
-        assert np.allclose(fwd, to_next, atol=1e-6)
+        spawn, skipped = env._apply_route_skip((0.0, 0.0, 0.0))
+        assert not skipped
+        assert spawn == (0.0, 0.0, 0.0)
+        assert env.rig.route is route
         # a route with fewer than three waypoints is too short to skip
-        nav = route._nav
-        a = nav._route_nodes.index("N0")
-        env.rig.set_route(Route(nav, (0.0, 0.0, 0.0), [a], (0.0, 0.0, 0.0)))
+        env.rig.set_route(Route.from_points(
+            route._nav, (0.0, 0.0, 0.0), [(0.0, 0.0, 0.0)], (0.0, 0.0, 0.0)))
         assert env._apply_route_skip((0.0, 0.0, 0.0)) == \
             ((0.0, 0.0, 0.0), False)
     finally:
         env.close()
 
 
+def test_route_retraces_detects_an_out_and_back():
+    """_route_retraces is True where a waypoint lands back within
+    ROUTE_SKIP_BACK_DIST of ground the route ran through more than twice that
+    far of arc earlier, heading the other way: plain gate spacing is not a
+    return, and neither is a waypoint that only grazes an earlier stretch
+    without the route turning back."""
+    from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
+
+    env = BeamNGTechEnv()
+    wps = np.array([(0.0, 0.0, 0.0), (-10.0, 0.0, 0.0), (-20.0, 0.0, 0.0),
+                   (-30.0, 0.0, 0.0), (-20.0, 0.0, 0.0), (-10.0, 0.0, 0.0),
+                   (0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (20.0, 0.0, 0.0)])
+    gate_s = np.arange(0.0, 90.0, 10.0)
+    assert not env._route_retraces(wps, gate_s, 1, 15.0, 90.0)
+    assert not env._route_retraces(wps, gate_s, 4, 15.0, 90.0)
+    assert env._route_retraces(wps, gate_s, 5, 15.0, 90.0)
+    assert env._route_retraces(wps, gate_s, 6, 15.0, 90.0)
+    assert not env._route_retraces(wps, gate_s, 8, 15.0, 90.0)
+
+
+def test_apply_route_skip_cuts_a_tail_that_doubles_back_again():
+    """A route can double back more than once: after the cut at the end of the
+    first doubled-back stretch the tail can run back over ground it covered
+    again, so _apply_route_skip re-checks the tail and cuts it too, stopping
+    when the rest of the route runs forward from the spawn. Every turn here is
+    under ROUTE_SKIP_TURN_ANGLE, so the cuts come from retracing ground the
+    route already covered heading the other way."""
+    from beamng_tech_env.core.constants import ROUTE_SKIP_TURN_ANGLE
+    from beamng_tech_env.core.roads import Route
+    from beamng_tech_env.core.rpl import quat_to_axes
+    from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
+
+    # 36 m backwards, a hairpin, 48 m forwards, a hairpin, 36 m backwards
+    # again, then off to the goal
+    pts = [(0.0, 0.0, 0.0), (-12.0, 0.0, 0.0), (-24.0, 0.0, 0.0),
+           (-36.0, 0.0, 0.0), (-41.2, 3.0, 0.0), (-41.2, 9.0, 0.0),
+           (-36.0, 12.0, 0.0), (-24.0, 12.0, 0.0), (-12.0, 12.0, 0.0),
+           (0.0, 12.0, 0.0), (12.0, 12.0, 0.0), (24.0, 12.0, 0.0),
+           (28.8, 9.0, 0.0), (28.8, 3.0, 0.0), (24.0, 0.0, 0.0),
+           (12.0, 0.0, 0.0), (0.0, 0.0, 0.0), (-12.0, 0.0, 0.0),
+           (-24.0, 0.0, 0.0), (-30.0, -6.0, 0.0), (-36.0, -12.0, 0.0)]
+    route = Route.from_points(None, pts[0], pts, pts[-1])
+    env = BeamNGTechEnv()
+    try:
+        env.rig.set_route(route)
+        first = env._leading_detour(route, 29)
+        assert first is not None
+        # the first cut is a retrace, not a sharp turn
+        assert env._differential_angle(route.waypoints, first) <= ROUTE_SKIP_TURN_ANGLE
+        spawn, skipped = env._apply_route_skip(pts[0])
+        tail = env.rig.route
+        assert skipped
+        assert np.allclose(tail.waypoints[0], spawn, atol=1e-6)
+        # the second leg's retrace is cut as well: nothing left doubles back
+        assert env._leading_detour(tail, 29) is None
+        assert tail.length < route.length
+        q = env._orient_to_route(spawn, (0.0, 0.0, 0.0, 1.0))
+        fwd, _, _ = quat_to_axes(q)
+        assert np.allclose(fwd, tail.start_direction(), atol=1e-6)
+        assert np.dot(fwd, np.asarray(pts[-1], float) - np.asarray(spawn, float)) > 0
+    finally:
+        env.close()
+
+
+def test_apply_route_skip_cuts_a_route_that_returns_to_the_spawn():
+    """_apply_route_skip cuts where the route's opening stretch ends - the
+    first waypoint that either turns sharply or brings the route back over
+    ground it already covered - and the re-orientation then faces the tail's
+    first stretch of centerline: the car never starts facing back along its own
+    route."""
+    from beamng_tech_env.core.roads import Route
+    from beamng_tech_env.core.rpl import quat_to_axes
+    from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
+
+    env = BeamNGTechEnv()
+    try:
+        # out 60 m backwards, a wide loop back to the spawn, then off to the
+        # goal, with every turn spread over waypoints so none exceeds 90 deg
+        pts = [(0.0, 0.0, 0.0), (-20.0, 0.0, 0.0), (-40.0, 0.0, 0.0),
+               (-60.0, 0.0, 0.0), (-60.0, 20.0, 0.0), (-50.0, 35.0, 0.0),
+               (-35.0, 45.0, 0.0), (-20.0, 45.0, 0.0), (-15.0, 30.0, 0.0),
+               (-10.0, 15.0, 0.0), (0.0, 0.0, 0.0), (20.0, 0.0, 0.0),
+               (40.0, 0.0, 0.0)]
+        route = Route.from_points(None, pts[0], pts, pts[-1])
+        env.rig.set_route(route)
+        spawn, skipped = env._apply_route_skip(pts[0])
+        assert skipped
+        tail = env.rig.route
+        assert np.allclose(tail.waypoints[0], spawn, atol=1e-6)
+        q = env._orient_to_route(spawn, (0.0, 0.0, 0.0, 1.0))
+        fwd, _, _ = quat_to_axes(q)
+        assert np.allclose(fwd, tail.start_direction(), atol=1e-6)
+        # the cut is where the route comes back to the spawn, so the car starts
+        # near the point its route started at rather than deep down the road
+        assert np.linalg.norm(np.asarray(spawn, float)
+                              - np.asarray(pts[0], float)) < 20.0
+        assert tail.length < route.length
+        # the car faces the way the tail goes, not back toward the spawn
+        assert np.dot(tail.start_direction(),
+                      np.asarray(pts[-1], float) - np.asarray(spawn, float)) > 0
+    finally:
+        env.close()
+
+
 def test_apply_route_skip_stops_at_sharp_turn():
-    """_apply_route_skip stops at the first sharp turn (the differential
-    waypoint angle over 90 deg), not the ROUTE_SKIP_WAYPOINTS cap: a route
-    that starts backwards (a U-turn) is cut at the turn, so the car spawns
-    facing the goal instead of 29 waypoints in."""
+    """_apply_route_skip cuts at the first sharp turn (the differential
+    waypoint angle over ROUTE_SKIP_TURN_ANGLE), not the ROUTE_SKIP_WAYPOINTS
+    cap: a route that starts backwards (a U-turn) is cut at the turn, so the
+    car spawns facing the goal instead of 29 waypoints in."""
     from beamng_tech_env.core.roads import Route
     from beamng_tech_env.core.rpl import quat_to_axes
     from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
@@ -330,7 +423,7 @@ def test_apply_route_skip_stops_at_sharp_turn():
 
 
 def test_route_turn_windows():
-    """route_turn_windows (TODO use in observation space): the signed
+    """route_turn_windows: the signed
     cumulative heading change of the route over the next 2, 3-5 and 5-10
     upcoming waypoints (the lookahead curvature), wrapped to [-180, 180]
     (normalize=False: the raw sums), 0 when there are not enough
@@ -391,13 +484,14 @@ def test_route_turn_windows():
 
 
 def test_car_position_and_next_waypoint_delta():
-    """car_position / next_waypoint_delta (TODO use in observation space):
+    """car_position / next_waypoint_delta:
     the car's world position and the delta (world coordinates) from the car
     to the first gate ahead of the car's progress, normalized to [-1, 1] by
     the road network's world span (the raw world coordinates with
     normalize=False, as shown in the debug window)."""
-    from beamng_tech_env.core.roads import Navigraph, Route
     from test_roads import _navigraph_data
+
+    from beamng_tech_env.core.roads import Navigraph, Route
 
     env = BeamNGBaseEnv()
     try:
@@ -464,9 +558,10 @@ def test_ranked_goals_uses_road_distance(monkeypatch):
     straight line but far on the road ranks ahead of one that is far in a
     straight line but close on the road, so _plan_route always tries a far
     waypoint first."""
+    from test_roads import _navigraph_data
+
     from beamng_tech_env.core.roads import Navigraph
     from beamng_tech_env.envs import beamng_tech as bt
-    from test_roads import _navigraph_data
 
     # the road runs A(0,0) -> B(100,0) -> C(90,10): C is 90.5 m from the
     # spawn in a straight line but 114 m on the road, so it ranks first
@@ -507,12 +602,68 @@ def test_ranked_goals_none_without_navigraph(monkeypatch):
         env.close()
 
 
-def test_plan_route_retries_until_long_enough(monkeypatch):
-    """_plan_route retries with fresh random goals until the driven route
-    (the tail after the start skip) is at least ROUTE_MIN_LENGTH, so a full
-    60 s episode cannot traverse the whole route; too-short routes are
-    discarded."""
-    from beamng_tech_env.core.constants import ROUTE_MIN_LENGTH
+class _StubNav:
+    """A navigraph stand-in for the goal ranking: every waypoint is the same
+    distance away, so _ranked_goals returns the candidates in the order the
+    waypoints were inserted (b, c, d...)."""
+
+    _route_coords = np.zeros((1, 3))
+
+    def road_distances(self, start, dir_mult=1.0):
+        return np.zeros(1)
+
+    def _nearest_node(self, pos):
+        return 0
+
+
+def test_next_goal_draws_a_random_goal(monkeypatch):
+    """route_random picks the route goal from the ranked candidates instead of
+    always the farthest one: every candidate can win, so consecutive episodes
+    get different routes, while the default env still plans to the farthest."""
+    from beamng_tech_env.envs import beamng_tech as bt
+
+    waypoints = {
+        "a": SimpleNamespace(pos=(0.0, 0.0, 0.0)),   # the spawn
+        "b": SimpleNamespace(pos=(3000.0, 0.0, 0.0)),
+        "c": SimpleNamespace(pos=(2000.0, 0.0, 0.0)),
+        "d": SimpleNamespace(pos=(1000.0, 0.0, 0.0)),
+    }
+    monkeypatch.setattr(bt, "get_navigraph",
+                        lambda bng, refresh=False: _StubNav())
+
+    drawn = set()
+    for seed in range(12):
+        env = bt.BeamNGTechEnv(route_random=True)
+        try:
+            env.driver.waypoints = waypoints
+            env.np_random = np.random.default_rng(seed)
+            drawn.add(env._next_goal(["b", "c", "d"], (0.0, 0.0, 0.0), []))
+        finally:
+            env.close()
+    assert drawn != {(3000.0, 0.0, 0.0)}
+
+    # the same env without route_random always takes the farthest candidate
+    env = bt.BeamNGTechEnv()
+    try:
+        env.driver.waypoints = waypoints
+        env.np_random = np.random.default_rng(1)
+        assert env._next_goal(["b", "c", "d"], (0.0, 0.0, 0.0), []) == (
+            3000.0, 0.0, 0.0)
+        # a visited waypoint is still skipped, random or not
+        env.route_random = True
+        assert env._next_goal(["b", "c", "d"], (0.0, 0.0, 0.0),
+                              [(3000.0, 0.0, 0.0)]) in {
+            (2000.0, 0.0, 0.0), (1000.0, 0.0, 0.0)}
+    finally:
+        env.close()
+
+
+def test_plan_route_chains_short_legs(monkeypatch):
+    """A leg shorter than ROUTE_MIN_LENGTH is kept and the search continues from
+    its destination: the legs join into one route that grows until a full
+    60 s episode cannot traverse it (the tail after the start skip is at least
+    ROUTE_MIN_LENGTH)."""
+    from beamng_tech_env.core.constants import ROUTE_MIN_LENGTH, ROUTE_SKIP_WAYPOINTS
     from beamng_tech_env.core.roads import Route
     from beamng_tech_env.envs import beamng_tech as bt
 
@@ -522,31 +673,36 @@ def test_plan_route_retries_until_long_enough(monkeypatch):
         env.driver.waypoints = {
             "a": SimpleNamespace(pos=(0.0, 0.0, 0.0)),
             "b": SimpleNamespace(pos=(1000.0, 0.0, 0.0)),
+            "c": SimpleNamespace(pos=(2000.0, 0.0, 0.0)),
+            "d": SimpleNamespace(pos=(3000.0, 0.0, 0.0)),
         }
         env.key = "a"
         calls = {"n": 0}
 
         def fake_plan(bng, nav, start, end):
-            calls["n"] += 1
-            n = 20 if calls["n"] < 3 else 120   # 950 m / 5950 m routes
-            pts = [(50.0 * i, 0.0, 0.0) for i in range(n)]
-            return Route.from_points(None, pts[0], pts, pts[-1])
+            calls["n"] += 1   # 1000 m straight legs
+            pts = [(start[0] + (end[0] - start[0]) * i / 10.0, 0.0, 0.0)
+                   for i in range(11)]
+            return Route.from_points(None, start, pts, end)
 
         monkeypatch.setattr(bt, "plan_route_game", fake_plan)
         monkeypatch.setattr(bt, "get_navigraph",
-                            lambda bng, refresh=False: None)
+                            lambda bng, refresh=False: _StubNav())
         env._plan_route((0.0, 0.0, 0.0))
+        # 1000 m, then 2000 m: both too short, the third leg (searched from the
+        # previous goal) makes the chain long enough
         assert calls["n"] == 3
-        assert env.rig.route.length >= ROUTE_MIN_LENGTH
-        assert env._route_goal == (1000.0, 0.0, 0.0)
+        assert env.rig.route.length == pytest.approx(3000.0)
+        assert env._route_goal == (3000.0, 0.0, 0.0)
+        assert env.rig.route.tail(ROUTE_SKIP_WAYPOINTS).length >= ROUTE_MIN_LENGTH
     finally:
         env.close()
 
 
-def test_plan_route_keeps_longest_when_all_short(monkeypatch):
-    """When no route reaches ROUTE_MIN_LENGTH within ROUTE_PLAN_ATTEMPTS,
-    the longest route found is kept (a short route still works - the
-    episode just ends at the goal), not an error."""
+def test_plan_route_keeps_chain_when_continuation_fails(monkeypatch):
+    """When the chain cannot be continued (no path from its destination), the
+    legs already joined are kept (a short route still works - the episode just
+    ends at the goal) rather than raising."""
     from beamng_tech_env.core.constants import ROUTE_PLAN_ATTEMPTS
     from beamng_tech_env.core.roads import Route
     from beamng_tech_env.envs import beamng_tech as bt
@@ -557,22 +713,26 @@ def test_plan_route_keeps_longest_when_all_short(monkeypatch):
         env.driver.waypoints = {
             "a": SimpleNamespace(pos=(0.0, 0.0, 0.0)),
             "b": SimpleNamespace(pos=(1000.0, 0.0, 0.0)),
+            "c": SimpleNamespace(pos=(2000.0, 0.0, 0.0)),
         }
         env.key = "a"
         calls = {"n": 0}
 
         def fake_plan(bng, nav, start, end):
             calls["n"] += 1
-            n = 20 if calls["n"] % 2 else 40   # 950 m / 1950 m routes
-            pts = [(50.0 * i, 0.0, 0.0) for i in range(n)]
-            return Route.from_points(None, pts[0], pts, pts[-1])
+            if calls["n"] > 2:   # the game finds no path from the chain's end
+                return None
+            pts = [(start[0] + (end[0] - start[0]) * i / 10.0, 0.0, 0.0)
+                   for i in range(11)]
+            return Route.from_points(None, start, pts, end)
 
         monkeypatch.setattr(bt, "plan_route_game", fake_plan)
         monkeypatch.setattr(bt, "get_navigraph",
-                            lambda bng, refresh=False: None)
+                            lambda bng, refresh=False: _StubNav())
+        monkeypatch.setattr(bt.time, "sleep", lambda s: None)
         env._plan_route((0.0, 0.0, 0.0))
         assert calls["n"] == ROUTE_PLAN_ATTEMPTS
-        assert env.rig.route.length == pytest.approx(1950.0)
+        assert env.rig.route.length == pytest.approx(2000.0)
     finally:
         env.close()
 
