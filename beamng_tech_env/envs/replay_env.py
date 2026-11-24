@@ -183,7 +183,8 @@ class BeamNGReplayEnv(BeamNGBaseEnv):
             try:
                 # start BeamNG.drive on the first reset (works with reset-first ordering)
                 if self.window is None:
-                    self._call_with_timeout(self._first_time_setup, SETUP_TIMEOUT)
+                    self._call_with_timeout(self._first_time_setup,
+                                           self._setup_timeout())
                     _dbg("reset: first_time_setup done")
                 if self._check_game_fd_budget():
                     continue
@@ -252,10 +253,15 @@ class BeamNGReplayEnv(BeamNGBaseEnv):
         # the episode is over. (The clone's State-sensor time never advances,
         # so it can't be used as the episode clock.)
         replay_ended = (not playing or secs >= self._replay_total - 0.1)
-        truncated = replay_ended
+        # the recorded poses left the planned route: the rest of the replay is
+        # not driving the route the episode was generated for
+        off_route = self._off_route()
+        truncated = replay_ended or off_route
         info = self._get_info()
         info["reward_components"] = comps
         info["replay_ended"] = replay_ended
+        if off_route:
+            info["off_route"] = True
         if terminated:
             info["failure_reason"] = failure_reason
         # read the recorded action back from the electrics sensor (fresh after

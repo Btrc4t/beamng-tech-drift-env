@@ -327,22 +327,25 @@ class BeamNGBaseEnv(gym.Env):
         self._dist_window_sum += self.current["distance"]
         # spawn verification: damage in the first steps after a spawn means
         # the saved spawn point is bad (the car hit something right after
-        # spawning), so invalidate it - the next reset picks a waypoint
+        # spawning), so invalidate it - the next reset picks a waypoint. A pose
+        # off the route is invalidated the same way: respawning there would end
+        # the next episode at its first step, since it is already off the route
         self._steps_since_reset += 1
-        if (self._steps_since_reset <= SPAWN_DAMAGE_STEPS
-                and self.current["damage"] > 0.0):
+        off_route = self._off_route()
+        if ((self._steps_since_reset <= SPAWN_DAMAGE_STEPS
+                and self.current["damage"] > 0.0) or off_route):
             self._checkpoint = None
             self._resume_pose = None
         # checkpoint: remember the last undamaged pose so reset can respawn there
-        if self.current["damage"] < CHECKPOINT_DAMAGE:
+        if self.current["damage"] < CHECKPOINT_DAMAGE and not off_route:
             if pos[2] < 1.0:
                 # the car fell into the water: don't respawn here, reset the
                 # saved spawn to a waypoint (None makes reset pick one)
                 self._checkpoint = None
             else:
-                # save the pose as-is: the reset re-orients it to face the
-                # second route waypoint, because the route (and the direction
-                # to face) is only known at reset time (see
+                # save the pose as-is: the reset re-orients it to face along the
+                # route's first stretch of centerline, because the route (and the
+                # direction to face) is only known at reset time (see
                 # BeamNGTechEnv._orient_to_route)
                 self._checkpoint = (tuple(self.ego.state["pos"]),
                                     tuple(self.ego.state["rotation"]))
@@ -361,21 +364,70 @@ class BeamNGBaseEnv(gym.Env):
             return True, f"tire flat (lowpressure={tire_flat})"
         return False, ""
 
+    def _off_route(self):
+        """True when the car has left the route it was given: a route exists,
+        but no perpendicular through the car meets it (see
+        ``Route.progress_on_route``), so this step has no route progress to
+        credit and the episode is truncated there."""
+        return self.rig.route is not None and math.isnan(self.current["route_progress"])
+
+    def _low_reward(self) -> bool:
+        """True when the mean reward per step over the whole rolling window is
+        below REWARD_MIN_PER_STEP: the car has earned nothing worth training on
+        for that long (idling, crawling, spinning in place). False while the
+        window is still filling, so a freshly spawned episode always gets its
+        first window before it can be cut."""
+        if len(self._reward_window) < self._reward_window.maxlen:
+            return False
+        return (self._reward_window_sum
+                < REWARD_MIN_PER_STEP * self._reward_window.maxlen)
+
+    def _change_spawn_on_idle(self) -> bool:
+        """Whether an episode cut by the reward floor loses its respawn pose.
+
+        The car has been idling where it stopped, so that pose is not always
+        worth putting the next episode back into - but only
+        ``idle_spawn_chance`` of the time. False keeps the checkpoint, so the
+        next reset respawns where the episode ended instead of teleporting to a
+        new waypoint.
+        """
+        return random.random() < self.idle_spawn_chance
+
     def _compute_reward(self):
-        """Return (total, components_dict). All values are floats."""
+        """Return (total, components_dict). All values are floats.
+
+        The step total is floored at 0.0 for the first SPAWN_GRACE_STEPS steps
+        of an episode, so an episode can never open on a loss (see the spawn
+        grace note in core.constants).
+        """
         # signed change in the arc-length progress along the route this step
         # (positive when the car advances forward along it); the progress is
         # monotonic while the car stays on the route, so driving forward
         # always rewards (the old distance-to-nearest-gate potential
         # oscillated per gate and read as negative while the car moved away
-        # from the gate it had just passed); NaN on either side (no route)
-        # -> 0.0
+        # from the gate it had just passed); NaN on either side (no route, or
+        # no perpendicular onto the route) -> 0.0
         prev_prog = self.previous["route_progress"]
         curr_prog = self.current["route_progress"]
         if math.isnan(prev_prog) or math.isnan(curr_prog):
             wp_delta = 0.0
         else:
             wp_delta = curr_prog - prev_prog
+        # the car is off the route when a route exists but no perpendicular
+        # through it meets the route: it has no route progress to credit, so
+        # the step earns nothing but the damage penalty (see compute_reward).
+        # Only the current step decides - self.previous is seeded with NaN at
+        # reset, and a step that returns to the route is on it again
+        off_route = self._off_route()
+        # the attack angle's magnitude closing on the centerline: positive when
+        # the car rotates back toward the route, negative when it swings further
+        # away. This is the reversing reward; NaN on either side (no route) -> 0.0
+        prev_angle = self.previous["attack_angle"]
+        curr_angle = self.current["attack_angle"]
+        if math.isnan(prev_angle) or math.isnan(curr_angle):
+            attack_delta = 0.0
+        else:
+            attack_delta = abs(prev_angle) - abs(curr_angle)
         # off-road: the on_road determination is False (None = unknown, e.g.
         # no navigraph, counts as on-road); reversing: the drift data
         total, comps = compute_reward(
@@ -500,7 +552,7 @@ class BeamNGBaseEnv(gym.Env):
             # rebuild the game and get a vehicle + rig the same way a normal
             # reset would (drive re-spawns the ego; replay plays the replay and
             # attaches to the recorded vehicle)
-            self._call_with_timeout(self._first_time_setup, SETUP_TIMEOUT)
+            self._call_with_timeout(self._first_time_setup, self._setup_timeout())
             self._call_with_timeout(self._reset_running_game, RESET_TIMEOUT, None)
             self.rig.reset_imu_state()
             self._last_step_time = self.ego.state["time"]
@@ -549,6 +601,13 @@ class BeamNGBaseEnv(gym.Env):
         # reset the progress window for the new episode
         self._dist_window.clear()
         self._dist_window_sum = 0.0
+        # the reward window starts empty too: a new episode is not judged by
+        # the steps of the one that just ended
+        self._reward_window.clear()
+        self._reward_window_sum = 0.0
+        # the episode starts at the route's beginning: the spawn pose is on the
+        # route's first point (see BeamNGTechEnv._apply_route_skip/_orient_to_route)
+        self._progress_s = 0.0
         # reset the spawn damage counter for the new episode
         self._steps_since_reset = 0
 
@@ -566,6 +625,11 @@ class BeamNGBaseEnv(gym.Env):
         info = self._get_info()
         # the spawn descriptor (waypoint name for drive, replay file for replay)
         info["spawn"] = self.key
+        # the route's world geometry (centerline / waypoints / gate_s) travels
+        # with the reset info: a collector that cannot reach the rig (the
+        # remote client, whose route channels the host computed) still records
+        # the route the episode is driven on (see data.collector)
+        info["route_geometry"] = self.rig.route_geometry()
         _dbg("reset: done")
         return obs, info
 

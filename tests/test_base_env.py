@@ -130,12 +130,41 @@ def test_checkpoint_saved_unflipped():
         env.close()
 
 
-def _drift_state(angle_deg, kph=50.0, time=0.0):
+def test_off_route_pose_is_not_a_resume_point():
+    """A pose off the route is dropped as the respawn pose: the next episode
+    would end at its first step for the same reason, so reset falls back to a
+    waypoint spawn instead."""
+    from beamng_tech_env.core.roads import Route
+
+    env = BeamNGBaseEnv()
+    try:
+        env.rig.set_route(Route.from_geometry(
+            None, [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0)]))
+        env._checkpoint = None
+        env._resume_pose = None
+
+        env.ego = _fake_ego(pos=(50.0, 40.0, 5.0))  # 40 m off the route
+        env.rig.vehicle = env.ego
+        env._update_reward_state()
+        assert env._off_route() is True
+        assert env._checkpoint is None
+        assert env._resume_pose is None
+
+        env.ego = _fake_ego(pos=(50.0, 2.0, 5.0))  # back on the route
+        env.rig.vehicle = env.ego
+        env._update_reward_state()
+        assert env._off_route() is False
+        assert env._checkpoint is not None
+    finally:
+        env.close()
+
+
+def _drift_state(angle_deg, kph=50.0, time=0.0, pos=(0.0, 0.0, 0.5)):
     """A State snapshot drifting ``angle_deg`` off the heading: the heading is
     +X and the velocity is rotated by the angle, so drift_from_state reports it."""
     th = np.deg2rad(angle_deg)
     v = kph / 3.6
-    return {"pos": [0.0, 0.0, 0.5],
+    return {"pos": list(pos),
             "vel": [v * np.cos(th), v * np.sin(th), 0.0],
             "dir": [1.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0],
             "rotation": [1.0, 0.0, 0.0, 0.0], "time": time}
@@ -199,75 +228,129 @@ def test_bev_rotation_stays_frozen_across_chained_hits():
         env.close()
 
 
-def test_orient_to_route_faces_second_waypoint():
-    """A spawn is re-oriented to face the second route waypoint (the car
-    sits on the first route waypoint - the route starts at the spawn - and
-    faces the second one): the returned quaternion is in the add_vehicle
-    convention (rows [left, back, up], forward = -row 1), so its forward
-    axis (rpl.quat_to_axes) points at the second waypoint, whatever the
-    spawn's own orientation was. A missing route or a route with fewer than
-    two waypoints keeps the pose as-is."""
+def test_bev_rotation_follows_the_pose_when_the_state_time_is_frozen():
+    """Playing a replay drives the pose from the .rpl while the replayed
+    vehicle's State time stays frozen at the moment playback attached, so the
+    per-step caches key on the pose as well as the time: keyed on the time alone,
+    the BEV's travel-direction rotation would keep the spawn step's angle (0,
+    the car is at rest) for the whole episode and the regenerated grid would
+    never follow the drift."""
+    env = BeamNGBaseEnv()
+    try:
+        ego = SimpleNamespace(state=_drift_state(0.0, time=5.0),
+                              sensors={"damage": {"damage": 0.0},
+                                       "electrics": {"gear": 3}})
+        env.rig.vehicle = ego
+        assert env.rig._bev_rotation_angle() == pytest.approx(0.0)
+        # the same frozen time, a new pose: the rotation re-derives from the pose
+        ego.state = _drift_state(30.0, time=5.0, pos=(10.0, 0.0, 0.5))
+        assert env.rig._bev_rotation_angle() == pytest.approx(30.0)
+        # the road grid and the route geometry use the same axes
+        _pos, fwd, _left = env.rig.bev_pose()
+        assert np.allclose(fwd, [np.cos(np.deg2rad(30.0)),
+                                 np.sin(np.deg2rad(30.0)), 0.0])
+    finally:
+        env.close()
+
+
+def test_replay_state_carries_the_rpl_time():
+    """The .rpl's recorded time is copied into the State sensor along with the
+    pose, so the rig's per-step caches see a fresh key each step instead of
+    freezing at the spawn step."""
+    from beamng_tech_env.envs.replay_env import BeamNGReplayEnv
+
+    env = BeamNGReplayEnv()
+    try:
+        env.ego = SimpleNamespace(sensors={"state": {"time": 12.0}})
+        env._rpl = SimpleNamespace(
+            state_at=lambda secs: {"pos": [1.0, 2.0, 0.5], "vel": [10.0, 0.0, 0.0],
+                                   "dir": [1.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0],
+                                   "time": secs},
+            electrics_at=lambda secs: None)
+        env._apply_rpl_state(3.0)
+        st = env.ego.sensors["state"]
+        assert st["time"] == 3.0
+        assert st["pos"] == [1.0, 2.0, 0.5]
+    finally:
+        env.close()
+
+
+def test_orient_to_route_faces_the_route_start_direction():
+    """A spawn is re-oriented along the route's first stretch of centerline (the
+    car sits on the route's first point - the route starts at the spawn): the
+    returned quaternion is in the add_vehicle convention (rows [left, back, up],
+    forward = -row 1), so its forward axis (rpl.quat_to_axes) points along the
+    route, whatever the spawn's own orientation was. The route's gates include
+    every planned graph node, so the second one can sit within a metre of the
+    spawn and its direction is noise - the centerline decides. A missing route,
+    or one with no usable start stretch, keeps the pose as-is."""
+    from test_roads import _navigraph_data, _planned_route
+
     from beamng_tech_env.core.roads import Navigraph, Route
     from beamng_tech_env.core.rpl import quat_to_axes
     from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
-    from test_roads import _navigraph_data
 
     nav = Navigraph(_navigraph_data([
         ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
         ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
-    route = nav.plan_route((10, 0, 0), (100, 90, 0))
+    route = _planned_route(nav, (10, 0, 0), (100, 90, 0))
     s = 0.5 ** 0.5
     pose_a = (0.0, 0.0, -s, s)
     pose_b = (0.0, 0.0, s, s)
     env = BeamNGTechEnv()
     try:
         env.rig.set_route(route)
-        to_gate = (np.asarray(route.waypoints[1])
-                   - np.asarray(route.waypoints[0]))
-        to_gate /= np.linalg.norm(to_gate)
-        # the route runs back to node A first, so the second waypoint is at
-        # (0, 0, 0) (-X from the spawn)
-        assert np.allclose(to_gate, [-1.0, 0.0, 0.0], atol=1e-6)
+        # the route runs back to node A first, so its first 10 m point -X from
+        # the spawn (the second gate is there too)
+        assert np.allclose(route.start_direction(), [-1.0, 0.0, 0.0], atol=1e-6)
         for pose in (pose_a, pose_b):
             q = env._orient_to_route((10, 0, 0), pose)
             assert q != pose
             fwd, _, _ = quat_to_axes(q)
-            assert np.allclose(fwd, to_gate, atol=1e-6)
+            assert np.allclose(fwd, [-1.0, 0.0, 0.0], atol=1e-6)
+        # a gate a few decimetres off the spawn does not decide the heading
+        route = Route.from_geometry(
+            None, [(0.0, 0.0, 0.0), (50.0, 0.0, 0.0), (50.0, 50.0, 0.0)],
+            [(0.0, 0.0, 0.0), (0.4, -0.3, 0.0), (50.0, 0.0, 0.0),
+             (50.0, 50.0, 0.0)], [0.0, 0.5, 50.0, 100.0])
+        env.rig.set_route(route)
+        assert np.linalg.norm(route.waypoints[1] - route.waypoints[0]) < 1.0
+        q = env._orient_to_route((0.0, 0.0, 0.0), pose_b)
+        fwd, _, _ = quat_to_axes(q)
+        assert np.allclose(fwd, [1.0, 0.0, 0.0], atol=1e-6)
         # no route: nothing to face, the pose is kept as-is
         env.rig.set_route(None)
         assert env._orient_to_route((10, 0, 0), pose_b) == pose_b
-        # a route with a single waypoint (start == end == node) is
-        # degenerate too: the pose is kept as-is
-        a = nav._route_nodes.index("A")
-        env.rig.set_route(Route(nav, (0, 0, 0), [a], (0, 0, 0)))
+        # a centerline with no stretch (both points the same) is unusable too
+        env.rig.set_route(Route.from_geometry(
+            None, [(0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]))
         assert env._orient_to_route((0, 0, 0), pose_b) == pose_b
     finally:
         env.close()
 
 
 def _long_route():
-    """A 1 km straight route (10 x 100 m segments) with > 31 waypoints:
-    long enough for the route start skip (ROUTE_SKIP_WAYPOINTS). The start
-    and end are at graph nodes, so the route has no leading "align with the
-    road" segment (no sharp turn) and the skip runs to the cap."""
-    from beamng_tech_env.core.roads import Navigraph
+    """A 1 km straight route (10 x 100 m segments) with > 31 waypoints: long
+    enough for the route start skip (ROUTE_SKIP_WAYPOINTS). The start and end
+    are at graph nodes and the route never doubles back, so the skip leaves it
+    whole."""
     from test_roads import _navigraph_data
+
+    from beamng_tech_env.core.roads import Navigraph, Route
     segs = [((100.0 * i, 0.0, 0.0), (100.0 * (i + 1), 0.0, 0.0), 3.5,
              f"N{i}", f"N{i + 1}") for i in range(10)]
     nav = Navigraph(_navigraph_data(segs))
-    return nav.plan_route((0.0, 0.0, 0.0), (1000.0, 0.0, 0.0))
+    return Route.from_points(nav, (0.0, 0.0, 0.0),
+                             [(100.0 * i, 0.0, 0.0) for i in range(11)],
+                             (1000.0, 0.0, 0.0))
 
 
-def test_apply_route_skip_moves_spawn_past_leading_segment():
-    """_apply_route_skip walks the route forward and treats the leading
-    waypoints as already passed up to the first sharp turn (or the
-    ROUTE_SKIP_WAYPOINTS cap for a straight route): the rig's route is
-    replaced by the tail (its progress restarts at the cut) and the spawn
-    moves to the cut waypoint; the re-orientation then faces the next one.
-    A missing route or a route too short to skip is kept whole."""
-    from beamng_tech_env.core.constants import ROUTE_SKIP_WAYPOINTS
+def test_apply_route_skip_leaves_a_forward_route_whole():
+    """_apply_route_skip only cuts a route that doubles back: a straight route
+    with no sharp turn and no return to its own start is driven whole, the
+    spawn stays at the waypoint and the rig keeps the route as planned. A
+    missing route or a route too short to skip is kept whole too."""
     from beamng_tech_env.core.roads import Route
-    from beamng_tech_env.core.rpl import quat_to_axes
     from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
 
     route = _long_route()

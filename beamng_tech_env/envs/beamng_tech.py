@@ -700,7 +700,8 @@ class BeamNGTechEnv(BeamNGBaseEnv):
             try:
                 # start BeamNG.drive on the first reset (works with reset-first ordering)
                 if self.window is None:
-                    self._call_with_timeout(self._first_time_setup, SETUP_TIMEOUT)
+                    self._call_with_timeout(self._first_time_setup,
+                                           self._setup_timeout())
                     _dbg("reset: first_time_setup done")
                 if self._check_game_fd_budget():
                     continue
@@ -899,12 +900,30 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         self._last_is_shifting = bool(observation["is_shifting"][0])
         self._last_step_time = self.ego.state["time"]
         # truncate if the car covered less than PROGRESS_MIN_DISTANCE over the
-        # full rolling window (it has stopped making forward progress)
+        # full rolling window (it has stopped making forward progress), if it
+        # has left the route entirely: no perpendicular through the car meets the
+        # route, so there is no route left to drive (see Route.progress_on_route),
+        # or - for an agent, not a human - if its reward has been under
+        # REWARD_MIN_PER_STEP per step for a whole REWARD_WINDOW_SECONDS: the car
+        # is idling or crawling rather than drifting, so the episode is cut and
+        # - idle_spawn_chance of the time - the next one starts at a fresh
+        # waypoint instead of where the car stalled
         no_progress = (len(self._dist_window) >= self._dist_window.maxlen
                        and self._dist_window_sum < PROGRESS_MIN_DISTANCE)
+        off_route = self._off_route()
+        low_reward = not self.human_mode and self._low_reward()
         truncated = ((self.ego.state["time"] - self._t0) > EPISODE_TIMEOUT
-                     or no_progress)
-        if self.human_mode and (terminated or truncated):
+                     or no_progress or off_route or low_reward)
+        if low_reward and self._change_spawn_on_idle():
+            # the car is not driving here, so the last undamaged pose is not
+            # worth respawning to: dropping the checkpoint makes the next reset
+            # pick a waypoint (and plan a new route from it) instead of putting
+            # the episode back in the same dead spot
+            self._checkpoint = None
+        if self.human_mode and (terminated or truncated) and not off_route:
+            # not when the episode ended because the car left the route: resuming
+            # there would end the next episode at its first step for the same
+            # reason, so the next reset starts fresh at a waypoint instead
             self._save_resume_pose()
         info = self._get_info()
         info["reward_components"] = comps
@@ -913,6 +932,10 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         info["game_fds"] = self.driver.game_fd_count()
         if terminated:
             info["failure_reason"] = failure_reason
+        if off_route:
+            info["off_route"] = True
+        if low_reward:
+            info["low_reward"] = True
         if self.free_driving:
             # the external driver (wheel/pedals or the built-in AI) drove the
             # car this tick: read the applied action back from the electrics
