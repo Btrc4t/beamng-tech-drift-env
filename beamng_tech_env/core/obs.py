@@ -423,8 +423,13 @@ def state_snapshot(state):
 
 def neutral_obs():
     """A zeroed observation with the BEV at the road level, used to end an
-    episode when a recovery leaves no usable sensor data."""
-    return {
+    episode when a recovery leaves no usable sensor data.
+
+    Every channel is plain CPU numpy, like the env's other observations: a GPU
+    array (the backend when cupy is installed) cannot be read back by numpy,
+    gymnasium or SB3, all of which do an implicit conversion cupy refuses.
+    """
+    obs = {
         "rpm":         np.zeros(1, dtype=np.float32),
         "imu_acc":     np.zeros(3, dtype=np.float32),
         "imu_angvel":  np.zeros(3, dtype=np.float32),
@@ -435,6 +440,7 @@ def neutral_obs():
         "ffb":         np.zeros(1, dtype=np.float32),
         "bev":         bev_to_obs(np.full((BEV_N, BEV_N), 0.5, np.float32)),
     }
+    return {k: to_cpu(v) for k, v in obs.items()}
 
 
 def gear_to_obs(gear):

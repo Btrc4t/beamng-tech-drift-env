@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 
 _CHECK = (
@@ -58,3 +59,21 @@ def test_use_cupy_flag_keeps_cupy():
     for value in (None, "1", "true"):
         env = _env() if value is None else _env(USE_CUPY=value)
         assert _probe(env) == [True, False, True, False, False, False], value
+
+
+def test_agent_observation_channels_are_cpu_numpy():
+    """Every channel the agent can read must be plain numpy.
+
+    SB3 converts an episode's terminal observation with ``np.array``, and cupy
+    refuses that implicit conversion: a GPU array reaching the observation
+    crashes training with "Implicit conversion to a NumPy array is not allowed"
+    (seen live when a wedged game ended an episode with the neutral obs).
+    """
+    from beamng_tech_env.core.obs import neutral_obs
+    from beamng_tech_env.wrappers import obs_to_beams
+
+    obs = neutral_obs()
+    backend = {key: type(value).__name__ for key, value in obs.items()}
+    assert all(isinstance(value, np.ndarray) for value in obs.values()), backend
+    beams = obs_to_beams({"bev": np.zeros((1, 64, 64), np.uint8)})
+    assert isinstance(beams, np.ndarray), type(beams).__name__
