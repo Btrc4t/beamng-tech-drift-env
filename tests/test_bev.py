@@ -8,15 +8,28 @@ low obstacles (walls, curbs) and the road must be kept.
 import numpy as np
 import pytest
 
+from beamng_tech_env.core.array import to_cpu
+
 from beamng_tech_env.core.constants import (
     BEV_MAX_HEIGHT,
     BEV_N,
+    BEV_N_RAW,
     BEV_ROAD_LEVEL,
+    CAR_LEN,
+    CAR_MASK_LAG_MAX,
+    CAR_MASK_LAG_S,
+    CAR_WID,
     DAMAGE_HIT_DELTA,
     LIDAR_MAX_DIST,
     TRAVEL_ALIGN_MIN_KPH,
 )
-from beamng_tech_env.core.obs import bev_rotation_angle, bev_to_obs, lidar_bev
+from beamng_tech_env.core.obs import (
+    bev_rotation_angle,
+    bev_to_obs,
+    car_body_box,
+    downscale_bev,
+    lidar_bev,
+)
 
 N = BEV_N
 R = LIDAR_MAX_DIST
@@ -39,8 +52,10 @@ def obs_rc(x, y):
 
 
 def render(points, drift=None):
+    """The observation BEV: the LiDAR's raw grid pooled down to the obs size."""
     pc = np.asarray(points, dtype=np.float32)
-    return bev_to_obs(lidar_bev(pc, STATE, drift if drift is not None else DRIFT))[0]
+    raw = lidar_bev(pc, STATE, drift if drift is not None else DRIFT)
+    return bev_to_obs(downscale_bev(raw))[0]
 
 
 def test_road_is_road_level():
@@ -102,6 +117,11 @@ def test_car_body_returns_are_dropped():
     assert obs[r, c] == BEV_ROAD_LEVEL
     r, c = obs_rc(-2.0, 0.0)                   # rear body (spoiler), in the box
     assert render([[-2.0, 0.0, 1.2]])[r, c] == BEV_ROAD_LEVEL
+    # the roof line and the spoiler sit above the old 1.4 m top of the band,
+    # so they used to survive the mask and paint the car into the grid
+    for z in (1.5, 1.7):
+        for x in (-2.0, 2.0):
+            assert render([[x, 0.0, z]])[obs_rc(x, 0.0)] == BEV_ROAD_LEVEL
 
 
 def test_return_below_body_band_is_kept():
@@ -126,6 +146,43 @@ def test_wall_at_car_edge_is_kept():
     obs = render(wall)
     r, c = obs_rc(3.5, 0.0)
     assert obs[r, c] > BEV_ROAD_LEVEL
+
+
+def test_car_body_box_rear_reach_scales_with_speed():
+    # at rest the mask is the plain footprint; moving grows the rear reach by
+    # speed * CAR_MASK_LAG_S, capped at CAR_MASK_LAG_MAX, and the front reach
+    # never grows (the cloud is never newer than the pose)
+    assert car_body_box({"angle": 0.0}) == (CAR_LEN / 2, CAR_LEN / 2, CAR_WID / 2)
+    fwd, back, lat = car_body_box({"angle": 0.0, "airSpeed": 100.0})
+    assert fwd == CAR_LEN / 2
+    assert back == pytest.approx(CAR_LEN / 2 + 100.0 / 3.6 * CAR_MASK_LAG_S)
+    assert lat == CAR_WID / 2
+    assert car_body_box({"airSpeed": 1000.0})[1] == CAR_LEN / 2 + CAR_MASK_LAG_MAX
+    # reversing: the captured body trails ahead of the pose, so the extra reach
+    # moves to the front instead of the rear
+    fwd, back, lat = car_body_box({"airSpeed": 100.0, "reversing": True})
+    assert fwd == pytest.approx(CAR_LEN / 2 + 100.0 / 3.6 * CAR_MASK_LAG_S)
+    assert back == CAR_LEN / 2
+    assert lat == CAR_WID / 2
+
+
+def test_body_returns_behind_are_dropped_at_speed():
+    # the cloud is a little older than the pose the grid is built from, so the
+    # body's trailing edge sits further back than the footprint: without the
+    # speed-scaled rear reach it reads as a phantom obstacle behind the car
+    behind = [[-3.5, 0.0, 1.2]]
+    r, c = obs_rc(-3.5, 0.0)
+    assert render(behind)[r, c] > BEV_ROAD_LEVEL          # stopped: not the body
+    assert render(behind, {"angle": 0.0, "airSpeed": 100.0})[r, c] == BEV_ROAD_LEVEL
+    # ahead of the car the box does not grow: a return at body height just
+    # outside the footprint is a real obstacle (a car ahead), not the ego body
+    r, c = obs_rc(3.5, 0.0)
+    assert render([[3.5, 0.0, 1.2]], {"angle": 0.0, "airSpeed": 100.0})[r, c] \
+        > BEV_ROAD_LEVEL
+    # in reverse the extra reach is at the front, so the same points flip
+    reversing = {"angle": 0.0, "airSpeed": 100.0, "reversing": True}
+    assert render([[3.5, 0.0, 1.2]], reversing)[obs_rc(3.5, 0.0)] == BEV_ROAD_LEVEL
+    assert render([[-3.5, 0.0, 1.2]], reversing)[obs_rc(-3.5, 0.0)] > BEV_ROAD_LEVEL
 
 
 # -- BEV rotation (damped below TRAVEL_ALIGN_MIN_KPH) ------------------------
@@ -191,7 +248,8 @@ def test_bev_rotation_override_matches_drift():
     pts = [[10.0, 5.0, 0.0], [-8.0, -3.0, 0.5], [3.0, -12.0, 1.0]]
     drift = {"angle": 30.0, "airSpeed": 50.0}
     pc = np.asarray(pts, dtype=np.float32)
-    override = bev_to_obs(lidar_bev(pc, STATE, drift, rotation_angle=30.0))[0]
+    override = bev_to_obs(downscale_bev(
+        lidar_bev(pc, STATE, drift, rotation_angle=30.0)))[0]
     assert np.array_equal(override, render(pts, drift))
 
 
@@ -202,8 +260,8 @@ def test_bev_damage_freeze_reuses_previous_rotation():
     crash = {"angle": 150.0, "airSpeed": 40.0}
     frozen = bev_rotation_angle(crash, 3, damage_delta=5.0, prev_angle=30.0)
     pc = np.asarray(pts, dtype=np.float32)
-    with_freeze = bev_to_obs(lidar_bev(pc, STATE, crash,
-                                       rotation_angle=frozen))[0]
+    with_freeze = bev_to_obs(downscale_bev(
+        lidar_bev(pc, STATE, crash, rotation_angle=frozen)))[0]
     assert np.array_equal(with_freeze, render(pts, {"angle": 30.0,
                                                     "airSpeed": 50.0}))
     assert not np.array_equal(with_freeze, render(pts, crash))
@@ -249,6 +307,31 @@ def test_bev_reversing_stays_aligned_with_heading():
     assert obstacle_row(-10.0) > center  # rear of the car -> bottom
 
 
+def test_bev_corridor_is_aligned_with_the_travel_direction():
+    """The drift rotation really reaches the grid: a corridor the car drives
+    along runs straight up the BEV even though its heading is turned away from
+    the corridor by the drift angle, and the same pose with no drift slants the
+    corridor across the grid."""
+    walls = np.asarray([[x, y, 1.0] for x in np.arange(-R, R + 1.0, 1.0)
+                        for y in (4.0, -4.0)], dtype=np.float32)
+    a = np.deg2rad(-30.0)
+    state = {"pos": [0.0, 0.0, 0.0], "dir": [np.cos(a), np.sin(a), 0.0],
+             "up": [0.0, 0.0, 1.0]}
+
+    def slant(drift):
+        obs = bev_to_obs(downscale_bev(lidar_bev(walls, state, drift)))[0]
+        rows, cols = np.where(obs > BEV_ROAD_LEVEL)
+        return float(cols[rows < N // 4].mean()) - float(
+            cols[rows > 3 * N // 4].mean())
+
+    # the car faces 30 deg to the right of the corridor and drifts 30 deg back
+    # onto it, so the travel direction is the corridor and the grid is upright
+    assert abs(slant({"angle": 30.0, "airSpeed": 50.0})) < 1.0
+    # the same pose without drift: the grid follows the heading, so the
+    # corridor - 30 deg off the heading - slants across it
+    assert abs(slant({"angle": 0.0, "airSpeed": 50.0})) > 10.0
+
+
 # -- BEV up axis (road normal on-road, world up off-road) --------------------
 
 def test_car_bev_rotation_pins_z_to_world_up():
@@ -280,8 +363,8 @@ def test_bev_height_is_independent_of_roll():
     rolled = {"pos": [0.0, 0.0, 0.0], "dir": fwd,
               "up": [0.0, np.sin(roll), np.cos(roll)]}
     pts = np.array([[10.0, 0.0, 1.0]], np.float32)
-    bev_level = bev_to_obs(lidar_bev(pts, level, DRIFT))[0]
-    bev_rolled = bev_to_obs(lidar_bev(pts, rolled, DRIFT))[0]
+    bev_level = bev_to_obs(downscale_bev(lidar_bev(pts, level, DRIFT)))[0]
+    bev_rolled = bev_to_obs(downscale_bev(lidar_bev(pts, rolled, DRIFT)))[0]
     assert np.array_equal(bev_level, bev_rolled)
 
 

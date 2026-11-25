@@ -15,8 +15,11 @@ from beamng_tech_env.core.constants import (
     BEV_AGGRESSIVE_LEVEL,
     BEV_MAX_HEIGHT,
     BEV_N,
+    BEV_N_RAW,
     BEV_ROAD_LEVEL,
     CAR_LEN,
+    CAR_MASK_LAG_MAX,
+    CAR_MASK_LAG_S,
     CAR_WID,
     CAR_Z_HI,
     CAR_Z_LO,
@@ -81,11 +84,13 @@ def drift_from_state(state):
 def car_rotation(state):
     """Rotation matrix whose COLUMNS are the car's [forward, left, up] axes in
     world space, built from the (normalised) dir and up vectors."""
-    d = np.asarray(state["dir"], float); d /= np.linalg.norm(d)
-    u = np.asarray(state["up"], float);  u /= np.linalg.norm(u)
-    l = np.cross(u, d)                     # left
-    l /= np.linalg.norm(l)
-    return np.stack([d, l, u], axis=1)     # columns [fwd, left, up]
+    d = np.asarray(state["dir"], float)
+    d /= np.linalg.norm(d)
+    u = np.asarray(state["up"], float)
+    u /= np.linalg.norm(u)
+    left = np.cross(u, d)
+    left /= np.linalg.norm(left)
+    return np.stack([d, left, u], axis=1)  # columns [fwd, left, up]
 
 
 def car_bev_rotation(state, up=None):
@@ -199,7 +204,26 @@ def bev_rotation_angle(drift, gear=0, damage_delta=0.0, prev_angle=None):
     return angle
 
 
-def lidar_bev(pc, state, drift, n=BEV_N, range_m=LIDAR_MAX_DIST, rot=None,
+def car_body_box(drift):
+    """(m) half-extents of the car-body mask in the car frame: ``(forward,
+    back, lateral)``.
+
+    The ego footprint (CAR_LEN x CAR_WID) plus extra reach at the rear. The LiDAR
+    cloud is read from shared memory and is up to one LiDAR update older than the
+    pose the grid is built from, so at speed the body's own returns sit that much
+    behind the pose and would leak into the grid as a phantom return behind the
+    car (see CAR_MASK_LAG_S). The extra reach grows with speed, is capped, and
+    moves to the front when reversing (then the body trails ahead of the pose);
+    at rest the box is the plain footprint.
+    """
+    lag = min(CAR_MASK_LAG_MAX,
+              float(drift.get("airSpeed", 0.0)) / 3.6 * CAR_MASK_LAG_S)
+    if drift.get("reversing", False):
+        return CAR_LEN / 2 + lag, CAR_LEN / 2, CAR_WID / 2
+    return CAR_LEN / 2, CAR_LEN / 2 + lag, CAR_WID / 2
+
+
+def lidar_bev(pc, state, drift, n=BEV_N_RAW, range_m=LIDAR_MAX_DIST, rot=None,
               gear=0, in_car_frame=False, rotation_angle=None):
     """Bird's eye view height grid: the car is in the center, the grid spans
     [-range_m, +range_m] around it, values are the highest LiDAR return per
@@ -212,13 +236,21 @@ def lidar_bev(pc, state, drift, n=BEV_N, range_m=LIDAR_MAX_DIST, rot=None,
     are dropped at the point-cloud stage by the body box, so a wall right at
     the car's edge keeps its points (outside the box) and the beams
     (wrappers.bev_to_beams) read the grid as-is, with no car mask. The box is
-    wide in x/y but narrow in z (CAR_Z_LO..CAR_Z_HI, the body height): only
-    returns at the car's own height are cut, so the road and low obstacles
-    (a wall's base, a curb) survive even just outside the x/y box.
+    wide in x/y and narrow in z (CAR_Z_LO..CAR_Z_HI, the body height the roof
+    LiDAR sees), so the roof line, the spoiler and the rear window are cut while
+    the road and the low parts of an obstacle that passes through the footprint
+    keep their points; anything outside the footprint is untouched. At speed the
+    box reaches further to the rear (see car_body_box), because the cloud is a
+    little older than the pose the grid is built from and the body's trailing
+    edge would otherwise show up as a phantom return behind the car.
 
     ``rotation_angle`` (deg) overrides the grid rotation when the caller
     already has this step's angle (the rig caches it per step, the damage
     freeze included); it is derived from ``drift`` and ``gear`` when omitted.
+
+    ``n`` is the grid size: the default is the LiDAR's own BEV_N_RAW grid, and
+    what the policy sees is the downscale of it (downscale_bev, applied by the
+    caller in core.rig.get_obs).
     """
     angle = (float(rotation_angle) if rotation_angle is not None
              else bev_rotation_angle(drift, gear))
@@ -244,7 +276,8 @@ def lidar_bev(pc, state, drift, n=BEV_N, range_m=LIDAR_MAX_DIST, rot=None,
         # (covers the full LiDAR-visible body) but narrow in z (the body
         # height), so the road and low obstacles just outside the box keep
         # their points
-        in_car = ((np.abs(x) <= CAR_LEN / 2) & (np.abs(y) <= CAR_WID / 2)
+        fwd_lim, back_lim, lat_lim = car_body_box(drift)
+        in_car = ((x <= fwd_lim) & (x >= -back_lim) & (np.abs(y) <= lat_lim)
                   & (z >= CAR_Z_LO) & (z <= CAR_Z_HI))
         x, y, z = x[~in_car], y[~in_car], z[~in_car]
     if x.size == 0:
@@ -261,6 +294,30 @@ def lidar_bev(pc, state, drift, n=BEV_N, range_m=LIDAR_MAX_DIST, rot=None,
     np.maximum.at(out_flat, cell, h)
     out_flat[out_flat == -np.inf] = np.nan
     return out_flat.reshape(n, n)
+
+
+def downscale_bev(grid, n=BEV_N):
+    """Downscale a finer BEV grid to the observation size, block by block.
+
+    grid: an (m, m) BEV height grid (or a batch of them, (..., m, m)) in the
+    [0, 1] range with NaN for "no LiDAR return", as lidar_bev returns; m must
+    be a multiple of n. Every output cell is the highest return in its block:
+    max-pooling keeps a thin wall that only covers part of a cell, which an
+    average would wash out, and a block with no return at all stays NaN (empty).
+    """
+    grid = np.asarray(grid)
+    if grid.ndim < 2 or grid.shape[-1] != grid.shape[-2]:
+        raise ValueError(f"expected a square BEV grid, got {grid.shape}")
+    if grid.shape[-1] % n:
+        raise ValueError(f"cannot pool a {grid.shape[-1]}x{grid.shape[-1]} "
+                         f"BEV into {n}x{n} evenly")
+    k = grid.shape[-1] // n
+    if k == 1:
+        return grid
+    blocks = grid.reshape(grid.shape[:-2] + (n, k, n, k))
+    # NaN means "no return", so a block counts only if it holds at least one
+    pooled = np.where(np.isfinite(blocks), blocks, -np.inf).max(axis=(-1, -3))
+    return np.where(np.isfinite(pooled), pooled, np.nan)
 
 
 def bev_to_obs(grid):

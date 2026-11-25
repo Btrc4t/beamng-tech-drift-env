@@ -23,10 +23,10 @@ from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
     ANGLE_MAX,
     BEV_N,
-    CAR_LEN,
-    CAR_WID,
+    BEV_N_RAW,
     CAR_Z_HI,
     CAR_Z_LO,
+    DEFAULT_STEERING_WHEEL_LOCK,
     LIDAR_DENSITY,
     LIDAR_HZ,
     LIDAR_MAX_DIST,
@@ -35,13 +35,17 @@ from beamng_tech_env.core.constants import (
     MAX_GEAR,
     ON_ROAD_FAST_TRACK_DIST,
     ROAD_BEV_Z_TOL,
+    ROUTE_PROGRESS_MAX_DIST,
+    wheel_position_deg,
 )
 from beamng_tech_env.core.obs import (
     bev_rotation_angle,
     bev_to_obs,
     car_bev_rotation,
+    car_body_box,
     derive_imu,
     drift_from_state,
+    downscale_bev,
     lidar_bev,
     state_snapshot,
     wheel_plane_normal,
@@ -560,12 +564,14 @@ class VehicleRig:
             pass   # fall back to the world up
         return up
 
-    def _remove_road_surface(self, pc, rot=None):
+    def _remove_road_surface(self, pc, rot=None, drift=None):
         """The point cloud in the BEV frame (obs.car_bev_rotation, the
         road-normal up when on-road, the world up off-road - see _bev_up) with
         the car body and - on-road - the road surface removed, in one pass: the
-        returns in the car's body box (the same box obs.lidar_bev uses) are
-        always dropped, and when the car is on the road the returns within
+        returns in the car's body box (the same box obs.lidar_bev uses, reaching
+        further to the rear at speed because the cloud is a little older than the
+        pose, see obs.car_body_box) are always dropped, and when the car is on
+        the road the returns within
         ROAD_SURFACE_TOL of the road surface (the nearby navigraph segments'
         ribbons, core.roads.Navigraph.road_surface_mask) are dropped too, so the
         BEV reads the road as empty (road level) and only the obstacles (returns
@@ -589,7 +595,8 @@ class VehicleRig:
              else car_bev_rotation(state, up=self._bev_up()))
         p_car = (pc - pos) @ R
         x, y, z = p_car[:, 0], p_car[:, 1], p_car[:, 2]
-        in_car = ((np.abs(x) <= CAR_LEN / 2) & (np.abs(y) <= CAR_WID / 2)
+        fwd_lim, back_lim, lat_lim = car_body_box(drift or drift_from_state(state))
+        in_car = ((x <= fwd_lim) & (x >= -back_lim) & (np.abs(y) <= lat_lim)
                 & (z >= CAR_Z_LO) & (z <= CAR_Z_HI))
         keep = ~in_car
         if self.beamng is not None:
@@ -1060,10 +1067,14 @@ class VehicleRig:
             # road-surface drop is skipped (raw terrain height). It returns the
             # BEV-frame points, so lidar_bev skips the transform and the
             # car-body mask
-            pc = self._remove_road_surface(self.poll_lidar_points(), rot)
-            bev = bev_to_obs(lidar_bev(pc, self.vehicle.state, drift, n=BEV_N,
-                                       rot=rot, rotation_angle=angle,
-                                       in_car_frame=True))
+            pc = self._remove_road_surface(self.poll_lidar_points(), rot, drift)
+            # the LiDAR bins its cloud into the 256x256 grid and the observation
+            # is the pooling of that grid down to BEV_N (obs.downscale_bev): the
+            # highest return in every block, so a thin wall covering only part
+            # of a cell still reads as an obstacle
+            bev = bev_to_obs(downscale_bev(lidar_bev(
+                pc, self.vehicle.state, drift, n=BEV_N_RAW, rot=rot,
+                rotation_angle=angle, in_car_frame=True)))
         if self._pc_stream is not None:
             self._pc_stream.synchronize()
 
