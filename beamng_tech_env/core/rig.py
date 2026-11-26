@@ -54,6 +54,7 @@ from beamng_tech_env.core.roads import (
     car_grid_axes,
     get_navigraph,
 )
+from beamng_tech_env.wrappers import beam_traced_bev
 
 # the (virtual) steering-wheel force (hydros.forceAtDriverNorm, see read_ffb)
 # and the 4 wheel-hub positions (the local road surface the wheels sit on), in
@@ -970,6 +971,33 @@ class VehicleRig:
         self._nearby_value = value
         return value
 
+    def _road_grid(self):
+        """The road network around the car as a (BEV_N, BEV_N) grid (1.0 =
+        drivable), rasterized on the same axes as this step's LiDAR BEV.
+
+        Cached per step (keyed on the State time and pose, like the on-road
+        determination and the nearby-segment mask) and shared with the beam
+        trace, so the road surface is rasterized once and reused instead of
+        being re-derived inside the fill. None when there is no road cache or no
+        vehicle (the trace then has no road to protect).
+        """
+        key = self._step_key()
+        if key is not None and self._road_step == key:
+            return self._road_value
+        value = None
+        try:
+            if self.vehicle is not None and self._navigraph is not None:
+                state = self.vehicle.state
+                fwd, left = car_grid_axes(
+                    state, angle=self._bev_rotation_angle())
+                value = self._navigraph.to_bev(
+                    state["pos"], fwd=fwd, left=left, sel=self._nearby_sel())
+        except Exception:
+            value = None
+        self._road_step = key
+        self._road_value = value
+        return value
+
     def on_road(self, fast_track=True, centerline_dist=None):
         """Whether the car is on the road (a bool) for the current pose.
 
@@ -1082,6 +1110,12 @@ class VehicleRig:
         # cupy is used); move it back to the CPU so the callbacks and the
         # rest of the stack keep seeing plain numpy arrays
         bev = to_cpu(bev)
+        # the beams turn the grid into the map the policy drives by: every
+        # surface a beam hits shadows the space behind it out to the edge of the
+        # grid, the road that reaches the car excepted (wrappers.beam_traced_bev);
+        # the road grid is the per-step one the rig already rasterized for the
+        # on-road checks and the LiDAR filtering, so it is not built a second time
+        bev = to_cpu(beam_traced_bev(bev, self._road_grid()))
         self._last_bev = bev
 
         obs = {
