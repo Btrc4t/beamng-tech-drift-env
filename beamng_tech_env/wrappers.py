@@ -366,19 +366,30 @@ def neutral_route_obs() -> dict:
     }
 
 
-def route_obs(rig) -> dict:
-    """The route channels from a rig's route, normalized into [-1, 1]:
-    "next" is the delta to the next route waypoint (the first gate ahead)
-    per axis / NEXT_DELTA_MAX (clipped), "attack" the attack angle on the
-    route centerline / ROUTE_ANGLE_MAX, and "turns" the three route turn
-    windows / ROUTE_ANGLE_MAX. NaN (no route, or the car at/past the route
-    end) reads as 0, so a route-less env observes the neutral values."""
-    delta = np.asarray(rig.next_waypoint_delta(normalize=False), float)
-    angle = rig.route_attack_angle()
-    windows = np.asarray(rig.route_turn_windows(normalize=True), float)
-    delta = np.clip(delta / NEXT_DELTA_MAX, -1.0, 1.0)
+def route_channels(route, pos, fwd, s=None) -> dict:
+    """The route channels (next/attack/turns, normalized into [-1, 1]) for a
+    pose, built from a core.roads.Route and the pose alone - no rig, no game.
+    ``pos`` is the world position and ``fwd`` the heading vector; ``s`` is the
+    pose's progress along the route as computed for this step, which says which
+    stretch of the route the attack angle is measured against (without it, the
+    nearest point decides).
+
+    "next" is the delta to the next route waypoint (the first gate ahead) per
+    axis / NEXT_DELTA_MAX (clipped), "attack" the attack angle on the route
+    centerline / ROUTE_ANGLE_MAX, and "turns" the three route turn windows /
+    ROUTE_ANGLE_MAX. NaN (no route, or the car at/past the route end) reads as
+    0, so a pose off the route observes the neutral values. The live env and
+    the offline regeneration (data.regenerate) both build the channels here,
+    so a regenerated episode's route view matches what the model saw online.
+    """
+    if route is None:
+        return neutral_route_obs()
+    delta = np.asarray(route.next_waypoint_delta(pos), float)
+    angle = route.attack_angle(pos, fwd, s)
+    windows = np.asarray(route.turn_windows(pos, normalize=True), float)
     obs = {
-        "next": np.nan_to_num(delta).astype(np.float32),
+        "next": np.clip(np.nan_to_num(delta, nan=0.0) / NEXT_DELTA_MAX,
+                        -1.0, 1.0).astype(np.float32),
         "attack": np.array([0.0 if not np.isfinite(angle)
                             else angle / ROUTE_ANGLE_MAX], np.float32),
         "turns": np.clip(windows / ROUTE_ANGLE_MAX, -1.0,
@@ -386,6 +397,22 @@ def route_obs(rig) -> dict:
     }
     # plain numpy (the GPU when cupy is used), like the env's other channels
     return {k: to_cpu(v) for k, v in obs.items()}
+
+
+def route_obs(rig) -> dict:
+    """The route channels of a rig's route at the rig's current pose,
+    normalized into [-1, 1] (see route_channels for the channels and their
+    scaling). Neutral (all-zero) when the rig has no route, no vehicle, or
+    its state is unavailable."""
+    route = getattr(rig, "route", None)
+    if route is None or getattr(rig, "vehicle", None) is None:
+        return neutral_route_obs()
+    try:
+        state = rig.vehicle.state
+        return route_channels(route, np.asarray(state["pos"], float),
+                              np.asarray(state["dir"], float))
+    except Exception:
+        return neutral_route_obs()
 
 
 class RouteObsWrapper(gym.Wrapper):
