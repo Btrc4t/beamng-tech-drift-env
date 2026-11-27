@@ -15,14 +15,18 @@ offline training, and live driving.
 
 ## Installation
 
-You need Python and a copy of BeamNG.tech v0.39 (licensed) on disk (the
-env reads its install path from the `BNG_HOME` environment variable).
+You need Python 3.12+ and a copy of BeamNG.tech v0.39 (licensed) on disk (the
+env reads its install path from the `BNG_HOME` environment variable, or from
+the repo's `env-drift-tools` file when that variable is not set).
+
+In the drift-ai project this package is installed editable by `uv sync`, so
+there is nothing to run here. Standalone:
 
 ```sh
-pip install -e .
+uv sync                     # or: pip install -e .
 # optional extras:
-pip install -e ".[debug]"   # live cv2 debug window (opencv-python, scipy)
-pip install -e ".[dev]"     # pytest, pre-commit
+uv sync --extra debug       # live cv2 debug window (opencv-python)
+uv sync --extra dev         # pytest, pre-commit, ruff
 ```
 
 ## Usage
