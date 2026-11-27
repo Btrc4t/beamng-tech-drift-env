@@ -14,15 +14,31 @@ import numpy as np
 import pytest
 
 from beamng_tech_env.core.array import to_cpu
-from beamng_tech_env.core.constants import ALLOWED_GEARS, BEV_N, gear_to_action
-from beamng_tech_env.debug import (DebugWindow, DebugWindowWrapper,
-                                   TRACE_LEN, PANEL_MIN_W, _TRACE_SPECS,
-                                   enqueue_latest,
-                                   make_layout,
-                                   make_traces, _payload_from,
-                                   _render_frame)
+from beamng_tech_env.core.constants import (
+    ALLOWED_GEARS,
+    BEV_N,
+    STEERING_AXES,
+    gear_to_action,
+)
+from beamng_tech_env.debug import (
+    _TRACE_SPECS,
+    PANEL_MIN_W,
+    TRACE_LEN,
+    DebugWindow,
+    DebugWindowWrapper,
+    _payload_from,
+    _render_frame,
+    enqueue_latest,
+    make_layout,
+    make_traces,
+)
 
 cv2 = pytest.importorskip("cv2")
+
+
+def _steering_axes(left, right):
+    """The two steering axes (left, right) of an action."""
+    return np.array([left, right], dtype=np.float32)
 
 
 def _payload(bev=None, **overrides):
@@ -34,10 +50,11 @@ def _payload(bev=None, **overrides):
         "gear": 2.0 / 7.0,
         "shifting": 0.0,
         "ffb": 0.1,
+        "steering": 0.3,
         "reward": 0.5,
         "on_road": None,
-        "action": np.concatenate([[0.1, 0.5, 0.0],
-                                  to_cpu(gear_to_action(1))]).astype(np.float32),
+        "action": np.concatenate([_steering_axes(0.7, 0.0), [0.0, 0.0],
+                                  to_cpu(gear_to_action(1, 0.5))]).astype(np.float32),
     }
     p.update(overrides)
     return p
@@ -53,6 +70,7 @@ def _obs(bev=None):
         "is_shifting": np.array([0.0], np.float32),
         "gear": np.array([2.0 / 7.0], np.float32),
         "ffb": np.array([0.1], np.float32),
+        "steering": np.array([0.3], np.float32),
         "bev": bev,
     }
 
@@ -213,7 +231,7 @@ def test_update_never_blocks():
     win = DebugWindow()
     try:
         obs = _obs(bev=np.full((1, BEV_N, BEV_N), 128, np.uint8))
-        action = np.zeros(3 + len(ALLOWED_GEARS), np.float32)
+        action = np.zeros(STEERING_AXES + 2 + len(ALLOWED_GEARS), np.float32)
         t0 = time.perf_counter()
         for _ in range(200):
             win.update(obs, action=action, reward=0.1)
@@ -285,9 +303,11 @@ class _FakeEnv(gym.Env):
             "is_shifting": gym.spaces.Box(0.0, 1.0, (1,), np.float32),
             "gear": gym.spaces.Box(0.0, 1.0, (1,), np.float32),
             "ffb": gym.spaces.Box(-1.0, 1.0, (1,), np.float32),
+            "steering": gym.spaces.Box(-1.0, 1.0, (1,), np.float32),
             "bev": gym.spaces.Box(0, 255, (1, BEV_N, BEV_N), np.uint8),
         })
-        self.action_space = gym.spaces.Box(-1.0, 1.0, (4,), np.float32)
+        self.action_space = gym.spaces.Box(
+            0.0, 1.0, (STEERING_AXES + 2 + len(ALLOWED_GEARS),), np.float32)
 
     def _obs(self):
         return _obs(bev=np.full((1, BEV_N, BEV_N), 128, np.uint8))
@@ -308,7 +328,8 @@ def test_wrapper_step_and_close():
     env = DebugWindowWrapper(_FakeEnv())
     try:
         obs, info = env.reset()
-        obs, r, term, trunc, info = env.step(np.zeros(4, np.float32))
+        obs, r, term, trunc, info = env.step(
+            np.zeros(env.action_space.shape, np.float32))
         assert obs["bev"].shape == (1, BEV_N, BEV_N)
         assert r == 0.1
     finally:

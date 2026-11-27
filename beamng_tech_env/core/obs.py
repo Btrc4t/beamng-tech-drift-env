@@ -438,6 +438,7 @@ def neutral_obs():
         "is_shifting": np.zeros(1, dtype=np.float32),
         "gear":        np.zeros(1, dtype=np.float32),
         "ffb":         np.zeros(1, dtype=np.float32),
+        "steering":    np.zeros(1, dtype=np.float32),
         "bev":         bev_to_obs(np.full((BEV_N, BEV_N), 0.5, np.float32)),
     }
     return {k: to_cpu(v) for k, v in obs.items()}

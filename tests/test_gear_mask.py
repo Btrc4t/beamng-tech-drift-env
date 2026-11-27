@@ -108,6 +108,17 @@ def test_unmasked_gear_passes_through():
             assert action_to_gear(vec) == gear
 
 
+def test_a_tie_selects_neutral():
+    # SB3 clips continuous actions to the action bounds, so a saturated policy
+    # ties several gears at 1.0; the first index would then always mean reverse
+    assert action_to_gear(np.ones(len(ALLOWED_GEARS))) == 0
+    tied = np.zeros(len(ALLOWED_GEARS), dtype=np.float32)
+    tied[0] = tied[1] = 1.0
+    assert action_to_gear(tied) == 0
+    tied[2] = 1.5
+    assert action_to_gear(tied) == 2
+
+
 def test_mask_zeros_the_masked_slots():
     # multiplying a full gear vector by the mask zeroes exactly the masked
     # slots (at 20 kph: reverse and 4th are masked; 1st and 3rd are allowed)

@@ -590,3 +590,37 @@ def test_wheel_positions_read_from_game(env):
     assert n is not None
     assert abs(float(np.linalg.norm(n)) - 1.0) < 1e-3
     assert n[2] > 0
+
+
+# -- downscale_bev (the raw LiDAR grid -> the observation grid) -----------
+
+def test_downscale_keeps_the_highest_return_in_each_block():
+    """Pooling is a max, not an average: a thin obstacle that only covers part
+    of an observation cell still reads as an obstacle, and a block with no
+    return at all stays empty."""
+    raw = np.full((BEV_N_RAW, BEV_N_RAW), np.nan, np.float32)
+    raw[100, 120] = 1.0        # one raw cell of wall, 0.3125 m wide
+    obs = bev_to_obs(downscale_bev(raw))
+    assert obs.shape == (1, BEV_N, BEV_N)
+    r, c = 100 // (BEV_N_RAW // BEV_N), 120 // (BEV_N_RAW // BEV_N)
+    assert obs[0, r, c] == 255
+    assert obs[0, 0, 0] == BEV_ROAD_LEVEL   # an empty block reads as road
+    # a low neighbour in the same block does not wash the wall out
+    raw[103, 123] = 0.2
+    assert bev_to_obs(downscale_bev(raw))[0, r, c] == 255
+
+
+def test_downscale_batches_and_leaves_an_obs_sized_grid_alone():
+    raw = np.full((2, BEV_N_RAW, BEV_N_RAW), np.nan, np.float32)
+    raw[0, 8, 8] = 1.0
+    pooled = downscale_bev(raw)
+    assert pooled.shape == (2, BEV_N, BEV_N)
+    assert pooled[0, 2, 2] == 1.0
+    assert np.isnan(pooled[1, 2, 2])
+    grid = np.full((BEV_N, BEV_N), 0.5, np.float32)
+    assert np.array_equal(to_cpu(downscale_bev(grid)), grid)
+
+
+def test_downscale_rejects_a_grid_that_does_not_divide():
+    with pytest.raises(ValueError):
+        downscale_bev(np.zeros((BEV_N + 1, BEV_N + 1)))

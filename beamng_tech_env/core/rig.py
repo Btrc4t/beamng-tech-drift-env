@@ -56,6 +56,22 @@ from beamng_tech_env.core.roads import (
 )
 from beamng_tech_env.wrappers import beam_traced_bev
 
+# The virtual steering wheel the rig installs on every car it attaches to in
+# non-human mode. The game's own virtual wheel (lua/vehicle/hydros.lua) turns the
+# steering input into a torque on a simulated wheel and integrates that torque
+# into the wheel angle, which is what a human arm does but makes a commanded
+# ratio wind the wheel up to full lock. The angle function below replaces that
+# integration with the commanded ratio, so the wheel position follows the command
+# while the wheel still exists: the FFB force (read back as hydros.forceAtDriver)
+# is computed exactly as it would be for a real wheel. The force-sending function
+# is a no-op because there is no hardware to push back on, and the wheel angle is
+# set, not torque-driven.
+VIRTUAL_WHEEL_LUA = (
+    "hydros.enableVirtualWheel(true, "
+    "function() return math.min(1, math.max(-1, input.state.steering.val or 0)) end, "
+    "function() end)"
+)
+
 # the (virtual) steering-wheel force (hydros.forceAtDriverNorm, see read_ffb)
 # and the 4 wheel-hub positions (the local road surface the wheels sit on), in
 # one lua chunk: "ffb" or "ffb;x,y,z,...,x,y,z" (12 wheel coords, 4 wheels x 3,
@@ -122,11 +138,17 @@ class VehicleRig:
         # the steering-wheel force of the last read (see read_ffb), clamped to
         # [-1, 1]
         self._ffb_value = 0.0
+        # the steering wheel lock (deg) of the attached car, read at attach:
+        # the wheel angle the game reports (electrics.steering, in degrees) is
+        # normalised by it for the observation's steering channel, after being
+        # negated back into the steering action's convention (see
+        # constants.wheel_position_deg)
+        self.steering_wheel_lock = DEFAULT_STEERING_WHEEL_LOCK
         # the 4 wheel-center world positions of the last read (see
         # read_wheel_data); (4, 3) or None. Feeds the wheel-plane normal
         # (the BEV's up axis, see _bev_up).
         self._wheel_pos = None
-        # per-step cache (keyed on the State's time, see _state_time): the
+        # per-step cache (keyed on the State time and pose, see _step_key): the
         # on-road determination and the nearby-segment mask are each computed
         # once per step and shared by on_road / _bev_up / _remove_road_surface,
         # which would otherwise each re-run the same navigraph query (a GPU
@@ -221,12 +243,24 @@ class VehicleRig:
 
         # Enable the virtual steering wheel so the game computes the wheel
         # force feedback (read back in read_ffb) with no physical wheel
-        # hardware. In human mode a real wheel is connected and already drives
-        # the FFB (FFBID >= 0), so the virtual wheel is not enabled: it would
-        # divert the FFB away from the real wheel and change the steering input
-        # source. The FFB is still readable via hydros.forceAtDriver either way.
+        # hardware, and so the steering command is read as a wheel position
+        # rather than as a torque (see VIRTUAL_WHEEL_LUA). In human mode a real
+        # wheel is connected and already drives the FFB (FFBID >= 0), so the
+        # virtual wheel is not enabled: it would divert the FFB away from the
+        # real wheel and change the steering input source. The FFB is still
+        # readable via hydros.forceAtDriver either way.
         if not human_mode:
-            vehicle.queue_lua_command("hydros.enableVirtualWheel(true)")
+            vehicle.queue_lua_command(VIRTUAL_WHEEL_LUA)
+
+        # the wheel lock of this car (deg): the steering axes and the
+        # steering observation are both expressed relative to it
+        try:
+            lock = float(vehicle.queue_lua_command(
+                "return v.data.input.steeringWheelLock", response=True))
+            if lock > 0.0:
+                self.steering_wheel_lock = lock
+        except Exception:  # noqa: BLE001 - a car without the field keeps the default
+            self.steering_wheel_lock = DEFAULT_STEERING_WHEEL_LOCK
 
         # Sensors (State is auto-attached by beamngpy)
         self.electrics = Electrics()
@@ -1127,6 +1161,9 @@ class VehicleRig:
             "is_shifting": np.array([1.0 if e["is_shifting"] else 0.0], np.float32),
             "gear":        np.array([(float(e["gear"]) + 1.0) / (MAX_GEAR + 1.0)], np.float32),
             "ffb":         np.array([self.read_ffb()], np.float32),
+            "steering":    np.clip(np.array([wheel_position_deg(e.get("steering", 0.0))
+                                            / self.steering_wheel_lock],
+                                           np.float32), -1.0, 1.0),
             "bev":         bev,
         }
         return {k: to_cpu(v) for k, v in obs.items()}

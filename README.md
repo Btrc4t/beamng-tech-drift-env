@@ -1,10 +1,10 @@
 # beamng-tech-drift-env
 
 A Gymnasium environment for drifting in BeamNG.tech (v0.39). It drives a
-spawned car through the `west_coast_usa` scenario, provides an observation space of
-sensors (LiDAR, IMU, electrics, force feedback) at the game's
-physics rate, and exposes a normalized action space (throttle, steering,
-brake, gear selection).
+spawned car through a BeamNG.tech level (default `west_coast_usa`), provides
+an observation space of sensors (LiDAR, IMU, electrics, force feedback) at the
+game's physics rate, and exposes a continuous action space (steering, brake,
+parking brake, gear selection).
 
 This package is the environment used by the
 [drift-ai](https://github.com/Btrc4t/beamng-tech-drift-ai) project, which
@@ -54,12 +54,19 @@ The constructor takes:
   (default: `localhost`, the package's `TCOM_PORT`)
 - `launch` - launch the game if it is not running (default: true)
 
-The action is a flat vector: `[throttle, steering, brake]` in `[-1, 1]`
-plus a vocabulary of gears - reverse and gears 1-4. The observation
-is a `Dict` with one key per sensor channel: `rpm`, `imu_acc`,
-`imu_angvel`, `drift_angle`, `airspeed`, `is_shifting`, `gear`, `ffb`
-(force feedback), and `bev` (the LiDAR bird's-eye view, a 64x64 `uint8`
-image).
+The action is a flat vector: one `[0, 1]` steering axis per direction (left and
+right), one `[0, 1]` brake pedal, one `[0, 1]` parking-brake pedal, and one
+`[0, 1]` value per allowed gear - reverse and gears 1-4. The larger steering
+axis sets the direction and the difference between the two sets how far, so the
+wheel lands at `(max - min)` times the car's wheel lock towards the winning side
+and an equal pair leaves it centred; the whole range from full left to full right
+is reachable in one step. There is no separate throttle pedal: the gear value
+that selects a gear is also how much the car accelerates, so a gear can never be
+engaged with the throttle shut. Only the pedal that wins is applied. The
+observation is a `Dict` with one key per sensor
+channel: `rpm`, `imu_acc`, `imu_angvel`, `drift_angle`, `airspeed`, `is_shifting`,
+`gear`, `ffb` (force feedback), `steering` (the wheel position, normalised by that
+car's wheel lock), and `bev` (the LiDAR bird's-eye view, a 64x64 `uint8` image).
 
 A second env id, `beamng_tech_env/BeamNGReplay-v0.39`, replays a recorded
 `.rpl` file through the same observation pipeline (again for data collection).

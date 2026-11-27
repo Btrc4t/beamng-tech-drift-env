@@ -9,7 +9,7 @@ observation channel).
 """
 import pytest
 
-from beamng_tech_env.core.constants import gear_to_action
+from beamng_tech_env.core.constants import STEERING_AXES, gear_to_action
 
 pytestmark = pytest.mark.game
 
@@ -32,10 +32,11 @@ def test_ffb_obtainable(env, n_steps=40):
     max_ffb = 0.0
     for i in range(n_steps):
         action = env.action_space.sample()
-        action[0] = 0.9                     # steer hard
-        action[1] = 0.6                     # throttle
-        action[2] = 0.0                     # release the parking brake
-        action[3:] = gear_to_action(1)      # 1st gear (the action's encoding)
+        action[:STEERING_AXES] = 0.0
+        action[1] = 1.0                     # steer to full right lock
+        action[STEERING_AXES] = 0.6        # throttle
+        action[STEERING_AXES + 1] = 0.0    # release the parking brake
+        action[STEERING_AXES + 2:] = gear_to_action(1)  # 1st gear
         obs, reward, terminated, truncated, _ = env.step(action)
         max_ffb = max(max_ffb, abs(float(obs["ffb"][0])))
         if terminated or truncated:

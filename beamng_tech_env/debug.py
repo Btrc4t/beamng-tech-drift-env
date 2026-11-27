@@ -33,9 +33,12 @@ import numpy as np
 from beamng_tech_env.core.array import to_cpu, use_device
 from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
+    ALLOWED_GEARS,
     BEV_N,
     LIDAR_MAX_DIST,
     MAX_GEAR,
+    STEERING_AXES,
+    pedals_from_action,
 )
 from beamng_tech_env.wrappers import BEAM_ANGLES, bev_to_beams
 
@@ -213,7 +216,8 @@ def _label(cv2, frame, text, x0, L):
 def _draw_steering(cv2, frame, steering, cx, cy, r, s):
     """A semi-circle steering gauge (the upper half of a circle) with an
     indicator needle sweeping -90 (left) .. +90 (right), 0 = straight ahead.
-    ``steering`` is the normalised action in [-1, 1]."""
+    ``steering`` is the normalised wheel position in [-1, 1] (the observed
+    steering channel, not the commanded action)."""
     lw = max(1, int(round(s)))
     # the gauge arc: cv2 angles 0 (right) .. 180 (left) = the upper half
     cv2.ellipse(frame, (cx, cy), (r, r), 0, 0, 180, (120, 120, 120), lw)
@@ -294,20 +298,29 @@ def _draw_panel(cv2, frame, p, traces, L):
         y += px(24)
 
     # actions: vertical bars (throttle / brake / parking brake, 0..1) and a
-    # semi-circle steering gauge, on the right of the text list (the traces
-    # fill the space below)
+    # semi-circle steering gauge showing the wheel position the car actually
+    # has, on the right of the text list (the traces fill the space below)
     a = p["action"]
     if a is not None:
-        a = np.clip(np.asarray(a, dtype=np.float64), -1.0, 1.0)
+        a = np.asarray(a, dtype=np.float64)
+        if a.size >= STEERING_AXES + 2 + len(ALLOWED_GEARS):
+            # the gear channel is the throttle, so the bars show the pedals that
+            # survive the exclusive-pedal rule instead of the raw action values
+            throttle, brake, parkingbrake = pedals_from_action(a)
+        else:
+            # an older recording: [steering, throttle/brake, parkingbrake, ...]
+            pedal = float(a[STEERING_AXES]) if a.size > STEERING_AXES else 0.0
+            throttle, brake = max(0.0, pedal), max(0.0, -pedal)
+            parkingbrake = max(0.0, float(a[STEERING_AXES + 1])) if a.size > STEERING_AXES + 1 else 0.0
         ax0 = x0 + px(132)  # right of the text list
         bar_top = px(24)
         bar_h = px(80)
         bar_w = px(24)
         bar_gap = px(8)
         bars = (
-            ("thr", max(0.0, float(a[1])), (0, 165, 255)),
-            ("brake", max(0.0, -float(a[1])), (0, 0, 255)),
-            ("pb", max(0.0, float(a[2])), (160, 32, 240)),
+            ("thr", throttle, (0, 165, 255)),
+            ("brake", brake, (0, 0, 255)),
+            ("pb", parkingbrake, (160, 32, 240)),
         )
         bx = ax0
         for label, value, color in bars:
@@ -323,7 +336,7 @@ def _draw_panel(cv2, frame, p, traces, L):
         r = px(45)
         cx = bx + px(12) + r
         cy = bar_top + bar_h
-        _draw_steering(cv2, frame, float(a[0]), cx, cy, r, s)
+        _draw_steering(cv2, frame, float(p["steering"]), cx, cy, r, s)
 
     # telemetry traces: fill the remaining space below the text list / actions
     # (the text list's last line, NEXT, has its baseline at px(312), so the
@@ -438,6 +451,7 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
         "gear": _scalar(obs.get("gear")),
         "shifting": _scalar(obs.get("is_shifting")),
         "ffb": _scalar(obs.get("ffb")),
+        "steering": _scalar(obs.get("steering")),
         "reward": float(reward),
         "action": (np.asarray(action, dtype=np.float32).copy()
                    if action is not None else None),
@@ -470,9 +484,10 @@ class DebugWindow:
         """Queue one frame for the display thread (non-blocking, drop-oldest).
 
         obs: the env's Dict observation (missing channels show as 0).
-        action: the 4-axis action [steering, throttle/brake, parking brake,
-        gear] (optional; shown as vertical throttle/brake/park-brake bars and
-        a semi-circle steering gauge).
+        action: the action vector [the two steering axes (left, right), brake,
+        parking brake, one value per allowed gear - the gear value is also the
+        throttle] (optional; shown as vertical throttle/brake/park-brake bars,
+        while the steering gauge shows the wheel position from the observation).
         bev: the (road-corrected) LiDAR BEV image when the observation
         carries none (e.g. the obs went through BeamsWrapper).
         outlines: the road surface edge outlines that alter the BEV, as

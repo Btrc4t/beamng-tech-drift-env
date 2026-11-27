@@ -14,28 +14,39 @@ physics tick) and how a vehicle is obtained (drive spawns one; replay attaches
 to the vehicle a replay spawns).
 """
 import math
+import random
 from collections import deque
 
 import gymnasium as gym
 import numpy as np
-from gymnasium import spaces
 from beamngpy.logging import BNGDisconnectedError, BNGError, BNGValueError
+from gymnasium import spaces
 
 from beamng_tech_env.core.constants import (
     ALLOWED_GEARS,
     BEV_N,
     CHECKPOINT_DAMAGE,
-    DEFAULT_STEERING_WHEEL_LOCK,
     DAMAGE_LIMIT,
+    DEFAULT_STEERING_WHEEL_LOCK,
+    DISTANCE_REWARD_MAX_KMH,
+    FIRST_SETUP_TIMEOUT,
     FPS,
     FPS_FACTOR,
+    IDLE_SPAWN_CHANGE_CHANCE,
     MAX_GAME_FDS,
     PROGRESS_WINDOW_SECONDS,
     RESET_TIMEOUT,
+    REWARD_MIN_PER_STEP,
+    REWARD_WINDOW_SECONDS,
     SETUP_TIMEOUT,
     SPAWN_DAMAGE_STEPS,
+    SPAWN_GRACE_STEPS,
+    STEERING_AXES,
     TCOM_PORT,
+    TICK_DT,
     gear_to_action,
+    steering_action_from_position,
+    wheel_position_deg,
 )
 from beamng_tech_env.core.game import GameDriver, _dbg
 from beamng_tech_env.core.obs import neutral_obs
@@ -44,19 +55,29 @@ from beamng_tech_env.core.rig import VehicleRig
 
 
 def make_action_space():
-    """The drive action space: [steering, throttle/brake, parkingbrake, gears].
+    """The drive action space: [steering, brake, parkingbrake, gears].
 
-    The gears are one [0, 1] value per allowed gear (reverse, 1st-4th); the
-    gear with the max value is selected, and none above 0.5 means neutral (see
-    constants.action_to_gear). Throttle and parkingbrake are exclusive: the
-    env applies only the larger of the two. Shared by the live env and the
-    remote client (envs/remote.py) so the two always agree on the action
+    Steering is one [0, 1] value per direction (see
+    constants.steering_position_from_action): the larger axis sets the direction
+    and the difference between the two sets how far, so equal values leave the
+    wheel centred. The gears are one [0, 1] value per allowed gear (reverse,
+    1st-4th); the gear with the max value is selected, and none reaching 0.5
+    means neutral (see constants.action_to_gear). That same gear value is the
+    throttle: there is no separate throttle pedal, the gear the agent picks also
+    says how much to accelerate by (see constants.pedals_from_action), so a gear
+    can never be engaged with the throttle shut. The brake and the parking brake
+    are their own pedals, and the env applies only the pedal that wins: the
+    gear's throttle only gets through if it beats the brake, and the parking
+    brake only if the throttle does not overpower it. Shared by the live env and
+    the remote client (envs/remote.py) so the two always agree on the action
     layout.
     """
     n_gears = len(ALLOWED_GEARS)
-    low = np.concatenate([np.array([-1.0, -1.0, -1.0]),
+    low = np.concatenate([np.zeros(STEERING_AXES, dtype=np.float32),
+                          np.zeros(2, dtype=np.float32),
                           np.zeros(n_gears, dtype=np.float32)])
-    high = np.concatenate([np.array([1.0, 1.0, 1.0]),
+    high = np.concatenate([np.ones(STEERING_AXES, dtype=np.float32),
+                           np.ones(2, dtype=np.float32),
                            np.ones(n_gears, dtype=np.float32)])
     return spaces.Box(low=low, high=high, dtype=np.float32)
 
@@ -77,6 +98,7 @@ def make_observation_space():
         "is_shifting": spaces.Box(low=0.0,             high=1.0,            shape=(1,),           dtype=np.float32),
         "gear":        spaces.Box(low=0.0,             high=1.0,            shape=(1,),           dtype=np.float32),
         "ffb":         spaces.Box(low=-1.0,            high=1.0,            shape=(1,),           dtype=np.float32),
+        "steering":    spaces.Box(low=-1.0,            high=1.0,            shape=(1,),           dtype=np.float32),
         "bev":         spaces.Box(low=0,               high=255,            shape=(1, BEV_N, BEV_N), dtype=np.uint8),
     })
 
@@ -85,13 +107,15 @@ class BeamNGBaseEnv(gym.Env):
     metadata = {"render_modes": ["human"], "render_fps": FPS * FPS_FACTOR}
 
     def __init__(self, render_mode=None, human_mode=False, ai_mode=False,
-                 host="localhost", tcom_port=TCOM_PORT, launch=True):
+                 host="localhost", tcom_port=TCOM_PORT, launch=True,
+                 distance_cap_kmh=None, idle_spawn_chance=None):
         self.human_mode = human_mode
         # AI (synthetic) mode: the game's built-in AI drives the car instead
         # of a human or an agent (see the drive env's _setup_ai_mode)
         self.ai_mode = ai_mode
-        # steering wheel lock (deg) of the current car, used to normalise the
-        # wheel angle (electrics.steering) into the [-1, 1] action space
+        # steering wheel lock (deg) of the current car, used to turn a wheel
+        # angle (electrics.steering) into the normalised value tcom Control
+        # expects; the rig reads it from the game when it attaches
         self._steering_wheel_lock = DEFAULT_STEERING_WHEEL_LOCK
         # the reusable building blocks: the game driver and the vehicle rig
         self.driver = GameDriver(host=host, tcom_port=tcom_port, launch=launch)

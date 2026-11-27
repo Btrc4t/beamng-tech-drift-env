@@ -252,6 +252,9 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         self._show_route_in_game()
 
         self.rig.attach(self.ego, self.beamng, self.human_mode)
+        # the rig read this car's wheel lock when it attached; the steering
+        # axes and the human-action reader are both relative to it
+        self._steering_wheel_lock = self.rig.steering_wheel_lock
         _dbg("reset: sensors set up")
 
         # Human and AI mode let the game run freely (not paused): the FFB
@@ -583,22 +586,15 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         self._resume_pose = (tuple(pos), tuple(self.ego.state["rotation"]))
 
     def _setup_human_mode(self):
-        """Human mode: read the wheel lock and hand the car to the driver.
+        """Human mode: hand the car to the driver.
 
         No tcom Control is sent during the episode, so the game's own input
-        (wheel/pedals/keyboard) drives the car. We read the steering wheel
-        lock to normalise the wheel angle, then zero all inputs (including
-        releasing the parking brake a fresh spawn engages) so the car is
-        drivable the moment the driver takes over.
+        (wheel/pedals/keyboard) drives the car. The rig read this car's steering
+        wheel lock when it attached; the recorded steering axes are normalised
+        by it. We zero all inputs (including releasing the parking brake a fresh
+        spawn engages) so the car is drivable the moment the driver takes over.
         """
-        lock = self.ego.queue_lua_command(
-            "return v.data.input.steeringWheelLock", response=True)
-        try:
-            self._steering_wheel_lock = float(lock)
-        except (TypeError, ValueError):
-            self._steering_wheel_lock = DEFAULT_STEERING_WHEEL_LOCK
-            _dbg(f"reset: could not read steering wheel lock ({lock!r}); "
-                 f"using default {DEFAULT_STEERING_WHEEL_LOCK}")
+        self._steering_wheel_lock = self.rig.steering_wheel_lock
         # hand the car over in neutral: tcom vehicles spawn in neutral, and
         # the driver shifts for themselves
         r = self.ego._send(dict(type="Control", steering=0.0, throttle=0.0,
@@ -817,29 +813,29 @@ class BeamNGTechEnv(BeamNGBaseEnv):
     def step(self, action):
         t_step = time.perf_counter()
         action = np.asarray(action, dtype=np.float32)
-        steering, combined, parkingbrake = (float(value) for value in action[:3])
-        brake = 0.0
-        throttle = 0.0
-        if combined > 0.0:
-            throttle = combined
-        else:
-            brake = -combined
-        # Throttle and parking brake are exclusive: only the larger of the two
-        # contradicting actions is applied. Simple max on the raw throttle
-        # (not abs): a negative combined means braking, which does not
-        # contradict the parking brake.
-        if throttle >= parkingbrake:
-            parkingbrake = 0.0
-        else:
-            throttle = 0.0
+        # steering is one [0, 1] value per direction (see
+        # constants.steering_position_from_action): the larger axis sets the
+        # direction and the difference between the two sets how far, so an equal
+        # pair leaves the wheel centred. The resulting angle is sent to the game
+        # normalised by the car's steering wheel lock, the convention tcom
+        # Control uses.
+        lock = self._steering_wheel_lock or DEFAULT_STEERING_WHEEL_LOCK
+        wheel_deg = steering_position_from_action(action[:STEERING_AXES], lock)
+        steering = wheel_deg / lock
+        # There is no throttle pedal: the gear channel carries the throttle (see
+        # constants.pedals_from_action), so the gear the agent asks for also says
+        # how much to accelerate by, and only the winning pedal of each
+        # contradicting pair is applied.
+        throttle, brake, parkingbrake = pedals_from_action(action)
         # Absolute gear: the gear vector is one [0, 1] value per allowed gear
-        # (reverse and 1st-4th); the max picks the gear, none above 0.5 means
-        # neutral; the game clamps the result to the car's range. The gears
-        # that are invalid at the current airspeed are masked out (see
-        # gear_mask) so the agent can't select them (e.g. reverse while
-        # moving forward, or 4th at low speed).
+        # (reverse and 1st-4th); the max picks the gear, none reaching 0.5 means
+        # neutral; the game clamps the result to the car's range. The gears that
+        # are invalid at the current airspeed are masked out (see gear_mask) so
+        # the agent can't select them (e.g. reverse while moving forward, or 4th
+        # at low speed). The throttle comes from the unmasked vector, so a masked
+        # gear request still revs the engine instead of silently stalling it.
         airspeed_kph = float(np.linalg.norm(self.ego.state["vel"]) * 3.6)
-        gear = action_to_gear(action[3:] * gear_mask(airspeed_kph))
+        gear = action_to_gear(action[STEERING_AXES + 2:] * gear_mask(airspeed_kph))
 
         if not self.free_driving and self._last_is_shifting:
             # The gearbox is mid-shift: the game's shift state machine needs a

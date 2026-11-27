@@ -10,7 +10,12 @@ import pytest
 from gymnasium.utils.env_checker import check_env
 
 import beamng_tech_env  # noqa: F401  (registers the env id)
-from beamng_tech_env.core.constants import BEV_N, ROUTE_SKIP_WAYPOINTS
+from beamng_tech_env.core.constants import (
+    BEV_N,
+    ROUTE_SKIP_WAYPOINTS,
+    STEERING_AXES,
+    gear_to_action,
+)
 
 pytestmark = pytest.mark.game
 
@@ -136,3 +141,42 @@ def test_human_resume_pose(human_env):
     assert np.linalg.norm(start - np.asarray(saved_pos, float)) <= \
         ROUTE_SKIP_WAYPOINTS * 10.0 + 10.0, \
         f"resumed at {start}, expected near {saved_pos}"
+
+
+def test_steering_observation_matches_the_command(env):
+    """The steering position the env commands and the wheel it observes agree.
+
+    Steering is an absolute wheel position, so the angle the steering axes net
+    to and the observed wheel have to share a sign convention. The game stores the
+    wheel angle in the electrics sensor negated relative to the steering input
+    it applies, and the env flips it back (see constants.wheel_position_deg);
+    without the flip the gauge and the observation read the mirror of what the
+    car is actually doing.
+
+    The partial commands matter as much as the full ones: the game's own virtual
+    steering wheel reads the steering input as a torque on a simulated wheel,
+    which winds the wheel up to full lock whatever ratio is sent, so a wheel that
+    only ever reaches full lock still passes the full-lock case.
+    """
+    for axis, ratio in ((1, 1.0), (0, 0.3), (1, 0.3), (0, 1.0)):
+        env.reset(seed=0)
+        lock = env.unwrapped._steering_wheel_lock
+        expected = lock * ratio * (-1 if axis == 0 else 1)
+        action = np.zeros(env.action_space.shape, dtype=np.float32)
+        action[axis] = ratio
+        action[STEERING_AXES + 2:] = gear_to_action(1, 0.4)  # 1st gear, a little throttle
+        obs = None
+        for _ in range(20):
+            obs, _, terminated, truncated, _ = env.step(action)
+            if terminated or truncated:
+                break
+        assert obs is not None
+        observed = float(obs["steering"][0]) * lock
+        assert observed * expected > 0, (
+            f"steering axis {axis} commands {expected:+.0f} deg but the wheel reads "
+            f"{observed:+.0f} deg")
+        # the wheel hydro takes a few ticks to settle and the steering flexes a
+        # little, so only the side and the rough magnitude are checked
+        assert abs(observed - expected) < 0.3 * lock, (
+            f"steering commands {expected:+.0f} deg but the wheel sits at "
+            f"{observed:+.0f} deg")
