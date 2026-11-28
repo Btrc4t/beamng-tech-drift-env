@@ -7,9 +7,9 @@ running one. Given a ``beamngpy.Vehicle`` handle it attaches the electrics,
 damage and LiDAR sensors, polls them (blocking or pipelined), derives the IMU
 from State snapshots, and builds the shared observation dict.
 """
-import numpy as _numpy
 from contextlib import nullcontext
 
+import numpy as _numpy
 from beamngpy.sensors import Damage, Electrics, Lidar
 
 from beamng_tech_env.core.array import (
@@ -157,7 +157,9 @@ class VehicleRig:
         self._on_road_value = None
         self._nearby_step = None
         self._nearby_value = None
-        # per-step cache (keyed on the State's time, see _state_time): the BEV
+        self._road_step = None
+        self._road_value = None
+        # per-step cache (keyed on the State time and pose, see _step_key): the BEV
         # grid rotation (deg) this step, shared by the LiDAR BEV, the road grid
         # and the route geometry, and the damage the car took this step (the
         # travel-direction freeze needs it, see _bev_rotation_angle).
@@ -303,13 +305,15 @@ class VehicleRig:
         self._imu_angvel = np.zeros(3, dtype=np.float32)
         self._last_bev = None
         self._navigraph = None
-        # clear the per-step caches (keyed on the State time): a stale key
+        # clear the per-step caches (keyed on the State time and pose): a stale key
         # would otherwise survive the reset and, if the sim time happened not
         # to advance across it, serve a one-step stale value
         self._on_road_step = None
         self._on_road_value = None
         self._nearby_step = None
         self._nearby_value = None
+        self._road_step = None
+        self._road_value = None
         self._bev_rot_step = None
         self._bev_rot_angle = 0.0
         self._damage_step = None
@@ -515,11 +519,11 @@ class VehicleRig:
         cumulative total minus the total of the previous step (0.0 when the
         sensor is unavailable or the car took no hit).
 
-        Cached per step (keyed on the State time, like the on-road cache) so
+        Cached per step (keyed on the State time and pose, like the on-road cache) so
         the several grid queries of one step agree instead of reading the same
         hit as 0 the second time.
         """
-        key = self._state_time()
+        key = self._step_key()
         if key is not None and self._damage_step == key:
             return self._damage_delta_value
         total = self._damage_total
@@ -546,11 +550,11 @@ class VehicleRig:
         of the last good rotation keeps the observation stable while the car
         recovers.
 
-        Cached per step (keyed on the State time, like the on-road cache) so
+        Cached per step (keyed on the State time and pose, like the on-road cache) so
         the LiDAR BEV, the road grid and the route geometry share one rotation.
         ``drift`` (a drift_from_state reading) may be passed by a caller that
         already has one."""
-        key = self._state_time()
+        key = self._step_key()
         if key is not None and self._bev_rot_step == key:
             return self._bev_rot_angle
         angle = self._bev_rot_angle
@@ -941,20 +945,29 @@ class VehicleRig:
         except Exception:
             return None
 
-    def _state_time(self):
-        """The State sensor's sim time (float), the per-step cache key: the
-        State snapshot is refreshed once per step (before get_obs), so every
-        call within one step sees the same time and the same pose. A CPU
-        scalar, no GPU sync. None when the vehicle / read is unavailable."""
-        try:
-            return float(self.vehicle.state["time"])
-        except (AttributeError, KeyError, TypeError, ValueError):
-            return None
+    def _step_key(self):
+        """The per-step cache key: the State sensor's sim time and pose.
 
+        The State snapshot is refreshed once per step (before get_obs), so every
+        call within one step sees the same key and the same pose. The time alone
+        is not enough: playing a replay sources the pose from the ``.rpl`` while
+        the replayed vehicle's State time stays frozen at the moment playback
+        attached, so a time-only key would freeze every per-step cache (the BEV's
+        travel-direction rotation, the on-road determination, the nearby
+        segments) at the spawn step for the whole episode. A CPU tuple, no GPU
+        sync. None when the vehicle / read is unavailable."""
+        try:
+            state = self.vehicle.state
+            pos = state.get("pos")
+            if pos is None:
+                return float(state["time"]), None
+            return (float(state["time"]), (float(pos[0]), float(pos[1]), float(pos[2])))
+        except (AttributeError, KeyError, TypeError, ValueError, IndexError):
+            return None
     def _set_on_road(self, value):
         """Store the on-road determination for the current step (see
         _on_road_cached)."""
-        self._on_road_step = self._state_time()
+        self._on_road_step = self._step_key()
         self._on_road_value = value
 
     def _on_road_cached(self):
@@ -963,11 +976,11 @@ class VehicleRig:
         otherwise re-run the same strict navigraph check - a GPU sync).
 
         on_road (the env's per-step call, which runs before get_obs) stores
-        its result here; a stale key (a different State time - e.g. a call
+        its result here; a stale key (a different time or pose - e.g. a call
         before the first poll, or after a reset) recomputes, so the result is
         never older than the pose. None when the vehicle / navigraph is
         unavailable (treated as off-road by the callers)."""
-        key = self._state_time()
+        key = self._step_key()
         if key is not None and self._on_road_step == key:
             return self._on_road_value
         value = None
@@ -990,7 +1003,7 @@ class VehicleRig:
         by _on_road_cached / _remove_road_surface (each would otherwise re-run
         the same query - a GPU sync). None when the vehicle / navigraph is
         unavailable (the callers then compute it themselves)."""
-        key = self._state_time()
+        key = self._step_key()
         if key is not None and self._nearby_step == key:
             return self._nearby_value
         value = None
