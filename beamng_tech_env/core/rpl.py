@@ -76,9 +76,15 @@ def quat_to_axes(q):
     x, y, z, w = q
     n = (x * x + y * y + z * z + w * w) ** 0.5
     x, y, z, w = x / n, y / n, z / n, w / n
-    r00 = 1 - 2 * (y * y + z * z); r01 = 2 * (x * y - z * w); r02 = 2 * (x * z + y * w)
-    r10 = 2 * (x * y + z * w); r11 = 1 - 2 * (x * x + z * z); r12 = 2 * (y * z - x * w)
-    r20 = 2 * (x * z - y * w); r21 = 2 * (y * z + x * w); r22 = 1 - 2 * (x * x + y * y)
+    r00 = 1 - 2 * (y * y + z * z)
+    r01 = 2 * (x * y - z * w)
+    r02 = 2 * (x * z + y * w)
+    r10 = 2 * (x * y + z * w)
+    r11 = 1 - 2 * (x * x + z * z)
+    r12 = 2 * (y * z - x * w)
+    r20 = 2 * (x * z - y * w)
+    r21 = 2 * (y * z + x * w)
+    r22 = 1 - 2 * (x * x + y * y)
     forward = np.array([-r10, -r11, -r12])
     left = np.array([r00, r01, r02])
     up = np.array([r20, r21, r22])
@@ -101,9 +107,9 @@ def _quat_from_dir_up(direction, up):
     d /= np.linalg.norm(d)
     u = np.asarray(up, float)
     u /= np.linalg.norm(u)
-    l = np.cross(u, d)
-    l /= np.linalg.norm(l)
-    R = np.stack([l, -d, u], axis=0)  # rows [left, back, up]
+    left = np.cross(u, d)
+    left /= np.linalg.norm(left)
+    R = np.stack([left, -d, u], axis=0)  # rows [left, back, up]
     m00, m01, m02 = R[0, 0], R[0, 1], R[0, 2]
     m10, m11, m12 = R[1, 0], R[1, 1], R[1, 2]
     m20, m21, m22 = R[2, 0], R[2, 1], R[2, 2]
@@ -202,9 +208,9 @@ class RplTrajectory:
     def state_at(self, secs):
         """A State-sensor-shaped dict (pos/vel/dir/up/time) at ``secs``."""
         i = self._idx(secs)
-        f, l, u = quat_to_axes(self.quat[i])
+        forward, left, up = quat_to_axes(self.quat[i])
         return {"pos": self.pos[i].copy(), "vel": self.vel[i].copy(),
-                "dir": f, "up": u, "time": float(self.t[i])}
+                "dir": forward, "up": up, "time": float(self.t[i])}
 
     def electrics_at(self, secs):
         """The electrics dict at ``secs`` (may be None if not recorded)."""

@@ -24,14 +24,21 @@ from beamngpy.logging import BNGDisconnectedError, BNGError, BNGValueError
 from beamngpy.sensors import Electrics
 
 from beamng_tech_env.core.constants import (
+    DEFAULT_LEVEL,
     RESET_TIMEOUT,
-    SETUP_TIMEOUT,
+    ROUTE_DIVERGENCE_MAX,
     STEP_TIMEOUT,
     TICK_DT,
 )
 from beamng_tech_env.core.game import _dbg
 from beamng_tech_env.core.obs import reset_is_eval
 from beamng_tech_env.core.replay import ReplayController
+from beamng_tech_env.core.roads import (
+    RECORDING_DIR_MULT,
+    get_navigraph,
+    plan_route_game,
+    recording_route,
+)
 from beamng_tech_env.core.rpl import RplTrajectory, game_save_dir
 from beamng_tech_env.envs.base import BeamNGBaseEnv
 
@@ -39,8 +46,10 @@ from beamng_tech_env.envs.base import BeamNGBaseEnv
 class BeamNGReplayEnv(BeamNGBaseEnv):
     """Gymnasium env that plays a .rpl and regenerates data from its vehicle."""
 
-    def __init__(self, render_mode=None, replay_path=None, level="west_coast_usa"):
-        super().__init__(render_mode=render_mode, human_mode=False)
+    def __init__(self, render_mode=None, replay_path=None, level=DEFAULT_LEVEL,
+                 distance_cap_kmh=None):
+        super().__init__(render_mode=render_mode, human_mode=False,
+                        distance_cap_kmh=distance_cap_kmh)
         # game-relative path of the .rpl to play by default (e.g.
         # "replays/drift_....rpl"); reset() can override it per-episode with
         # options={"replay": path}
@@ -134,30 +143,94 @@ class BeamNGReplayEnv(BeamNGBaseEnv):
 
         if not self.replay.play(self._active_replay, autoplay=True):
             raise BNGError(f"replay failed to start: {self._active_replay!r}")
-        _dbg(f"reset: replay playing ({self._active_replay})")
+        # Hold the stream while setup runs. Otherwise the seconds spent finding
+        # the replayed vehicle, building the route, and attaching the rig eat
+        # replay time before the first step, shortening the episode.
+        self.replay.pause(True)
+        _dbg(f"reset: replay loaded ({self._active_replay})")
 
         self.ego = self._find_driving_vehicle()
         _dbg(f"reset: attached to vehicle {self.ego.vid!r}")
         self.rig.attach(self.ego, self.beamng, human_mode=False)
+        # the steering axes and the steering channel are relative to the
+        # replayed car's wheel lock, which the rig read when it attached
+        self._steering_wheel_lock = self.rig.steering_wheel_lock
+        # the route the replay was driven on, planned by the game (see
+        # _set_route)
+        self._set_route()
         _dbg("reset: sensors set up")
 
         self.rig.poll_sensors()
-        # correct the (stale) reset observation from the .rpl too
+        # let the replayed car settle before releasing the stream back to the
+        # step pacing
+        time.sleep(0.5)
+        self.replay.pause(False)
+        self.replay.reset_pacing()
         self._last_replay_pos = self.replay.position_seconds()
+        # Warm the first step's sensor/observation path once at a slow rate.
+        # Its one-off cost is large enough to eat a tenth of the replay if left
+        # at 1x; doing it before the first recorded step keeps the episode on
+        # the replay grid.
+        self.replay.set_speed(0.1)
+        playing, start_pos = self.replay.pace_to(self._last_replay_pos + TICK_DT)
+        if playing:
+            self.rig.poll_sensors()
+            self._apply_rpl_state(start_pos)
+            self.rig.get_obs()
+            self._last_replay_pos = self.replay.position_seconds()
         self._apply_rpl_state(self._last_replay_pos)
         self.key = self._active_replay
-        time.sleep(0.5)
+
+    def _set_route(self):
+        """Give the replay the route its driving followed.
+
+        A ``.rpl`` stores the pose and the electrics only, so the route is not
+        in it. It is built the way the game builds one: a leg planned from the
+        replay's first pose to its last, joined with further legs wherever the
+        leg and the driving part company by more than ROUTE_DIVERGENCE_MAX m -
+        in either direction (see core.roads.recording_route). The pathfinding is
+        the game's graph search, without the navigation's one-way direction
+        penalty, so a recording that drove against a road's graph direction still
+        gets the road it took. If no chain of planned legs stays that close to
+        the driving, the replay has no route: the route channels
+        (next/attack/turns) and the route-based part of the reward then read
+        neutral, rather than describing a route the car did not follow.
+        """
+        route = None
+        if self._rpl is not None and len(self._rpl) > 1:
+            try:
+                nav = get_navigraph(self.beamng, key=self.level)
+                route = recording_route(
+                    lambda a, b: plan_route_game(self.beamng, nav, a, b,
+                                               dir_mult=RECORDING_DIR_MULT),
+                    self._rpl.pos)
+                if route is None:
+                    _dbg("reset: no planned route matches the replay within "
+                         f"{ROUTE_DIVERGENCE_MAX:.0f} m; playing it route-less")
+                else:
+                    _dbg(f"reset: replay route built ({route.length:.0f} m)")
+            except Exception as exc:
+                _dbg(f"reset: replay route planning failed: {exc}")
+        self.rig.set_route(route)
 
     def _apply_rpl_state(self, secs):
         """Override the (stale) State sensor and electrics with the .rpl's
         recorded values at playback time ``secs``, so the observation (drift,
-        IMU, BEV, rpm, gear, ...) is built from the true pose/telemetry."""
+        IMU, BEV, rpm, gear, ...) is built from the true pose/telemetry.
+
+        The recorded time goes in too: the replayed vehicle's own State time
+        stays frozen at the moment playback attached, and the rig's per-step
+        caches (the BEV's travel-direction rotation, the on-road determination,
+        the nearby road segments - see rig.VehicleRig._step_key) are keyed on it.
+        Without it every one of them keeps the spawn step's value for the whole
+        episode, so the BEV grid never follows the drift."""
         st = self.ego.sensors["state"]
         rpl = self._rpl.state_at(secs)
         st["pos"] = rpl["pos"]
         st["vel"] = rpl["vel"]
         st["dir"] = rpl["dir"]
         st["up"] = rpl["up"]
+        st["time"] = rpl["time"]
         e = self._rpl.electrics_at(secs)
         if e:
             cur = self.ego.sensors["electrics"]
