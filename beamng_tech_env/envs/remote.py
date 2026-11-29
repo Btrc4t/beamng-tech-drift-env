@@ -81,10 +81,13 @@ class RemoteGameServer:
     on this host, fed by every reset/step.
     """
 
-    def __init__(self, zmq_port=ZMQ_PORT, host="localhost", debug_window=False):
+    def __init__(self, zmq_port=ZMQ_PORT, host="localhost", debug_window=False,
+                 distance_cap_kmh=None, idle_spawn_chance=None):
         # the tcom port is internal to the game's host: it is always the
         # ZeroMQ port + 1, so the caller only ever specifies the ZeroMQ port
-        self.env = BeamNGTechEnv(host=host, tcom_port=zmq_port + 1, launch=True)
+        self.env = BeamNGTechEnv(host=host, tcom_port=zmq_port + 1,
+                                 launch=True, distance_cap_kmh=distance_cap_kmh,
+                                 idle_spawn_chance=idle_spawn_chance)
         # the route channels (next/attack/turns) are computed on this host
         # (the client has no rig) and cross the network with the observation;
         # a client wrapped with the same wrapper passes them through
