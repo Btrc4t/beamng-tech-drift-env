@@ -10,6 +10,8 @@ The controller only needs an object exposing ``queue_lua_command`` (a
 """
 import time
 
+from beamng_tech_env.core.constants import TICK_DT
+
 
 class ReplayController:
     """Play back ``.rpl`` files and expose the playback state.
@@ -22,6 +24,12 @@ class ReplayController:
 
     def __init__(self, beamng):
         self._beamng = beamng
+        # the stream playback speed the pacing has settled on (1 = real time)
+        self._speed = 1.0
+        # the wall-clock start of the previous paced step, used to scale the
+        # stream so a step consumes one dataset tick
+        self._last_step_start = None
+        self._pace_pos = None
 
     def _lua(self, chunk):
         return self._beamng.queue_lua_command(chunk, response=True)
@@ -104,40 +112,82 @@ class ReplayController:
         """Pause or resume the playback."""
         self._lua(f"core_replay.pause({str(bool(paused)).lower()})")
 
-    def seek(self, seconds):
-        """Seek the playback to an absolute position (seconds).
+    def set_speed(self, speed):
+        """Set the replay playback speed (1 = real time, < 1 = slow motion)."""
+        self._speed = float(speed)
+        self._lua(f"core_replay.setSpeed({self._speed})")
+        return self._speed
 
-        ``core_replay.jumpTime`` takes a *relative* offset. The position read
-        and the jump happen in a single tcom round trip, so the delta is
-        computed from the position at the moment of the jump and the seek lands
-        exactly on ``seconds`` (at the moment of execution). Reading the
-        position in a separate round trip first would let the 1x playback
-        advance ~25 ms between the read and the jump, overshooting the target.
+    def speed(self):
+        """The playback speed the pacing is currently using."""
+        return self._speed
 
-        Used by the replay environment to re-anchor the playback after a step:
-        the sim runs freely at 1x, so the position drifts ahead during the
-        (variable) per-step processing; seeking back to the step's anchor keeps
-        each step consuming exactly one dataset tick of replay time.
+    def reset_pacing(self):
+        """Forget the learned rate: call before a new replay starts."""
+        self._last_step_start = None
+        self._speed = 1.0
+        self._pace_pos = None
+
+    def pace_to(self, target, tick=TICK_DT):
+        """Start one step without rewinding the playback.
+
+        Returns ``(playing, position_seconds)``: whether the replay is still in
+        playback and the position the engine reports at the start of this step.
+
+        The rate is corrected with the stream's *speed*, never with a jump:
+        ``core_replay.jumpTime`` on a running stream makes the engine re-sync
+        its frame buffer, so the position snaps past the requested one and back
+        again on every call. Stepping with it every tick makes the replay
+        flicker a few hundred milliseconds back and forth - the car and camera
+        vibrate, as if the replay were playing twice a split second apart.
+
+        The speed is set from the wall time of the previous step so the current
+        one consumes roughly ``tick`` of replay time. Small undershoots are
+        picked up by the next feedback step rather than rewinding the stream.
         """
-        self._lua(f"core_replay.jumpTime({seconds} - core_replay.getPositionSeconds())")
+        now = time.monotonic()
+        if self._last_step_start is not None:
+            elapsed = now - self._last_step_start
+            if elapsed > 1e-4:
+                wanted = min(max(tick / elapsed, 0.01), 8.0)
+                if abs(wanted - self._speed) > 0.01:
+                    self.set_speed(wanted)
+        self._last_step_start = now
 
-    def seek_and_check(self, target):
-        """Seek the playback to ``target`` and report whether it is in playback.
+        pos, state, paused = self.status()
+        if state != "playback":
+            return False, pos
+        if paused:
+            self.pause(False)
+            pos, state, paused = self.status()
+            if state != "playback":
+                return False, pos
 
-        Returns True if the replay is in playback (and the seek was performed),
-        False if it has ended (state left 'playback'). The state check and the
-        seek happen in a single tcom round trip, so the seek lands exactly on
-        ``target`` (at the moment of execution) and the check costs no extra
-        round trip. Used by the replay environment's seek-forward pacing: each
-        step seeks to ``anchor + TICK_DT``, consuming exactly one dataset tick
-        of replay time regardless of the (variable) per-step processing time or
-        the round-trip latency.
+        self._pace_pos = pos
+        return True, pos
+
+    def wait_to(self, target):
+        """Wait for a running stream to reach ``target`` without rewinding.
+
+        Returns ``(playing, position_seconds)``. This is the closing half of
+        the step pacing: after the step's processing has advanced the stream,
+        it tops the position up to the tick target if the speed estimate
+        undershot.
         """
-        res = self._lua(
-            "local state = core_replay.getState()\n"
-            "if state == 'playback' then\n"
-            f"  core_replay.jumpTime({target} - core_replay.getPositionSeconds())\n"
-            "end\n"
-            "return state"
-        )
-        return res == "playback"
+        pos, state, paused = self.status()
+        if state != "playback":
+            return False, pos
+        if paused:
+            self.pause(False)
+            pos, state, paused = self.status()
+            if state != "playback":
+                return False, pos
+
+        while pos < target:
+            time.sleep(min(target - pos, 0.02))
+            pos, state, paused = self.status()
+            if state != "playback":
+                return False, pos
+
+        self._pace_pos = pos
+        return True, pos

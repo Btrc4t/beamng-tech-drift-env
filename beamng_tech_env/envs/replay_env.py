@@ -12,11 +12,17 @@ Differences from the drive env (all the shared logic lives in
 
 - No ego spawn: it attaches to the vehicle the replay creates.
 - Real-time pacing (``GameDriver.set_realtime``) so the physics is not faster
-  than real time, and it paces each step to the physics tick.
+  than real time, and the replay stream's playback speed is tuned from the wall
+  time of each step so a step advances the replay by one physics tick.
 - The applied action is read back from the electrics sensor (the recorded
   driving), like human mode.
+- The route is generated from the replay itself: the game plans legs between the
+  replay's poses until every one of them matches the driving (see _set_route), so
+  the route channels and the route part of the reward are real ones.
 - The episode truncates when the replay ends (``core_replay`` leaves playback,
-  which is also when the game pauses).
+  which is also when the game pauses), or as soon as the recorded poses leave
+  the planned route (no perpendicular through the pose meets it, see
+  ``Route.progress_on_route`): the rest of the replay is not driving that route.
 """
 import time
 
@@ -270,31 +276,29 @@ class BeamNGReplayEnv(BeamNGBaseEnv):
 
     # -- step ---------------------------------------------------------------
     def _step_tick(self):
-        """Seek the playback forward by one dataset tick and check if it plays.
-        Returns ``(playing, target)``: True and the target position if the
-        replay is still in playback (and the seek was performed), False and the
-        target if it has ended.
+        """Start one replay tick and check if it still plays.
+        Returns ``(playing, secs)``: True and the playback position at the start
+        of the step if the replay is still in playback, False and that position
+        if it has ended.
 
-        The seek-forward pacing consumes exactly one tick (TICK_DT) of replay
-        time per step, regardless of the (variable) per-step processing time or
-        the round-trip latency. Waiting for the playback position to advance
-        naturally (the old approach) overshoots the one-tick target because the
-        tcom round trips that poll it advance the 1x playback, and the poll
-        period (~31 ms) does not divide the 50 ms tick evenly. Seeking to an
-        absolute target (``anchor + TICK_DT``) in a single round trip avoids the
-        overshoot: the seek lands exactly on the target (at the moment of
-        execution), so each step consumes exactly one .rpl tick and a
-        regenerated episode always spans the full .rpl length.
+        ``replay.pace_to`` keeps the episode on the tick grid by scaling the
+        stream's playback speed from the wall time of the previous step: a slow
+        machine runs the replay slightly slower, a fast one runs it closer to
+        real time. The step's own processing is what consumes the tick, so the
+        pose and the live LiDAR read in the same step stay aligned.
 
-        The state check and the seek happen in a single tcom round trip
-        (``replay.seek_and_check``), so the check costs no extra round trip.
+        Rewinding with ``core_replay.jumpTime`` would hit the grid exactly, but
+        on a running stream a jump makes the engine re-sync its frame buffer and
+        the position snaps past the target and back - the replay flickering back
+        and forth a few hundred milliseconds is the vibration that pacing used
+        to cause.
         """
         target = self._last_replay_pos + TICK_DT
-        playing = self.replay.seek_and_check(target)
-        return playing, target
+        playing, pos = self.replay.pace_to(target)
+        # the pose time indexes the .rpl, so it must never step backwards
+        return playing, max(pos, self._last_replay_pos)
 
     def step(self, action):
-        t_step = time.perf_counter()
         # The action is ignored: the replay drives the car. The recorded action
         # is read back from the electrics sensor below so the regenerated data
         # has the same structure as the drive env.
@@ -307,9 +311,9 @@ class BeamNGReplayEnv(BeamNGBaseEnv):
         # with the .rpl's recorded pose + telemetry at the current playback
         # time so every downstream computation (reward, IMU, drift, BEV, obs)
         # uses the true values. The LiDAR and FFB are read live in get_obs.
-        # Poll the sensors once here; the poll's own ~25 ms of playback advance
-        # is irrelevant because the pacing is seek-based (each step seeks to an
-        # absolute target, so the position is re-anchored every step).
+        # Poll the sensors once here; the ~25 ms of playback the poll itself
+        # takes is picked up by the pacing, which scales the stream speed so a
+        # step consumes one tick however long the processing takes.
         self._last_replay_pos = secs
         self.rig.poll_sensors()
         self._apply_rpl_state(secs)
@@ -342,9 +346,6 @@ class BeamNGReplayEnv(BeamNGBaseEnv):
         info["applied_action"] = self._read_human_action()
         self._last_info = info
         self.driver.reset_hang_count()
-
-        # pace to real time (one 50 ms sim tick per 50 ms of wall clock)
-        time.sleep(max(0.0, TICK_DT - (time.perf_counter() - t_step)))
 
         return observation, reward, terminated, truncated, info
 
