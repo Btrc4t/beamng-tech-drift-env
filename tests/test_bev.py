@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 
 from beamng_tech_env.core.array import to_cpu
-
 from beamng_tech_env.core.constants import (
     BEV_MAX_HEIGHT,
     BEV_N,
