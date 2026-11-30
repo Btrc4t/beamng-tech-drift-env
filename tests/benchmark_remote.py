@@ -17,8 +17,8 @@ The server's tcom port is ``zmq_port + 1``, so the ZeroMQ port is chosen as
 ``TCOM_PORT - 1``: the hosted env reuses the game already running on
 ``TCOM_PORT`` (a second instance on the same user path fails to launch).
 
-Usage:
-    BNG_HOME=/path/to/BeamNG.tech venv/bin/python src/env/gymnasium/tests/benchmark_remote.py
+Usage (from the drift-ai repo root, with the uv environment):
+    BNG_HOME=/path/to/BeamNG.tech uv run src/env/gymnasium/tests/benchmark_remote.py
 """
 import os
 import sys
@@ -31,8 +31,15 @@ import numpy as np
 # the env package lives in the parent folder (this script sits in tests/)
 _GYM_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 sys.path.insert(0, _GYM_DIR)
+from benchmark_single import headline_fps
+
 from beamng_tech_env.core.array import to_cpu, use_device
-from beamng_tech_env.core.constants import DRIFT_CARS_6SPEED, TCOM_PORT
+from beamng_tech_env.core.constants import (
+    ALLOWED_GEARS,
+    DRIFT_CARS_6SPEED,
+    STEERING_AXES,
+    TCOM_PORT,
+)
 from beamng_tech_env.core.obs import neutral_obs
 from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
 from beamng_tech_env.envs.remote import (
@@ -41,7 +48,6 @@ from beamng_tech_env.envs.remote import (
     decode_value,
     encode_value,
 )
-from benchmark_single import headline_fps
 
 N_STEPS = 100
 ROUNDS = 2
@@ -68,7 +74,8 @@ def _sample_info():
     return {
         "reward_components": {"drift": 0.5, "dmg": -0.1},
         "game_fds": 300,
-        "applied_action": np.zeros(4, dtype=np.float32),
+        "applied_action": np.zeros(
+            STEERING_AXES + 2 + len(ALLOWED_GEARS), dtype=np.float32),
         "spawn": "waypoint_1",
     }
 
@@ -103,7 +110,7 @@ def pure_overhead(n_steps=200):
     thread.start()
     time.sleep(0.2)  # let the server bind
     client = RemoteBeamNGEnv(host="localhost", zmq_port=ECHO_PORT)
-    action = np.zeros(4, dtype=np.float32)
+    action = np.zeros(client.action_space.shape, dtype=np.float32)
     try:
         client.step(action)  # warm up (the zmq handshake)
         t0 = time.perf_counter()

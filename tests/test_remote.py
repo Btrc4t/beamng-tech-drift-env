@@ -9,6 +9,7 @@ import threading
 import numpy as np
 import pytest
 
+import beamng_tech_env  # noqa: F401  (registers the env id)
 from beamng_tech_env.core.constants import TCOM_PORT
 from beamng_tech_env.core.obs import neutral_obs
 from beamng_tech_env.envs.remote import (
@@ -17,8 +18,6 @@ from beamng_tech_env.envs.remote import (
     decode_value,
     encode_value,
 )
-
-import beamng_tech_env  # noqa: F401  (registers the env id)
 
 # The RemoteGameServer's env uses tcom_port = zmq_port + 1, so pick the zmq
 # port that puts the tcom port on the shared test game's port (the default

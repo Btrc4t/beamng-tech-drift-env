@@ -9,8 +9,6 @@ observation -> reward -> drift parity. The standalone tool
 import time
 
 import pytest
-
-from beamng_tech_env.core.constants import BEV_ROAD_LEVEL, DRIFT_CARS_6SPEED
 from benchmark_single import (
     attack_angle_cost,
     check_determinism,
@@ -20,6 +18,8 @@ from benchmark_single import (
     profile_obs,
     waypoint_cost,
 )
+
+from beamng_tech_env.core.constants import BEV_ROAD_LEVEL, DRIFT_CARS_6SPEED
 
 pytestmark = pytest.mark.game
 

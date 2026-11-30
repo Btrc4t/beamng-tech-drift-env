@@ -4,8 +4,8 @@ Measures headline FPS, a fine-grained phase breakdown of the pipelined
 step(), determinism (state["time"] advances exactly 50 ms per step), the
 LiDAR point count, and drift parity against the game's Lua telemetry.
 
-Usage:
-    BNG_HOME=/path/to/BeamNG.tech venv/bin/python src/env/gymnasium/tests/benchmark_single.py
+Usage (from the drift-ai repo root, with the uv environment):
+    BNG_HOME=/path/to/BeamNG.tech uv run src/env/gymnasium/tests/benchmark_single.py
 """
 import os
 import sys
@@ -16,14 +16,18 @@ import numpy as np
 # the env package lives in the parent folder (this script sits in tests/)
 _GYM_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 sys.path.insert(0, _GYM_DIR)
-from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
 from beamng_tech_env.core.constants import (
     BEV_N,
     BEV_ROAD_LEVEL,
+    DEFAULT_STEERING_WHEEL_LOCK,
     DRIFT_CARS_6SPEED,
+    STEERING_AXES,
     action_to_gear,
+    pedals_from_action,
+    steering_position_from_action,
 )
 from beamng_tech_env.core.obs import drift_from_state
+from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
 
 
 def _raw(env):
@@ -86,11 +90,10 @@ def phase_breakdown(env, n_steps=100):
     repolls = 0
     for _ in range(n_steps):
         action = np.asarray(env.action_space.sample(), dtype=np.float32)
-        steering, combined, parkingbrake = (float(v) for v in action[:3])
-        throttle = combined if combined > 0.0 else 0.0
-        brake = -combined if combined < 0.0 else 0.0
-        gear = action_to_gear(action[3:])
-        pb = 0.0 if parkingbrake < 0.0 else parkingbrake
+        steering = (steering_position_from_action(action[:STEERING_AXES])
+                    / DEFAULT_STEERING_WHEEL_LOCK)
+        throttle, brake, pb = pedals_from_action(action)
+        gear = action_to_gear(action[STEERING_AXES + 2:])
         t0 = time.perf_counter()
         r_control = env.ego._send(dict(
             type="Control", steering=steering, throttle=throttle,
