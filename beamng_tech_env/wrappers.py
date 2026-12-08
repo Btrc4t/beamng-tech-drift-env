@@ -44,7 +44,7 @@ Usage:
 import gymnasium as gym
 import numpy as _numpy
 
-from beamng_tech_env.core.array import np, to_cpu, to_gpu
+from beamng_tech_env.core.array import np, to_cpu
 from beamng_tech_env.core.constants import (
     BEAM_ANGLES,
     BEAM_FILL_GROWTH,
@@ -64,10 +64,13 @@ _CELL = 2.0 * LIDAR_MAX_DIST / BEV_N
 # road-level estimation: the median of the returns in this central band
 # (the road under and around the car); returns outside this value range are
 # walls/ceilings, not road
-_XG = -LIDAR_MAX_DIST + (np.arange(BEV_N) + 0.5) * _CELL
-_YG = LIDAR_MAX_DIST - (np.arange(BEV_N) + 0.5) * _CELL
-_X, _Y = np.meshgrid(_XG, _YG)
-_ROAD_CENTER = (np.abs(_X) < 4.0) & (np.abs(_Y) < 8.0)
+# the beam geometry is fixed once: the grid is 64x64 and the tables below are
+# the cells each ray crosses, every beam's wedge, and the range/angle of every
+# cell. They are plain numpy so the trace stays on the CPU (see _grid).
+_XG = -LIDAR_MAX_DIST + (_numpy.arange(BEV_N) + 0.5) * _CELL
+_YG = LIDAR_MAX_DIST - (_numpy.arange(BEV_N) + 0.5) * _CELL
+_X, _Y = _numpy.meshgrid(_XG, _YG)
+_ROAD_CENTER = (_numpy.abs(_X) < 4.0) & (_numpy.abs(_Y) < 8.0)
 _ROAD_LO, _ROAD_HI = 60, 220
 # a return this far (~15 cm) above the road level is an obstacle
 _ROAD_MARGIN = 19
@@ -81,15 +84,15 @@ def _beam_table():
     (obs.lidar_bev), so rays may start at the center.
     """
     half = 0.5 * _CELL
-    n = int(np.ceil(LIDAR_MAX_DIST / half))
-    radii = half * np.arange(n)                       # (n,)
-    th = np.deg2rad(np.asarray(BEAM_ANGLES))          # (N_BEAMS,)
+    n = int(_numpy.ceil(LIDAR_MAX_DIST / half))
+    radii = half * _numpy.arange(n)                   # (n,)
+    th = _numpy.deg2rad(_numpy.asarray(BEAM_ANGLES))  # (N_BEAMS,)
     # grid: row 0 = forward, col 0 = left; x lateral (col), y forward (row)
-    x = -np.outer(np.sin(th), radii)                  # (N_BEAMS, n)
-    y = np.outer(np.cos(th), radii)
-    cols = np.clip(((x + LIDAR_MAX_DIST) / _CELL).astype(int), 0, BEV_N - 1)
-    rows = np.clip(((LIDAR_MAX_DIST - y) / _CELL).astype(int), 0, BEV_N - 1)
-    valid = (np.abs(x) < LIDAR_MAX_DIST) & (np.abs(y) < LIDAR_MAX_DIST)
+    x = -_numpy.outer(_numpy.sin(th), radii)          # (N_BEAMS, n)
+    y = _numpy.outer(_numpy.cos(th), radii)
+    cols = _numpy.clip(((x + LIDAR_MAX_DIST) / _CELL).astype(int), 0, BEV_N - 1)
+    rows = _numpy.clip(((LIDAR_MAX_DIST - y) / _CELL).astype(int), 0, BEV_N - 1)
+    valid = (_numpy.abs(x) < LIDAR_MAX_DIST) & (_numpy.abs(y) < LIDAR_MAX_DIST)
     return rows, cols, radii, valid
 
 
@@ -97,18 +100,18 @@ _ROWS, _COLS, _RADII, _VALID = _beam_table()
 
 # the grid measured from the car at the center: the range (m) of every cell and
 # its angle (rad) off the forward direction, positive to the left
-_CELL_RANGE = np.hypot(_X, _Y)                        # (BEV_N, BEV_N)
-_CELL_ANGLE = np.arctan2(-_X, _Y)                    # (BEV_N, BEV_N)
+_CELL_RANGE = _numpy.hypot(_X, _Y)                   # (BEV_N, BEV_N)
+_CELL_ANGLE = _numpy.arctan2(-_X, _Y)                # (BEV_N, BEV_N)
 
 # every cell inside each beam's footprint: a wedge whose half-angle is the
 # beam's own spread (BEAM_SPREAD_REAR behind the car, BEAM_SPREAD_FRONT ahead of
 # it), so the width grows with range at the rate tan(spread) and the wedge runs
 # out to the edge of the grid
-_BEAM_ANGLE = np.deg2rad(np.asarray(BEAM_ANGLES))            # (N_BEAMS,)
-_SPREAD = np.deg2rad(np.where(np.abs(np.asarray(BEAM_ANGLES)) > 90.0,
-                              BEAM_SPREAD_REAR, BEAM_SPREAD_FRONT))  # (N_BEAMS,)
-_CONE = (np.abs(((_CELL_ANGLE - _BEAM_ANGLE[..., None, None] + np.pi)
-                 % (2 * np.pi)) - np.pi) <= _SPREAD[..., None, None])
+_BEAM_ANGLE = _numpy.deg2rad(_numpy.asarray(BEAM_ANGLES))     # (N_BEAMS,)
+_SPREAD = _numpy.deg2rad(_numpy.where(_numpy.abs(BEAM_ANGLES) > 90.0,
+                                      BEAM_SPREAD_REAR, BEAM_SPREAD_FRONT))
+_CONE = (_numpy.abs(((_CELL_ANGLE - _BEAM_ANGLE[..., None, None] + _numpy.pi)
+                     % (2 * _numpy.pi)) - _numpy.pi) <= _SPREAD[..., None, None])
 
 # the cell every beam starts in (the grid center, where the car is); the beams
 # ignore it (a return there is the car's own, not an obstacle). A diagonal
@@ -118,29 +121,47 @@ _CENTER = (_ROWS == _ROWS[:, 0][:, None]) & (_COLS == _COLS[:, 0][:, None])
 
 
 def _grid(bev):
-    """The BEV without its leading channel dim: (1, 64, 64) -> (64, 64)."""
+    """The BEV as a CPU numpy grid without its leading channel dim.
+
+    (1, 64, 64) -> (64, 64), batched (..., 1, 64, 64) -> (..., 64, 64). The
+    beam math is a handful of arrays this small, so it runs on plain numpy even
+    when the observation itself is built on the GPU: there the launch and
+    allocation overhead of each op outweighs the work itself.
+    """
+    bev = to_cpu(bev)
     return bev[..., 0, :, :] if (bev.ndim >= 3 and bev.shape[-3] == 1) else bev
 
 
-def _road_levels(bev):
+def _road_levels(grid):
     """Per-frame road level (one per BEV): the median of the road-like
     returns in the central band. Frames without such returns fall back to
     the nominal level (128)."""
-    c = bev[..., _ROAD_CENTER]
-    c = np.where((c > _ROAD_LO) & (c < _ROAD_HI), c, np.nan)
-    levels = np.nanmedian(c, axis=-1)
-    return np.where(np.isnan(levels), float(BEV_ROAD_LEVEL), levels)
+    c = grid[..., _ROAD_CENTER]
+    c = _numpy.where((c > _ROAD_LO) & (c < _ROAD_HI), c, _numpy.nan)
+    levels = _numpy.nanmedian(c, axis=-1)
+    return _numpy.where(_numpy.isnan(levels), float(BEV_ROAD_LEVEL), levels)
 
 
-def _dilate(mask):
-    """One 8-connected dilation step of a boolean grid, without wrapping at the
-    edges (the grid is padded so shifting never brings the far edge around)."""
-    padded = _numpy.pad(mask, [(0, 0)] * (mask.ndim - 2) + [(1, 1), (1, 1)])
-    return (padded[..., 1:-1, 1:-1] | padded[..., :-2, 1:-1]
-            | padded[..., 2:, 1:-1] | padded[..., 1:-1, :-2]
-            | padded[..., 1:-1, 2:] | padded[..., :-2, :-2]
-            | padded[..., :-2, 2:] | padded[..., 2:, :-2]
-            | padded[..., 2:, 2:])
+_NEIGH_CACHE = {}
+
+
+def _neighbours(n):
+    """The touching cells (8-connected, plus the cell itself) of every cell of
+    an (n, n) grid, padded to a fixed width so one gather can walk them all.
+
+    Built once per grid size and reused by every flood fill."""
+    got = _NEIGH_CACHE.get(n)
+    if got is not None:
+        return got
+    table = _numpy.full((n * n, 9), -1, _numpy.int64)
+    for r in range(n):
+        for c in range(n):
+            touch = [nr * n + nc for nr in (r - 1, r, r + 1)
+                     for nc in (c - 1, c, c + 1)
+                     if 0 <= nr < n and 0 <= nc < n]
+            table[r * n + c, :len(touch)] = touch
+    _NEIGH_CACHE[n] = table
+    return table
 
 
 def _road_reaching_car(road):
@@ -155,32 +176,39 @@ def _road_reaching_car(road):
     on, so a shadow is allowed to cover them. When the car is off the road, the
     region starts at the nearest road cell; an empty grid protects nothing.
 
-    The grid is only a few thousand cells, so the fill runs in plain numpy: one
-    dilation pass per hop on the CPU is cheaper than launching a kernel per hop
-    on the GPU.
+    Each round reaches the neighbours of everything reached so far, so the walk
+    costs one pass per hop of the flood over the cells actually reached rather
+    than a dilation of the whole grid.
     """
-    road = to_cpu(np.asarray(road, float)) > 0.5
+    road = _numpy.asarray(to_cpu(road), float) > 0.5
     n = road.shape[-1]
     mid = n // 2
-    reach = _numpy.zeros(road.shape, bool)
-    reach[..., mid - 1:mid + 1, mid - 1:mid + 1] = (
-        road[..., mid - 1:mid + 1, mid - 1:mid + 1])
-    if not reach.any():
-        rows, cols = _numpy.indices((n, n))
-        dist = ((rows - mid) ** 2 + (cols - mid) ** 2).reshape(n * n)
-        flat = road.reshape(-1, n * n)
-        nearest = (dist + _numpy.where(flat, 0.0, _numpy.inf)).argmin(axis=-1)
-        reach = _numpy.zeros(flat.shape, bool)
-        reach[_numpy.arange(flat.shape[0]), nearest] = True
-        reach = reach.reshape(road.shape)
-    # every pass reaches one cell further out; the region can only grow, so at
-    # most n * n passes are needed and it stops as soon as it stops growing
-    for _ in range(n * n):
-        grown = _dilate(reach) & road
-        if _numpy.array_equal(grown, reach):
-            return to_gpu(reach)
-        reach = grown
-    return to_gpu(reach)
+    touch = _neighbours(n)
+    frames = road.reshape(-1, n * n)
+    out = _numpy.zeros(frames.shape, bool)
+    for i, cells in enumerate(frames):
+        seed = [r * n + c for r in (mid - 1, mid) for c in (mid - 1, mid)
+                if cells[r * n + c]]
+        if not seed:
+            road_cells = _numpy.flatnonzero(cells)
+            if not road_cells.size:
+                continue
+            rows, cols = road_cells // n, road_cells % n
+            seed = [int(road_cells[_numpy.argmin((rows - mid) ** 2
+                                                + (cols - mid) ** 2)])]
+        reach = _numpy.zeros(n * n, bool)
+        reach[seed] = True
+        frontier = _numpy.array(seed)
+        while frontier.size:
+            touched = touch[frontier].reshape(-1)
+            touched = touched[touched >= 0]
+            touched = touched[cells[touched] & ~reach[touched]]
+            if not touched.size:
+                break
+            reach[touched] = True
+            frontier = _numpy.unique(touched)
+        out[i] = reach
+    return out.reshape(road.shape)
 
 
 def _surface(bev, road=None):
@@ -195,15 +223,12 @@ def _surface(bev, road=None):
     still cover a road behind a wall. With no road grid there is nothing to
     protect, so every cell a wedge reaches can be filled.
     """
-    grid = _grid(np.asarray(bev))
+    grid = _grid(bev)
     level = _road_levels(grid)
     raised = grid > level[..., None, None] + _ROAD_MARGIN
     if road is None:
-        fillable = np.ones(grid.shape[-2:], bool)
+        fillable = _numpy.ones(grid.shape[-2:], bool)
     else:
-        road = np.asarray(road, float)
-        if road.ndim >= 3 and road.shape[-3] == 1:
-            road = road[..., 0, :, :]
         fillable = ~_road_reaching_car(road)
     return grid, level, raised, fillable
 
@@ -224,9 +249,9 @@ def _beam_hits(bev, road=None):
     hit[..., _CENTER] = False
     first = hit.argmax(axis=-1)                       # (..., 20)
     any_hit = hit.any(axis=-1)
-    ranges = np.where(any_hit, _RADII[first], np.inf)
-    value = np.take_along_axis(vals, first[..., None], axis=-1)[..., 0]
-    excess = np.where(any_hit, value - level[..., None], 0.0)
+    ranges = _numpy.where(any_hit, _RADII[first], _numpy.inf)
+    value = _numpy.take_along_axis(vals, first[..., None], axis=-1)[..., 0]
+    excess = _numpy.where(any_hit, value - level[..., None], 0.0)
     return level, ranges, excess, fillable
 
 
@@ -243,12 +268,12 @@ def bev_to_beams(bev, road=None) -> np.ndarray:
     ``road`` is unused here (the road mask only guards the beam trace) and
     exists so both sides of the trace can be called with the same arguments.
     """
-    bev = np.asarray(bev)
+    bev = _numpy.asarray(to_cpu(bev))
     if bev.shape[-2:] != (BEV_N, BEV_N):
         raise ValueError(f"expected a {BEV_N}x{BEV_N} BEV, got {bev.shape}")
     _, ranges, _, _ = _beam_hits(bev, road)
-    dist = np.where(np.isfinite(ranges), ranges, LIDAR_MAX_DIST)
-    return to_cpu((dist / LIDAR_MAX_DIST).astype(np.float32))
+    dist = _numpy.where(_numpy.isfinite(ranges), ranges, LIDAR_MAX_DIST)
+    return (dist / LIDAR_MAX_DIST).astype(_numpy.float32)
 
 
 def beam_traced_bev(bev, road=None) -> np.ndarray:
@@ -270,19 +295,23 @@ def beam_traced_bev(bev, road=None) -> np.ndarray:
     reach of the car's own surface, is filled like any other ground.
     Same input shapes as bev_to_beams; returns a uint8 grid of the input shape.
     """
-    bev = np.asarray(bev)
+    bev = _numpy.asarray(to_cpu(bev))
     if bev.shape[-2:] != (BEV_N, BEV_N):
         raise ValueError(f"expected a {BEV_N}x{BEV_N} BEV, got {bev.shape}")
     grid = _grid(bev)
     level, ranges, excess, fillable = _beam_hits(bev, road)  # (...,) and (..., 20)
-    traced = grid.astype(np.int32)
-    for beam in range(N_BEAMS):
-        near = ranges[..., beam][..., None, None]
-        inside = _CONE[beam] & (_CELL_RANGE >= near) & fillable
-        fill = np.minimum(BEAM_FILL_MAX,
-                          level[..., None, None] + excess[..., beam][..., None, None]
+    n = BEV_N
+    # every beam's wedge in one (frames, beams, n, n) pass: the fill of a cell
+    # is the brightest shadow any beam casts on it, so the beams only have to be
+    # maxed together once instead of merged one at a time
+    near = ranges.reshape(-1, N_BEAMS, 1, 1)
+    fillable = fillable.reshape(-1, 1, n, n)
+    inside = _CONE & (_CELL_RANGE >= near) & fillable
+    fill = _numpy.minimum(BEAM_FILL_MAX,
+                          level.reshape(-1, 1, 1, 1) + excess.reshape(-1, N_BEAMS, 1, 1)
                           + BEAM_FILL_GROWTH * (_CELL_RANGE - near))
-        traced = np.maximum(traced, np.where(inside, fill, 0))
+    traced = _numpy.maximum(grid.reshape(-1, n, n),
+                            _numpy.where(inside, fill, 0).max(axis=1))
     return traced.astype(bev.dtype).reshape(bev.shape)
 
 
