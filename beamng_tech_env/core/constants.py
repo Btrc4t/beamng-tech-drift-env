@@ -359,22 +359,6 @@ BEAM_ANGLES = _numpy.sort(((_numpy.concatenate((
     (_numpy.arange(BEAM_FRONT) - (BEAM_FRONT - 1) / 2) * (180.0 / BEAM_FRONT),
     180.0 + (_numpy.arange(BEAM_REAR) - (BEAM_REAR - 1) / 2) * (180.0 / BEAM_REAR),
 )) + 180.0) % 360.0) - 180.0)
-# beam tracing: the BEV the policy sees is the BEV the beams imply. A beam that
-# hits a surface fills the space behind it, inside its footprint, as an
-# obstacle: the hit's excess above the road level is carried outward and climbs
-# to full white (255) at BEAM_FILL_GROWTH value units per metre of range, while
-# the footprint widens with range (its growth rate) until it runs into the edge
-# of the grid. A beam that hits nothing fills nothing, so open road stays open.
-# The wedge is wider behind the car than ahead of it: the rear beams are 36
-# degrees apart, so an 18 degree half-angle tiles the half-circle behind the
-# car with no gap, while the 12 degree front fan is already covered by a 12
-# degree half-angle. The fill never touches the road surface: the caller hands
-# in the road grid it already has, and cells it marks drivable keep the value
-# the LiDAR saw.
-BEAM_SPREAD_FRONT = 12.0  # half-angle of the front beams' wedge (deg)
-BEAM_SPREAD_REAR = 18.0   # half-angle of the rear beams' wedge (deg)
-BEAM_FILL_GROWTH = 40.0   # (value units per metre) how fast the fill reaches 255
-BEAM_FILL_MAX = 255       # the fill saturates at full white
 # road-network BEV: only segments at the car's height are rasterized - an
 # overpass or a road under a bridge is a different level and would otherwise
 # mark its top-down projection drivable. The car's state pos sits ~0.5 m

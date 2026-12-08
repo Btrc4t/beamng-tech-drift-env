@@ -54,7 +54,6 @@ from beamng_tech_env.core.roads import (
     car_grid_axes,
     get_navigraph,
 )
-from beamng_tech_env.wrappers import beam_traced_bev
 
 # The virtual steering wheel the rig installs on every car it attaches to in
 # non-human mode. The game's own virtual wheel (lua/vehicle/hydros.lua) turns the
@@ -157,11 +156,9 @@ class VehicleRig:
         self._on_road_value = None
         self._nearby_step = None
         self._nearby_value = None
-        self._road_step = None
-        self._road_value = None
         # per-step cache (keyed on the State time and pose, see _step_key): the BEV
-        # grid rotation (deg) this step, shared by the LiDAR BEV, the road grid
-        # and the route geometry, and the damage the car took this step (the
+        # grid rotation (deg) this step, shared by the LiDAR BEV and the route
+        # geometry, and the damage the car took this step (the
         # travel-direction freeze needs it, see _bev_rotation_angle).
         # _bev_rot_angle holds the rotation of the last completed step, which
         # is what a damaged step falls back to.
@@ -312,8 +309,6 @@ class VehicleRig:
         self._on_road_value = None
         self._nearby_step = None
         self._nearby_value = None
-        self._road_step = None
-        self._road_value = None
         self._bev_rot_step = None
         self._bev_rot_angle = 0.0
         self._damage_step = None
@@ -1018,33 +1013,6 @@ class VehicleRig:
         self._nearby_value = value
         return value
 
-    def _road_grid(self):
-        """The road network around the car as a (BEV_N, BEV_N) grid (1.0 =
-        drivable), rasterized on the same axes as this step's LiDAR BEV.
-
-        Cached per step (keyed on the State time and pose, like the on-road
-        determination and the nearby-segment mask) and shared with the beam
-        trace, so the road surface is rasterized once and reused instead of
-        being re-derived inside the fill. None when there is no road cache or no
-        vehicle (the trace then has no road to protect).
-        """
-        key = self._step_key()
-        if key is not None and self._road_step == key:
-            return self._road_value
-        value = None
-        try:
-            if self.vehicle is not None and self._navigraph is not None:
-                state = self.vehicle.state
-                fwd, left = car_grid_axes(
-                    state, angle=self._bev_rotation_angle())
-                value = self._navigraph.to_bev(
-                    state["pos"], fwd=fwd, left=left, sel=self._nearby_sel())
-        except Exception:
-            value = None
-        self._road_step = key
-        self._road_value = value
-        return value
-
     def on_road(self, fast_track=True, centerline_dist=None):
         """Whether the car is on the road (a bool) for the current pose.
 
@@ -1132,8 +1100,7 @@ class VehicleRig:
             rot = car_bev_rotation(self.vehicle.state, up=self._bev_up())
             # the grid rotation this step (the travel-direction alignment, frozen
             # to the previous step's rotation on a damaged step, see
-            # _bev_rotation_angle); shared by the LiDAR BEV and the road grids so
-            # they all use the same axes
+            # _bev_rotation_angle)
             angle = self._bev_rotation_angle(drift)
             # the LiDAR point cloud with the road surface removed (the returns
             # within ROAD_SURFACE_TOL of the road surface are dropped on-road),
@@ -1157,12 +1124,6 @@ class VehicleRig:
         # cupy is used); move it back to the CPU so the callbacks and the
         # rest of the stack keep seeing plain numpy arrays
         bev = to_cpu(bev)
-        # the beams turn the grid into the map the policy drives by: every
-        # surface a beam hits shadows the space behind it out to the edge of the
-        # grid, the road that reaches the car excepted (wrappers.beam_traced_bev);
-        # the road grid is the per-step one the rig already rasterized for the
-        # on-road checks and the LiDAR filtering, so it is not built a second time
-        bev = to_cpu(beam_traced_bev(bev, self._road_grid()))
         self._last_bev = bev
 
         obs = {

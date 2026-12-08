@@ -9,21 +9,8 @@ observations from the env:
   obstacle. The car is not painted in the BEV (its own body returns are dropped
   at the point-cloud stage, see obs.lidar_bev), so no car mask is subtracted:
   a return in the car's region is a real obstacle (a wall right at the car's
-  edge). In the live env the beams are measured on the traced grid below, so a
-  reading is the nearest thing inside the beam's footprint rather than only
-  what its centre ray hits - the same way a wide ultrasonic sensor works.
-- **beam tracing** (beam_traced_bev): the BEV the beams imply. A beam that hits
-  a surface fills the space behind it - the ray goes on, its footprint widening
-  with range, and everything inside that wedge reads as an obstacle. That is
-  the grid the policy sees: the LiDAR returns plus the shadow each beam casts
-  out to the edge of the grid. The wedge is wider for the beams pointing behind
-  the car (BEAM_SPREAD_REAR) than for the ones ahead (BEAM_SPREAD_FRONT), and
-  the fill never paints the road the car is driving on: the caller hands in the
-  road grid it already has, and only the part of it that reaches the grid centre
-  is left alone, so a road cut off by a wall can still be shadowed. The grid is
-  classified once for both the hits and the fill.
-  It is applied once per frame: tracing an already traced grid would push those
-  shadows further out, so the fill is not idempotent.
+  edge). A reading is the first return along the beam's centre ray: the grid
+  the beams read is the LiDAR BEV as it is, with nothing painted behind a hit.
 - **route channels** (RouteObsWrapper): the delta to the next route
   waypoint (gate), the attack angle on the route centerline, and the
   cumulative route turn over three lookahead windows - the debug window's
@@ -47,10 +34,6 @@ import numpy as _numpy
 from beamng_tech_env.core.array import np, to_cpu
 from beamng_tech_env.core.constants import (
     BEAM_ANGLES,
-    BEAM_FILL_GROWTH,
-    BEAM_FILL_MAX,
-    BEAM_SPREAD_FRONT,
-    BEAM_SPREAD_REAR,
     BEV_N,
     BEV_ROAD_LEVEL,
     LIDAR_MAX_DIST,
@@ -63,10 +46,8 @@ _CELL = 2.0 * LIDAR_MAX_DIST / BEV_N
 
 # road-level estimation: the median of the returns in this central band
 # (the road under and around the car); returns outside this value range are
-# walls/ceilings, not road
-# the beam geometry is fixed once: the grid is 64x64 and the tables below are
-# the cells each ray crosses, every beam's wedge, and the range/angle of every
-# cell. They are plain numpy so the trace stays on the CPU (see _grid).
+# walls/ceilings, not road. The tables are plain numpy so the beam math stays
+# on the CPU even when the observation itself is built on the GPU (see _grid).
 _XG = -LIDAR_MAX_DIST + (_numpy.arange(BEV_N) + 0.5) * _CELL
 _YG = LIDAR_MAX_DIST - (_numpy.arange(BEV_N) + 0.5) * _CELL
 _X, _Y = _numpy.meshgrid(_XG, _YG)
@@ -98,21 +79,6 @@ def _beam_table():
 
 _ROWS, _COLS, _RADII, _VALID = _beam_table()
 
-# the grid measured from the car at the center: the range (m) of every cell and
-# its angle (rad) off the forward direction, positive to the left
-_CELL_RANGE = _numpy.hypot(_X, _Y)                   # (BEV_N, BEV_N)
-_CELL_ANGLE = _numpy.arctan2(-_X, _Y)                # (BEV_N, BEV_N)
-
-# every cell inside each beam's footprint: a wedge whose half-angle is the
-# beam's own spread (BEAM_SPREAD_REAR behind the car, BEAM_SPREAD_FRONT ahead of
-# it), so the width grows with range at the rate tan(spread) and the wedge runs
-# out to the edge of the grid
-_BEAM_ANGLE = _numpy.deg2rad(_numpy.asarray(BEAM_ANGLES))     # (N_BEAMS,)
-_SPREAD = _numpy.deg2rad(_numpy.where(_numpy.abs(BEAM_ANGLES) > 90.0,
-                                      BEAM_SPREAD_REAR, BEAM_SPREAD_FRONT))
-_CONE = (_numpy.abs(((_CELL_ANGLE - _BEAM_ANGLE[..., None, None] + _numpy.pi)
-                     % (2 * _numpy.pi)) - _numpy.pi) <= _SPREAD[..., None, None])
-
 # the cell every beam starts in (the grid center, where the car is); the beams
 # ignore it (a return there is the car's own, not an obstacle). A diagonal
 # beam crosses that cell over two samples, so the whole cell is masked, not
@@ -142,120 +108,7 @@ def _road_levels(grid):
     return _numpy.where(_numpy.isnan(levels), float(BEV_ROAD_LEVEL), levels)
 
 
-_NEIGH_CACHE = {}
-
-
-def _neighbours(n):
-    """The touching cells (8-connected, plus the cell itself) of every cell of
-    an (n, n) grid, padded to a fixed width so one gather can walk them all.
-
-    Built once per grid size and reused by every flood fill."""
-    got = _NEIGH_CACHE.get(n)
-    if got is not None:
-        return got
-    table = _numpy.full((n * n, 9), -1, _numpy.int64)
-    for r in range(n):
-        for c in range(n):
-            touch = [nr * n + nc for nr in (r - 1, r, r + 1)
-                     for nc in (c - 1, c, c + 1)
-                     if 0 <= nr < n and 0 <= nc < n]
-            table[r * n + c, :len(touch)] = touch
-    _NEIGH_CACHE[n] = table
-    return table
-
-
-def _road_reaching_car(road):
-    """The stretch of road the car is on: the road cells connected to the grid
-    centre, flood-filled outwards through touching cells.
-
-    ``road`` is the road-network grid (1.0 = drivable), (n, n) or batched
-    (..., n, n). Cells belong to one surface when they touch, diagonals
-    included, so a road crossing the grid at an angle stays one region. Road
-    patches the flood never reaches - a street behind a wall, a separate
-    carriageway, a lot cut off by a curb - are not the surface the car drives
-    on, so a shadow is allowed to cover them. When the car is off the road, the
-    region starts at the nearest road cell; an empty grid protects nothing.
-
-    Each round reaches the neighbours of everything reached so far, so the walk
-    costs one pass per hop of the flood over the cells actually reached rather
-    than a dilation of the whole grid.
-    """
-    road = _numpy.asarray(to_cpu(road), float) > 0.5
-    n = road.shape[-1]
-    mid = n // 2
-    touch = _neighbours(n)
-    frames = road.reshape(-1, n * n)
-    out = _numpy.zeros(frames.shape, bool)
-    for i, cells in enumerate(frames):
-        seed = [r * n + c for r in (mid - 1, mid) for c in (mid - 1, mid)
-                if cells[r * n + c]]
-        if not seed:
-            road_cells = _numpy.flatnonzero(cells)
-            if not road_cells.size:
-                continue
-            rows, cols = road_cells // n, road_cells % n
-            seed = [int(road_cells[_numpy.argmin((rows - mid) ** 2
-                                                + (cols - mid) ** 2)])]
-        reach = _numpy.zeros(n * n, bool)
-        reach[seed] = True
-        frontier = _numpy.array(seed)
-        while frontier.size:
-            touched = touch[frontier].reshape(-1)
-            touched = touched[touched >= 0]
-            touched = touched[cells[touched] & ~reach[touched]]
-            if not touched.size:
-                break
-            reach[touched] = True
-            frontier = _numpy.unique(touched)
-        out[i] = reach
-    return out.reshape(road.shape)
-
-
-def _surface(bev, road=None):
-    """Per frame: the road level, the cells the beams see as obstacles, and the
-    cells a shadow is allowed to fill.
-
-    The grid is classified here once and both the beam hits and the fill use the
-    result, so the road surface is walked a single time. ``road`` is the
-    road-network grid the caller already has (1.0 = drivable, the same mask
-    obs.correct_lidar_bev uses); only the stretch of it connected to the car
-    (see _road_reaching_car) keeps the value the LiDAR saw, so a shadow can
-    still cover a road behind a wall. With no road grid there is nothing to
-    protect, so every cell a wedge reaches can be filled.
-    """
-    grid = _grid(bev)
-    level = _road_levels(grid)
-    raised = grid > level[..., None, None] + _ROAD_MARGIN
-    if road is None:
-        fillable = _numpy.ones(grid.shape[-2:], bool)
-    else:
-        fillable = ~_road_reaching_car(road)
-    return grid, level, raised, fillable
-
-
-def _beam_hits(bev, road=None):
-    """Per beam: the range (m) of its first hit and the hit's excess above the
-    road level, plus the road level and the cells the fill may paint.
-
-    The hit rule is the one bev_to_beams uses. A beam that hits nothing gets an
-    infinite range and no excess, so it fills nothing.
-    """
-    grid, level, raised, fillable = _surface(bev, road)
-    vals = grid[..., _ROWS, _COLS]                    # (..., 20, n)
-    hit = raised[..., _ROWS, _COLS] & _VALID
-    # the beam ignores the cell it lands on (the grid center, where the car
-    # is): a return in the car's own cell is not an obstacle, so every sample
-    # that lands on that cell is skipped and the beam looks for the next one
-    hit[..., _CENTER] = False
-    first = hit.argmax(axis=-1)                       # (..., 20)
-    any_hit = hit.any(axis=-1)
-    ranges = _numpy.where(any_hit, _RADII[first], _numpy.inf)
-    value = _numpy.take_along_axis(vals, first[..., None], axis=-1)[..., 0]
-    excess = _numpy.where(any_hit, value - level[..., None], 0.0)
-    return level, ranges, excess, fillable
-
-
-def bev_to_beams(bev, road=None) -> np.ndarray:
+def bev_to_beams(bev) -> np.ndarray:
     """First-obstacle distance per beam, normalized to [0, 1] (1 = no hit).
 
     bev: (1, 64, 64), (64, 64), or batched (..., 1, 64, 64) / (..., 64, 64)
@@ -264,55 +117,24 @@ def bev_to_beams(bev, road=None) -> np.ndarray:
     No car mask is subtracted: the car's own returns are dropped from the
     BEV at the point-cloud stage (obs.lidar_bev), so a return in the car's
     region is a real obstacle. The beam ignores the cell it lands on (the
-    grid center, where the car is) and looks for the next obstacle.
-    ``road`` is unused here (the road mask only guards the beam trace) and
-    exists so both sides of the trace can be called with the same arguments.
-    """
-    bev = _numpy.asarray(to_cpu(bev))
-    if bev.shape[-2:] != (BEV_N, BEV_N):
-        raise ValueError(f"expected a {BEV_N}x{BEV_N} BEV, got {bev.shape}")
-    _, ranges, _, _ = _beam_hits(bev, road)
-    dist = _numpy.where(_numpy.isfinite(ranges), ranges, LIDAR_MAX_DIST)
-    return (dist / LIDAR_MAX_DIST).astype(_numpy.float32)
-
-
-def beam_traced_bev(bev, road=None) -> np.ndarray:
-    """The BEV the beams imply: the space behind every surface a beam hits is
-    filled as an obstacle.
-
-    Each beam walks out from the car and stops at the first return above the
-    road level. The hit's excess over that level is carried outward along the
-    beam, climbing to full white (BEAM_FILL_MAX) at BEAM_FILL_GROWTH value units
-    per metre of range, inside a footprint that widens with range - 18 degrees
-    behind the car, 12 degrees ahead of it (BEAM_SPREAD_REAR / BEAM_SPREAD_FRONT)
-    - until it reaches the edge of the grid. A beam that hits nothing fills
-    nothing, so open road stays open, and cells the beams do not reach keep the
-    LiDAR value they had.
-
-    The fill never paints the road the car is on: ``road`` is the road-network
-    grid the caller already has (1.0 = drivable), and only the cells of it
-    connected to the grid centre are left alone - road behind a wall, out of
-    reach of the car's own surface, is filled like any other ground.
-    Same input shapes as bev_to_beams; returns a uint8 grid of the input shape.
+    grid center, where the car is) and looks for the next obstacle. A beam
+    that hits nothing reads as the full range.
     """
     bev = _numpy.asarray(to_cpu(bev))
     if bev.shape[-2:] != (BEV_N, BEV_N):
         raise ValueError(f"expected a {BEV_N}x{BEV_N} BEV, got {bev.shape}")
     grid = _grid(bev)
-    level, ranges, excess, fillable = _beam_hits(bev, road)  # (...,) and (..., 20)
-    n = BEV_N
-    # every beam's wedge in one (frames, beams, n, n) pass: the fill of a cell
-    # is the brightest shadow any beam casts on it, so the beams only have to be
-    # maxed together once instead of merged one at a time
-    near = ranges.reshape(-1, N_BEAMS, 1, 1)
-    fillable = fillable.reshape(-1, 1, n, n)
-    inside = _CONE & (_CELL_RANGE >= near) & fillable
-    fill = _numpy.minimum(BEAM_FILL_MAX,
-                          level.reshape(-1, 1, 1, 1) + excess.reshape(-1, N_BEAMS, 1, 1)
-                          + BEAM_FILL_GROWTH * (_CELL_RANGE - near))
-    traced = _numpy.maximum(grid.reshape(-1, n, n),
-                            _numpy.where(inside, fill, 0).max(axis=1))
-    return traced.astype(bev.dtype).reshape(bev.shape)
+    level = _road_levels(grid)
+    raised = grid > level[..., None, None] + _ROAD_MARGIN
+    hit = raised[..., _ROWS, _COLS] & _VALID
+    # the beam ignores the cell it lands on (the grid center, where the car
+    # is): a return in the car's own cell is not an obstacle, so every sample
+    # that lands on that cell is skipped and the beam looks for the next one
+    hit[..., _CENTER] = False
+    first = hit.argmax(axis=-1)                       # (..., 20)
+    ranges = _numpy.where(hit.any(axis=-1), _RADII[first], _numpy.inf)
+    dist = _numpy.where(_numpy.isfinite(ranges), ranges, LIDAR_MAX_DIST)
+    return (dist / LIDAR_MAX_DIST).astype(_numpy.float32)
 
 
 def obs_to_beams(obs: dict) -> np.ndarray:
