@@ -930,6 +930,47 @@ class Navigraph:
             return None
         return np.asarray(self.normal[sel][i], float)
 
+    def surface_height_at(self, pos, up, tol=ON_ROAD_TOL, sel=None):
+        """The signed height (m, measured along ``up``) of the road surface
+        directly under ``pos``, or None when the car is off the network.
+
+        ``up`` is the BEV's z axis (the road normal when on-road), so this is
+        the street level the BEV's height range starts from: the surface at the
+        car, not the average of every road return in range - on a grade those
+        are metres above or below the surface the car sits on, and averaging
+        them shifts the whole height scale.
+
+        ``sel`` is a precomputed nearby-segment mask (see :meth:`nearby`).
+        """
+        pos = np.asarray(pos, float)
+        up = np.asarray(up, float)
+        if self.a.shape[0] == 0:
+            return None
+        if sel is None:
+            sel = self.nearby(pos, LIDAR_MAX_DIST, ROAD_BEV_Z_TOL)
+        if not sel.any():
+            return None
+        a, b, ha, hb = self._arrays()
+        a, b, ha, hb = a[sel], b[sel], ha[sel], hb[sel]
+        normal = np.asarray(self.normal[sel], float)
+        ab = b - a
+        l2 = np.maximum((ab * ab).sum(axis=1), 1e-12)
+        t = np.clip(((pos[None, :2] - a[:, :2]) * ab[:, :2]).sum(axis=1)
+                    / l2, 0.0, 1.0)                                   # (M,)
+        closest = a[:, :2] + t[:, None] * ab[:, :2]                   # (M, 2)
+        d = np.hypot(pos[0] - closest[:, 0], pos[1] - closest[:, 1])  # (M,)
+        hw = ha + t * (hb - ha)                                       # (M,)
+        gap = d - hw
+        i = int(np.argmin(gap))
+        if gap[i] > tol:
+            return None
+        n = normal[i]
+        along_up = float(up @ n)
+        if abs(along_up) < 1e-6:
+            return None   # the surface is edge-on to the BEV up axis
+        point = a[i] + t[i] * ab[i]
+        return float(((point - pos) @ n) / along_up)
+
     def surface_outlines(self, pos, fwd, left, n=BEV_N, range_m=LIDAR_MAX_DIST,
                          z_tol=ROAD_BEV_Z_TOL, node_tol=0.5):
         """The edge outlines of the road surface that ``to_bev`` rasterizes

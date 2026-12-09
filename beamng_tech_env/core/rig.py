@@ -609,9 +609,11 @@ class VehicleRig:
         trip. Returns the BEV-frame filtered points, so lidar_bev
         (in_car_frame) skips the transform and the car-body mask; the point
         cloud is returned unchanged (world frame) only when there is no
-        vehicle. The height of the dropped road surface is cached as
+        vehicle. The level of the road surface under the car is cached as
         self._street_z on the way: the BEV's height range is measured from it,
-        so the street level reads 0 and a curb stands out above it."""
+        so the street level reads 0 and a curb stands out above it. It is the
+        surface at the car itself rather than the average of the dropped
+        returns, which on a grade sits metres above or below the car."""
         self._street_z = 0.0
         if pc.shape[0] == 0 or self.vehicle is None:
             return pc
@@ -638,12 +640,13 @@ class VehicleRig:
                     road = self._navigraph.road_surface_mask(
                         pc, pos, sel=self._nearby_sel())
                     keep = keep & ~road
-                    # the returns the mask dropped are the street surface
-                    # itself: their height in the BEV frame is the level the
-                    # height range starts from
-                    surface = p_car[road & ~in_car]
-                    if surface.shape[0]:
-                        self._street_z = float(np.median(surface[:, 2]))
+                    # the street level the height range starts from is the road
+                    # surface directly under the car, projected along the BEV's
+                    # z axis - averaging the dropped returns instead would shift
+                    # the whole scale on a grade
+                    level = self._navigraph.surface_height_at(
+                        pos, R[:, 2], sel=self._nearby_sel())
+                    self._street_z = float(level) if level is not None else 0.0
             except Exception:
                 pass   # keep the car-body-only mask
         return p_car[keep]

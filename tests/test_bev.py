@@ -95,7 +95,7 @@ def test_height_is_measured_from_the_street_level():
 
 
 def test_curb_sticks_out_of_the_street():
-    # with a 10 m range one uint8 step is ~3.9 cm, so a curb stands a handful of
+    # with a 3 m range one uint8 step is ~1.2 cm, so a curb stands a handful of
     # steps above the empty road instead of being clipped to it
     obs = render([[10.0, 0.0, BEV_CURB_HEIGHT]])
     r, c = obs_rc(10.0, 0.0)

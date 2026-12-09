@@ -67,8 +67,8 @@ observation is a `Dict` with one key per sensor
 channel: `rpm`, `imu_acc`, `imu_angvel`, `drift_angle`, `airspeed`, `is_shifting`,
 `gear`, `ffb` (force feedback), `steering` (the wheel position, normalised by that
 car's wheel lock), and `bev` (the LiDAR bird's-eye view: a 128x128 `uint8`
-height map whose zero is the street level under the car and whose top is 10 m
-above it, mapped linearly onto 0-255 (one step being ~3.9 cm, so a curb stands
+height map whose zero is the street level under the car and whose top is 3 m
+above it, mapped linearly onto 0-255 (one step being ~1.2 cm, so a curb stands
 a few steps out of the road).
 
 A second env id, `beamng_tech_env/BeamNGReplay-v0.39`, replays a recorded

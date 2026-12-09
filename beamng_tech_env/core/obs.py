@@ -232,7 +232,7 @@ def lidar_bev(pc, state, drift, n=BEV_N_RAW, range_m=LIDAR_MAX_DIST, rot=None,
     cell measured from the local street level (``street_z``, the z of the road
     surface under the car in the BEV frame) and clamped to [0, 1], so 0 is the
     street level itself and 1 is ``BEV_Z_RANGE`` metres above it - the mapping
-    is linear onto the 0..255 observation, one step being ~3.9 cm. A return at
+    is linear onto the 0..255 observation, one step being ~1.2 cm. A return at
     or below the street level reads 0, so the road surface the point-cloud pass
     has dropped and everything under it are the same empty value, and whatever
     stands above it - a curb, a wall, another car - sticks out. Returns higher

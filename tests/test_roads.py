@@ -809,6 +809,74 @@ def test_navigraph_road_normal_at():
     assert np.allclose(nav2.road_normal_at([0.0, 0.0, 0.5]), n)
 
 
+def test_navigraph_surface_height_at():
+    # the height of the road surface directly under the car, measured along the
+    # BEV's up axis - the street level the BEV's height range is anchored on
+    nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)]))
+    up = [0.0, 0.0, 1.0]
+    # a car 0.5 m above a flat road at z = 0: the surface is 0.5 m below it
+    assert nav.surface_height_at([0.0, 0.0, 0.5], up) == pytest.approx(-0.5)
+    # a point on the surface itself: 0
+    assert nav.surface_height_at([10.0, 0.0, 0.0], up) == pytest.approx(0.0)
+    # below the surface the height is positive (the range runs upward)
+    assert nav.surface_height_at([10.0, 0.0, -2.0], up) == pytest.approx(2.0)
+    # off the network (past the half-width + tolerance, or no segment nearby)
+    assert nav.surface_height_at([0.0, 6.0, 0.5], up) is None
+    assert nav.surface_height_at([100.0, 0.0, 0.5], up) is None
+    assert Navigraph(_navigraph_data([])).surface_height_at([0, 0, 0], up) is None
+    # an up axis edge-on to the surface: the line through the car never meets
+    # the plane, so there is no height to report
+    assert nav.surface_height_at([0.0, 0.0, 0.5], [1.0, 0.0, 0.0]) is None
+    # the nearest ribbon wins: a road under the car and one 10 m to the side
+    nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0),
+                                    ((-50, 10, 2), (50, 10, 2), 4.0)]))
+    assert nav.surface_height_at([0.0, 0.0, 1.0], up) == pytest.approx(-1.0)
+
+
+def test_navigraph_surface_height_at_grade():
+    # a road sloping up at dz/dx = 0.5 (26.6 deg), the car at its midpoint. The
+    # height is measured along the given up axis, so the same point reads
+    # differently along the world up and along the road normal
+    nav = Navigraph(_navigraph_data([((-20, 0, -10), (20, 0, 10), 4.0)]))
+    n = np.array([-1.0, 0.0, 2.0]) / np.sqrt(5.0)   # the road's surface normal
+    pos = np.array([0.0, 0.0, 0.0]) + 0.5 * n       # 0.5 m above the surface
+    assert nav.surface_height_at(pos, n) == pytest.approx(-0.5)
+    # along the world up the vertical line to the tilted plane is longer by
+    # 1 / cos(26.6 deg)
+    assert nav.surface_height_at(pos, [0.0, 0.0, 1.0]) == \
+        pytest.approx(-0.5 / np.sqrt(0.8))
+
+
+def test_remove_road_surface_anchors_street_level_at_the_car():
+    # the street level the BEV's height range starts from is the surface under
+    # the car, not the average of every dropped return: on a grade the surface
+    # further along the road is metres below the car, and averaging it would
+    # drag the whole height scale down
+    from types import SimpleNamespace
+
+    from beamng_tech_env.core.rig import VehicleRig
+
+    # a road sloping down toward +x at dz/dx = -0.5, half-width 4; the car sits
+    # on it at the origin, where the surface is at z = 0
+    nav = Navigraph(_navigraph_data([((-20, 0, 10), (20, 0, -10), 4.0)]))
+    state = {"pos": [0.0, 0.0, 0.0], "dir": [1.0, 0.0, 0.0],
+             "up": [0.0, 0.0, 1.0], "vel": [10.0, 0.0, 0.0]}
+    pc = np.array([
+        [0.0, 0.0, 0.0],      # the surface under the car
+        [5.0, 0.0, -2.5],     # the surface further along the grade
+        [10.0, 0.0, -5.0],    # ... and further still
+        [15.0, 0.0, -7.5],    # ... and further still
+        [10.0, 0.0, -4.5],    # a curb half a metre above the surface -> kept
+    ], np.float32)
+    rig = VehicleRig()
+    rig.beamng = object()
+    rig._navigraph = nav
+    rig.vehicle = SimpleNamespace(state=state)
+    out = rig._remove_road_surface(pc.copy())
+    assert out.shape[0] == 1
+    assert rig._street_z == pytest.approx(0.0, abs=1e-6)
+
+
 def test_remove_road_surface_skipped_off_road():
     # the road-surface flattening is skipped off-road: on-road the road-surface
     # returns are dropped (the BEV reads the road as empty), off-road they are

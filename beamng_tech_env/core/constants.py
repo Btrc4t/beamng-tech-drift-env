@@ -322,11 +322,11 @@ CAR_MASK_LAG_S = 0.05  # (s)
 CAR_MASK_LAG_MAX = 2.5  # (m) cap on the extra rear reach of the body box
 # the BEV's height axis: 0 is the local street level (the road surface under
 # the car), the range runs BEV_Z_RANGE metres up from it and maps linearly onto
-# the uint8 observation, so one step is BEV_Z_RANGE / 255 = ~3.9 cm. The street
+# the uint8 observation, so one step is BEV_Z_RANGE / 255 = ~1.2 cm. The street
 # level itself reads 0 (the road surface is dropped from the point cloud), so
 # everything that stands above it - a curb, a wall base, another car - is a
 # positive reading.
-BEV_Z_RANGE = 10.0  # (m) the vertical span of the BEV, measured from the street
+BEV_Z_RANGE = 3.0  # (m) the vertical span of the BEV, measured from the street
 BEV_MAX_HEIGHT = BEV_Z_RANGE  # (m) drop LiDAR returns above the top of the range
 BEV_ROAD_LEVEL = 0  # uint8: the street level, the value of a road cell
 # a return this far above the street level is a real obstacle rather than a
