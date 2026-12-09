@@ -58,17 +58,21 @@ WAYPOINT_MERGE_DIST = 2.0  # (m)
 # not the whole thing (see rig.route_waypoints / Route.active_gates)
 WAYPOINT_DEBUG_MAX_DIST = 100.0  # (m of route)
 # route start skip: the route's leading waypoints (gates) are treated as
-# already passed - the game's pathfinding can start with a segment that runs
-# backwards from the spawn (its start snap lands behind the car), so the car
-# would drive backwards through the first waypoints before heading to the goal.
-# That stretch is skipped only where the route provably doubles back: it either
-# turns more than ROUTE_SKIP_TURN_ANGLE at a waypoint, or comes back within
-# ROUTE_SKIP_BACK_DIST of ground it already ran through, heading the other way.
-# A route that never does either is driven whole - the search stops after
-# ROUTE_SKIP_WAYPOINTS waypoints and skips nothing, rather than assuming the
-# first N waypoints are behind the car. When the tail a cut leaves doubles back
-# again, it is cut the same way, up to the same total. The car then spawns at
-# the cut waypoint, facing along the tail's first stretch of centerline (see
+# already passed. Two things decide how many: the game's pathfinding can start
+# with a segment that runs backwards from the spawn (its start snap lands
+# behind the car), so the car would drive backwards through the first waypoints
+# before heading to the goal; and a fixed skip would make every episode start
+# at the same point of the route.
+# The provably doubled-back opening is always cut first: the route is walked
+# forward and cut at the first waypoint (of at most ROUTE_SKIP_WAYPOINTS) where
+# it either turns more than ROUTE_SKIP_TURN_ANGLE or comes back within
+# ROUTE_SKIP_BACK_DIST of ground it already ran through, heading the other way;
+# a tail that doubles back again is cut the same way. On top of that a random
+# number of further waypoints is skipped, so each episode starts partway down
+# its route - a cut is only taken when the tail it leaves is still longer than
+# ROUTE_MIN_LENGTH, so a full episode cannot traverse it. The two together
+# never exceed ROUTE_SKIP_WAYPOINTS. The car then spawns at the cut waypoint,
+# facing along the tail's first stretch of centerline (see
 # BeamNGTechEnv._apply_route_skip and _orient_to_route)
 ROUTE_SKIP_WAYPOINTS = 29
 # the waypoint turn (deg) that counts as the end of the backwards segment

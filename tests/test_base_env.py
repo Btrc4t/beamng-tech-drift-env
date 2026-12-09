@@ -345,6 +345,71 @@ def _long_route():
                              (1000.0, 0.0, 0.0))
 
 
+def _very_long_route():
+    """A 6 km straight route: long enough that the random start skip has room
+    to cut anywhere in its ROUTE_SKIP_WAYPOINTS budget."""
+    from test_roads import _navigraph_data
+
+    from beamng_tech_env.core.roads import Navigraph, Route
+    segs = [((100.0 * i, 0.0, 0.0), (100.0 * (i + 1), 0.0, 0.0), 3.5,
+             f"N{i}", f"N{i + 1}") for i in range(60)]
+    nav = Navigraph(_navigraph_data(segs))
+    return Route.from_points(nav, (0.0, 0.0, 0.0),
+                             [(100.0 * i, 0.0, 0.0) for i in range(61)],
+                             (6000.0, 0.0, 0.0))
+
+
+def test_apply_route_skip_skips_a_random_number_of_waypoints():
+    """A long route that never doubles back is still cut, at a waypoint drawn
+    at random: the skip count differs between seeds, stays within the
+    ROUTE_SKIP_WAYPOINTS cap, and the tail it leaves is always longer than
+    ROUTE_MIN_LENGTH, so a full episode cannot run to the route end."""
+    from beamng_tech_env.core.constants import (
+        ROUTE_MIN_LENGTH,
+        ROUTE_SKIP_WAYPOINTS,
+    )
+    from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
+
+    route = _very_long_route()
+    counts = set()
+    for seed in range(8):
+        env = BeamNGTechEnv()
+        try:
+            env.np_random = np.random.default_rng(seed)
+            env.rig.set_route(route)
+            spawn, skipped = env._apply_route_skip((0.0, 0.0, 0.0))
+            assert skipped, f"seed {seed} skipped nothing"
+            cut = env._route_skip_count
+            assert 0 < cut <= ROUTE_SKIP_WAYPOINTS, cut
+            tail = env.rig.route
+            assert tail.length >= ROUTE_MIN_LENGTH, tail.length
+            assert np.allclose(np.asarray(spawn, float),
+                               tail.waypoints[0], atol=1e-6)
+            counts.add(cut)
+        finally:
+            env.close()
+    assert len(counts) > 1, f"every seed skipped the same number: {counts}"
+
+
+def test_apply_route_skip_refuses_a_cut_below_the_minimum_length():
+    """A route with no room for a cut that keeps the tail long enough is driven
+    whole: the random skip never trades the minimum route length for a spawn
+    further down the road."""
+    from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
+
+    route = _long_route()   # 1 km: every cut leaves a tail shorter than 1.8 km
+    env = BeamNGTechEnv()
+    try:
+        env.np_random = np.random.default_rng(3)
+        env.rig.set_route(route)
+        spawn, skipped = env._apply_route_skip((0.0, 0.0, 0.0))
+        assert not skipped
+        assert spawn == (0.0, 0.0, 0.0)
+        assert env.rig.route is route
+    finally:
+        env.close()
+
+
 def test_apply_route_skip_leaves_a_forward_route_whole():
     """_apply_route_skip only cuts a route that doubles back: a straight route
     with no sharp turn and no return to its own start is driven whole, the
@@ -705,7 +770,8 @@ class _StubNav:
 def test_next_goal_draws_a_random_goal(monkeypatch):
     """route_random picks the route goal from the ranked candidates instead of
     always the farthest one: every candidate can win, so consecutive episodes
-    get different routes, while the default env still plans to the farthest."""
+    get different routes, while an env with route_random=False still plans to
+    the farthest."""
     from beamng_tech_env.envs import beamng_tech as bt
 
     waypoints = {
@@ -729,7 +795,7 @@ def test_next_goal_draws_a_random_goal(monkeypatch):
     assert drawn != {(3000.0, 0.0, 0.0)}
 
     # the same env without route_random always takes the farthest candidate
-    env = bt.BeamNGTechEnv()
+    env = bt.BeamNGTechEnv(route_random=False)
     try:
         env.driver.waypoints = waypoints
         env.np_random = np.random.default_rng(1)
@@ -753,7 +819,7 @@ def test_plan_route_chains_short_legs(monkeypatch):
     from beamng_tech_env.core.roads import Route
     from beamng_tech_env.envs import beamng_tech as bt
 
-    env = bt.BeamNGTechEnv()
+    env = bt.BeamNGTechEnv(route_random=False)
     try:
         env.np_random = np.random.default_rng(0)
         env.driver.waypoints = {

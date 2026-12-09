@@ -85,13 +85,14 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         instead of always the farthest one, so consecutive episodes run a
         different route (see _next_goal). Routes stay long: a goal that is too
         close is chained with further legs until the route reaches
-        ROUTE_MIN_LENGTH.
+        ROUTE_MIN_LENGTH. Set it to False to route every episode to the
+        farthest waypoint, which repeats the same route.
     """
 
     def __init__(self, render_mode=None, human_mode=False, ai_mode=False,
                  ai_speed=None, ai_aggression=0.3, host="localhost",
                  tcom_port=TCOM_PORT, launch=True, level=DEFAULT_LEVEL,
-                 distance_cap_kmh=None, route_random=False,
+                 distance_cap_kmh=None, route_random=True,
                  idle_spawn_chance=None):
         super().__init__(render_mode=render_mode, human_mode=human_mode,
                         ai_mode=ai_mode, host=host, tcom_port=tcom_port,
@@ -353,6 +354,10 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                 scored.append((-d, pos))
         if not scored:
             return None
+        # the shuffle before the sort makes equal-distance goals tie-break
+        # randomly instead of in waypoint insertion order
+        keys = list(keys)
+        self.np_random.shuffle(keys)
         scored.sort(key=lambda t: t[0])
         return [pos for _, pos in scored]
 
@@ -536,20 +541,43 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                 return i
         return None
 
+    def _random_route_skip(self, route, skipped):
+        """A random number of further waypoints to treat as already passed.
+
+        Any cut up to the remaining ROUTE_SKIP_WAYPOINTS budget is fair as long
+        as the tail it leaves is still longer than ROUTE_MIN_LENGTH, so a full
+        episode cannot run to its end; one of those cuts is drawn at random,
+        which is what makes consecutive episodes start at different points of
+        the same route. None when no cut leaves a tail long enough."""
+        limit = min(ROUTE_SKIP_WAYPOINTS - skipped,
+                    route.waypoints.shape[0] - 2)
+        if limit <= 0:
+            return None
+        gate_s = route.gate_s
+        cuts = [i for i in range(1, limit + 1)
+                if route.length - float(gate_s[i]) >= ROUTE_MIN_LENGTH]
+        if not cuts:
+            return None
+        return int(self.np_random.choice(cuts))
+
     def _apply_route_skip(self, spawn_pos):
-        """Skip the route's leading segment, but only when the route really
-        doubles back: the game's pathfinding can start with a segment that runs
-        backwards from the spawn (its start snap lands behind the car), so the
-        car would drive backwards through the first waypoints before heading to
-        the goal. The route is walked forward from the spawn and cut where the
-        doubled-back stretch ends: the first waypoint (of at most
-        ROUTE_SKIP_WAYPOINTS) where the route either turns more than
-        ROUTE_SKIP_TURN_ANGLE or comes back over ground it already covered
-        (see _leading_detour). A cut can leave a tail that doubles back again
-        (the detour continues past the first turn), so the tail is checked the
-        same way and cut again, until ROUTE_SKIP_WAYPOINTS waypoints in total
-        have been treated as passed. A route that does neither is driven whole:
-        the spawn is not moved and nothing is assumed to be behind the car. The
+        """Skip the route's leading segment.
+
+        The game's pathfinding can start with a segment that runs backwards from
+        the spawn (its start snap lands behind the car), so the car would drive
+        backwards through the first waypoints before heading to the goal. The
+        route is walked forward from the spawn and cut where the doubled-back
+        stretch ends: the first waypoint (of at most ROUTE_SKIP_WAYPOINTS) where
+        the route either turns more than ROUTE_SKIP_TURN_ANGLE or comes back
+        over ground it already covered (see _leading_detour). A cut can leave a
+        tail that doubles back again (the detour continues past the first turn),
+        so the tail is checked the same way and cut again, until
+        ROUTE_SKIP_WAYPOINTS waypoints in total have been treated as passed.
+        On top of that a random number of further waypoints is skipped (see
+        _random_route_skip), so each episode starts partway down its route. A
+        route that neither doubles back nor has room for a random cut is driven
+        whole: the spawn is not moved and nothing is assumed to be behind the
+        car. The
         rig's route is replaced by the tail (Route.tail - its progress,
         centerline and gates restart at the cut) and the spawn moves to the cut
         waypoint; the caller then re-orients the spawn to the tail's first
@@ -569,6 +597,12 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                 break
             route = tail
             skipped += cut
+        extra = self._random_route_skip(route, skipped)
+        if extra is not None:
+            tail = route.tail(extra)
+            if tail is not None:
+                route = tail
+                skipped += extra
         self._route_skip_count = skipped
         if skipped == 0:
             _dbg("reset: route skip: the route does not double back; "
