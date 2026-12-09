@@ -61,16 +61,15 @@ def make_action_space():
     constants.steering_position_from_action): the larger axis sets the direction
     and the difference between the two sets how far, so equal values leave the
     wheel centred. The gears are one [0, 1] value per allowed gear (reverse,
-    1st-4th); the gear with the max value is selected, and none reaching 0.5
-    means neutral (see constants.action_to_gear). That same gear value is the
-    throttle: there is no separate throttle pedal, the gear the agent picks also
-    says how much to accelerate by (see constants.pedals_from_action), so a gear
-    can never be engaged with the throttle shut. The brake and the parking brake
-    are their own pedals, and the env applies only the pedal that wins: the
-    gear's throttle only gets through if it beats the brake, and the parking
-    brake only if the throttle does not overpower it. Shared by the live env and
-    the remote client (envs/remote.py) so the two always agree on the action
-    layout.
+    1st-4th); the gear with the max value is selected, and all zeros means
+    neutral (see constants.action_to_gear). That same gear value is the throttle
+    when it reaches GEAR_ENGAGE; below it the gear is still requested but its
+    throttle is shut. There is no separate throttle pedal (see
+    constants.pedals_from_action). The brake and the parking brake are their own
+    pedals, and the env applies only the pedal that wins: the gear's throttle only
+    gets through if it beats the brake, and the parking brake only if the throttle
+    does not overpower it. Shared by the live env and the remote client
+    (envs/remote.py) so the two always agree on the action layout.
     """
     n_gears = len(ALLOWED_GEARS)
     low = np.concatenate([np.zeros(STEERING_AXES, dtype=np.float32),
