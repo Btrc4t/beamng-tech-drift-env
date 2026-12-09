@@ -45,10 +45,11 @@ DISTANCE_REWARD_MAX_DELTA = DISTANCE_REWARD_MAX_KMH / 3.6 * TICK_DT  # m per tic
 DRIFT_REWARD_PCT = 0.25
 DRIFT_REWARD_MAX = 0.8  # reward ceiling from drifting in a single step
 # reward deadband: a total whose absolute value is below this is rounded to 0.
-# It is meant for the per-step jitter of a parked car (well under a millimetre
-# of route progress), not for slow driving: anything above it is real movement,
-# forward or backward, and has to reach the agent with its sign.
-REWARD_DEADBAND = 0.001
+# It is meant for the per-step jitter of a parked car (a parked car drifts well
+# under a centimetre of route progress, which at WAYPOINT_RATE is under 0.01 of
+# reward), not for slow driving: anything above it is real movement, forward or
+# backward, and has to reach the agent with its sign.
+REWARD_DEADBAND = 0.005
 # waypoint merging: consecutive route waypoints (gates) closer than this are
 # merged at their midpoint (a graph node boundary can land within a couple of
 # metres of a 10 m grid target, and two nearly coincident gates are a
