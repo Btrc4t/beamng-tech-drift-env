@@ -1,18 +1,22 @@
 """Pure-math tests for the LiDAR bird's-eye view (``lidar_bev``).
 
 These tests do not launch BeamNG.drive; they feed a synthetic point cloud to
-``lidar_bev`` and check the height filtering: tunnel/overpass ceilings (returns
-well above the car) must be dropped so they don't read as obstacles, while real
-low obstacles (walls, curbs) and the road must be kept.
+``lidar_bev`` and check the height filtering: the height range starts at the
+street level (0) and runs BEV_Z_RANGE metres up, so the road surface reads the
+street level and a curb, a wall or a ceiling above the range are handled as the
+correction expects.
 """
 import numpy as np
 import pytest
 
 from beamng_tech_env.core.constants import (
+    BEV_CURB_HEIGHT,
+    BEV_CURB_LEVEL,
     BEV_MAX_HEIGHT,
     BEV_N,
     BEV_N_RAW,
     BEV_ROAD_LEVEL,
+    BEV_Z_RANGE,
     CAR_LEN,
     CAR_MASK_LAG_MAX,
     CAR_MASK_LAG_S,
@@ -63,31 +67,51 @@ def test_road_is_road_level():
 
 
 def test_ceiling_only_cell_is_not_an_obstacle():
-    # a return well above BEV_MAX_HEIGHT (a tunnel/overpass ceiling) is dropped,
-    # leaving the cell at the road level rather than a bright obstacle
-    obs = render([[20.0, 5.0, 5.0]])
+    # a return above the top of the height range (a tunnel/overpass ceiling) is
+    # dropped, leaving the cell at the street level rather than a raised cell
+    obs = render([[20.0, 5.0, BEV_MAX_HEIGHT + 3.0]])
     r, c = obs_rc(20.0, 5.0)
     assert obs[r, c] == BEV_ROAD_LEVEL
 
 
-def test_ceiling_does_not_override_road():
-    # a cell with both a road return and a ceiling return must show the road,
-    # not the ceiling (which would clamp to the max and read as an obstacle)
-    obs = render([[10.0, 0.0, 0.0], [10.0, 0.0, 5.0]])
+def test_ceiling_above_the_range_does_not_override_road():
+    # a cell with both a road return and a ceiling above the range shows the
+    # street level: the ceiling is dropped, the road is the street level
+    obs = render([[10.0, 0.0, 0.0], [10.0, 0.0, BEV_MAX_HEIGHT + 3.0]])
     r, c = obs_rc(10.0, 0.0)
     assert obs[r, c] == BEV_ROAD_LEVEL
 
 
+def test_height_is_measured_from_the_street_level():
+    # the zero of the range is the street level, not the car: the car sits ~0.5 m
+    # above the road, so a point below the car is still a positive height when it
+    # is above the street level
+    obs = bev_to_obs(downscale_bev(lidar_bev(np.array([[10.0, 0.0, -0.3]], np.float32),
+                                           STATE, DRIFT, street_z=-0.5)))[0]
+    r, c = obs_rc(10.0, 0.0)
+    assert obs[r, c] == round(0.2 * 255 / BEV_Z_RANGE)   # a 20 cm curb
+    # everything at or below the street level reads the street level
+    assert render([[10.0, 0.0, -1.0]])[obs_rc(10.0, 0.0)] == BEV_ROAD_LEVEL
+
+
+def test_curb_sticks_out_of_the_street():
+    # with a 10 m range one uint8 step is ~3.9 cm, so a curb stands a handful of
+    # steps above the empty road instead of being clipped to it
+    obs = render([[10.0, 0.0, BEV_CURB_HEIGHT]])
+    r, c = obs_rc(10.0, 0.0)
+    assert obs[r, c] >= BEV_CURB_LEVEL > BEV_ROAD_LEVEL
+
+
 def test_low_obstacle_is_kept():
-    # a return at or below BEV_MAX_HEIGHT (a wall/curb) is a real obstacle and
-    # must read brighter than the road
+    # a return above the street level (a wall/curb) is a real obstacle and
+    # must read above the road
     obs = render([[-10.0, 0.0, 1.0]])
     r, c = obs_rc(-10.0, 0.0)
     assert obs[r, c] > BEV_ROAD_LEVEL
 
 
 def test_tall_wall_is_kept():
-    # a wall taller than BEV_MAX_HEIGHT still reads as an obstacle: it has
+    # a wall taller than the range still reads as an obstacle: it has
     # returns from the ground up, so the per-cell max keeps the low ones and the
     # height cap only trims the top, not the detection
     wall = [[10.0, 0.0, z] for z in (0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0)]
@@ -109,7 +133,7 @@ def test_car_body_returns_are_dropped():
     # the car's own body returns (the roof LiDAR catches the car, mostly the
     # rear) are dropped at the point-cloud stage: a return inside the body
     # box (x/y footprint AND the body-height z band) leaves its cell at the
-    # road level, not a bright obstacle
+    # street level, not a raised obstacle
     obs = render([[0.0, 0.0, 1.2]])            # on the roof, in the body box
     r, c = obs_rc(0.0, 0.0)
     assert obs[r, c] == BEV_ROAD_LEVEL
@@ -609,8 +633,9 @@ def test_downscale_batches_and_leaves_an_obs_sized_grid_alone():
     raw[0, 8, 8] = 1.0
     pooled = downscale_bev(raw)
     assert pooled.shape == (2, BEV_N, BEV_N)
-    assert pooled[0, 2, 2] == 1.0
-    assert np.isnan(pooled[1, 2, 2])
+    cell = BEV_N_RAW // BEV_N          # the raw cells one obs cell pools
+    assert pooled[0, 8 // cell, 8 // cell] == 1.0
+    assert np.isnan(pooled[1, 8 // cell, 8 // cell])
     grid = np.full((BEV_N, BEV_N), 0.5, np.float32)
     assert np.array_equal(downscale_bev(grid), grid)
 

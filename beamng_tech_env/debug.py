@@ -5,7 +5,7 @@ overlaid, plus the action and the telemetry), but live and async: the agent
 loop never renders. The window shows the (road-corrected) LiDAR BEV with the
 road surface edge outlines (the navigraph segments that fill the road cells)
 and its beams, and the telemetry panel on the right. ``DebugWindow.update`` snapshots the small
-frame payload (one 64x64 BEV plus a handful of scalars) into a single-slot
+frame payload (one 128x128 BEV plus a handful of scalars) into a single-slot
 queue and returns without blocking; a daemon thread renders with plain
 cv2/numpy (no matplotlib) and shows the window. If the thread falls behind,
 frames are dropped, so the loop is paced by the game, not by the display.
@@ -77,7 +77,8 @@ def make_layout(width=960):
     """Pixel layout for a 16:9 window: the square LiDAR BEV on the left (as
     large as it fits, at x=0), the telemetry panel on the right, and the beam
     ray unit vectors in pixels per metre. Grid convention (see
-    wrappers.bev_to_beams): row 0 = forward, col 0 = left, 1.25 m per cell."""
+    wrappers.bev_to_beams): row 0 = forward, col 0 = left, and a cell is
+    2 * LIDAR_MAX_DIST / BEV_N metres across."""
     height = width * 9 // 16
     bev_px = min(height, width - PANEL_MIN_W - 32)
     gap = 16

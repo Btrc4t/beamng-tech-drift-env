@@ -612,20 +612,21 @@ def test_navigraph_to_bev_no_road_near():
 
 def test_navigraph_road_surface_mask():
     # a straight road along X at Y=0, Z=0, half-width 4; the car is on it at
-    # the origin. Returns within ROAD_SURFACE_TOL (0.5 m) of the road surface
+    # the origin. Returns within ROAD_SURFACE_TOL (10 cm) of the road surface
     # are masked (dropped from the point cloud), the rest are kept: on the
     # surface the test is the vertical gap, off the edge it is the 3-D
-    # distance to the nearest edge.
+    # distance to the nearest edge. The tolerance has to stay under a curb's
+    # height, so a curb 20 cm up survives the drop.
     nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)]))
     pos = [0.0, 0.0, 0.0]
     pc = np.array([
         [0.0, 0.0, 0.0],     # on the surface -> dropped
-        [0.0, 0.0, 0.4],     # 0.4 m above -> dropped
-        [0.0, 0.0, 0.6],     # 0.6 m above -> kept
-        [0.0, 0.0, -0.4],    # 0.4 m below -> dropped
+        [0.0, 0.0, 0.08],    # 8 cm above -> dropped
+        [0.0, 0.0, 0.2],     # a curb 20 cm above -> kept
+        [0.0, 0.0, -0.08],   # 8 cm below -> dropped
         [0.0, 3.0, 0.0],     # 3 m lateral, on the road -> dropped
-        [0.0, 4.4, 0.0],     # 0.4 m off the edge -> dropped
-        [0.0, 5.0, 0.0],     # 1 m off the edge -> kept
+        [0.0, 4.08, 0.0],    # 8 cm off the edge -> dropped
+        [0.0, 4.2, 0.0],     # 20 cm off the edge -> kept
     ])
     assert nav.road_surface_mask(pc, pos).tolist() == \
         [True, True, False, True, True, True, False]
@@ -646,10 +647,10 @@ def test_navigraph_road_surface_mask_inclined():
     # car is on it at x=-25 (the road surface is at z=-12.5 there). The car and
     # its roof LiDAR are inclined relative to this road, so the gap to the
     # surface is measured along the road surface normal, not world Z: a return
-    # 0.53 m straight up (world Z) from the surface is only 0.53*cos(26.6 deg)
-    # = 0.474 m from it along the normal - within the 0.5 m tolerance, so it is
-    # dropped, where a world-Z gap test would keep it (0.53 > 0.5). A return
-    # 0.6 m straight up is 0.536 m along the normal - beyond the tolerance, so
+    # 0.11 m straight up (world Z) from the surface is only 0.11*cos(26.6 deg)
+    # = 0.098 m from it along the normal - within the 10 cm tolerance, so it is
+    # dropped, where a world-Z gap test would keep it (0.11 > 0.1). A return
+    # 0.15 m straight up is 0.134 m along the normal - beyond the tolerance, so
     # it is kept.
     nav = Navigraph(_navigraph_data([((-50, 0, -25), (50, 0, 25), 4.0)]))
     pos = [-25.0, 0.0, -12.5]
@@ -659,10 +660,10 @@ def test_navigraph_road_surface_mask_inclined():
     s = np.array([-25.0, 0.0, -12.5])   # on the surface under the car
     pc = np.array([
         s,                    # on the surface -> dropped
-        s + 0.4 * normal,     # 0.4 m along the normal -> dropped
-        s + 0.6 * normal,     # 0.6 m along the normal -> kept
-        s + [0.0, 0.0, 0.53], # 0.53 m world-Z up (0.474 m along the normal) -> dropped
-        s + [0.0, 0.0, 0.6],  # 0.6 m world-Z up (0.536 m along the normal) -> kept
+        s + 0.08 * normal,    # 8 cm along the normal -> dropped
+        s + 0.12 * normal,    # 12 cm along the normal (a curb) -> kept
+        s + [0.0, 0.0, 0.11], # 0.11 m world-Z up (0.098 m along the normal) -> dropped
+        s + [0.0, 0.0, 0.15], # 0.15 m world-Z up (0.134 m along the normal) -> kept
         s + [0.0, 3.8, 0.0],  # 3.8 m lateral, on the road -> dropped
         s + [0.0, 5.0, 0.0],  # 1 m off the edge -> kept
     ])
@@ -674,9 +675,9 @@ def test_navigraph_road_surface_mask_banked():
     # A straight road along X, half-width 4, banked 10 deg to the left (the
     # surface normal tilts toward +Y). The navigraph carries the per-node
     # surface normal, so the ribbon follows the bank: a return on the banked
-    # surface 3 m to the left (0.52 m below the flat ribbon) is dropped,
-    # where the flat ribbon (the fallback without node normals) would keep
-    # it (0.52 > 0.5).
+    # surface 3 m to the left (0.52 m below the flat ribbon) is dropped by the
+    # banked ribbon, where the flat ribbon (the fallback without node normals)
+    # would keep it (0.52 > 0.1).
     bank = np.deg2rad(10.0)
     n = np.array([0.0, np.sin(bank), np.cos(bank)])
     nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)],
@@ -686,8 +687,8 @@ def test_navigraph_road_surface_mask_banked():
     pc = np.array([
         s,                           # on the surface -> dropped
         [0.0, 3.0, -3.0 * np.tan(bank)],  # on the banked surface -> dropped
-        s + 0.4 * n,                 # 0.4 m along the banked normal -> dropped
-        s + 0.6 * n,                 # 0.6 m along the banked normal -> kept
+        s + 0.08 * n,                # 8 cm along the banked normal -> dropped
+        s + 0.12 * n,                # 12 cm along the banked normal -> kept
         [0.0, 3.0, 0.0],             # 0.52 m above the banked surface -> kept
     ])
     assert nav.road_surface_mask(pc, [0, 0, 0]).tolist() == \
@@ -880,16 +881,18 @@ def test_navigraph_load_without_normals(tmp_path):
 
 
 def test_navigraph_to_bev_merge_margin_fills_gap():
-    # two parallel 0.4 m surfaces 0.2 m apart (a lane divider): the gap is
-    # off-road unmerged, drivable with merge_margin=0.25 (each surface grows
-    # 0.25 m, so surfaces < 0.5 m apart merge)
+    # two parallel surfaces with a gap between them (a lane divider): the cell
+    # in the gap is off-road unmerged, drivable once every surface is grown by
+    # merge_margin. The geometry scales with the grid, so the gap lands on a
+    # cell center whatever BEV_N is
+    cell = 2.0 * LIDAR_MAX_DIST / BEV_N
     nav = Navigraph(_navigraph_data([
-        ((0, -0.3, 0), (10, -0.3, 0), 0.2),
-        ((0, 0.3, 0), (10, 0.3, 0), 0.2),
+        ((0, -cell, 0), (10, -cell, 0), cell / 4),
+        ((0, cell, 0), (10, cell, 0), cell / 4),
     ]))
     pos, fwd, left = [5, 0, 0], [1, 0, 0], [0, 1, 0]
     unmerged = nav.to_bev(pos, fwd=fwd, left=left)
-    merged = nav.to_bev(pos, fwd=fwd, left=left, merge_margin=0.25)
+    merged = nav.to_bev(pos, fwd=fwd, left=left, merge_margin=cell / 2)
     # the merge only grows the surface (a dilation), never shrinks it
     assert (merged > 0.5).sum() > (unmerged > 0.5).sum()
     # the gap cell (between the surfaces) is off-road unmerged...

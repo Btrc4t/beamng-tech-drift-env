@@ -11,11 +11,12 @@ import numpy as np
 
 from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
-    BEV_AGGRESSIVE_LEVEL,
+    BEV_CURB_LEVEL,
     BEV_MAX_HEIGHT,
     BEV_N,
     BEV_N_RAW,
     BEV_ROAD_LEVEL,
+    BEV_Z_RANGE,
     CAR_LEN,
     CAR_MASK_LAG_MAX,
     CAR_MASK_LAG_S,
@@ -32,8 +33,6 @@ from beamng_tech_env.core.constants import (
     LIDAR_MAX_DIST,
     MAX_GEAR,
     TRAVEL_ALIGN_MIN_KPH,
-    Z_HI,
-    Z_LO,
 )
 
 
@@ -227,17 +226,23 @@ def car_body_box(drift):
 
 
 def lidar_bev(pc, state, drift, n=BEV_N_RAW, range_m=LIDAR_MAX_DIST, rot=None,
-              gear=0, in_car_frame=False, rotation_angle=None):
+              gear=0, in_car_frame=False, rotation_angle=None, street_z=0.0):
     """Bird's eye view height grid: the car is in the center, the grid spans
     [-range_m, +range_m] around it, values are the highest LiDAR return per
-    cell clamped to [0, 1] (0.5 = road level). Returns higher than
-    BEV_MAX_HEIGHT (tunnel/overpass ceilings) are dropped so they don't read
-    as obstacles. The grid is aligned with the travel direction (rotated by
-    the drift angle, damped toward the car's heading below
-    TRAVEL_ALIGN_MIN_KPH - see bev_rotation_angle). The car is not painted:
-    its own body returns (the roof LiDAR catches the car, mostly the rear)
-    are dropped at the point-cloud stage by the body box, so a wall right at
-    the car's edge keeps its points (outside the box) and the beams
+    cell measured from the local street level (``street_z``, the z of the road
+    surface under the car in the BEV frame) and clamped to [0, 1], so 0 is the
+    street level itself and 1 is ``BEV_Z_RANGE`` metres above it - the mapping
+    is linear onto the 0..255 observation, one step being ~3.9 cm. A return at
+    or below the street level reads 0, so the road surface the point-cloud pass
+    has dropped and everything under it are the same empty value, and whatever
+    stands above it - a curb, a wall, another car - sticks out. Returns higher
+    than BEV_MAX_HEIGHT (above the top of the range: tunnel/overpass ceilings)
+    are dropped so they don't read as obstacles. The grid is aligned with the
+    travel direction (rotated by the drift angle, damped toward the car's
+    heading below TRAVEL_ALIGN_MIN_KPH - see bev_rotation_angle). The car is
+    not painted: its own body returns (the roof LiDAR catches the car, mostly
+    the rear) are dropped at the point-cloud stage by the body box, so a wall
+    right at the car's edge keeps its points (outside the box) and the beams
     (wrappers.bev_to_beams) read the grid as-is, with no car mask. The box is
     wide in x/y and narrow in z (CAR_Z_LO..CAR_Z_HI, the body height the roof
     LiDAR sees), so the roof line, the spoiler and the rear window are cut while
@@ -254,6 +259,11 @@ def lidar_bev(pc, state, drift, n=BEV_N_RAW, range_m=LIDAR_MAX_DIST, rot=None,
     ``n`` is the grid size: the default is the LiDAR's own BEV_N_RAW grid, and
     what the policy sees is the downscale of it (downscale_bev, applied by the
     caller in core.rig.get_obs).
+
+    ``street_z`` is the z of the local street level (the road surface under the
+    car) in the BEV frame, metres relative to the car's position; 0 (the
+    default) means the car's own height is the zero of the range, which is what
+    the offline tests and the off-road case use.
     """
     angle = (float(rotation_angle) if rotation_angle is not None
              else bev_rotation_angle(drift, gear))
@@ -288,9 +298,9 @@ def lidar_bev(pc, state, drift, n=BEV_N_RAW, range_m=LIDAR_MAX_DIST, rot=None,
     dx, dy = x * c - y * s, x * s + y * c
     ix = ((dx + range_m) * n / (2 * range_m)).astype(int)
     iy = ((dy + range_m) * n / (2 * range_m)).astype(int)
-    m = (ix >= 0) & (iy >= 0) & (ix < n) & (iy < n) & (z <= BEV_MAX_HEIGHT)
+    m = (ix >= 0) & (iy >= 0) & (ix < n) & (iy < n) & (z <= street_z + BEV_MAX_HEIGHT)
     cell = (n - 1 - iy[m]) * n + ix[m]
-    h = np.clip((z[m] - Z_LO) / (Z_HI - Z_LO), 0.0, 1.0)
+    h = np.clip((z[m] - street_z) / BEV_Z_RANGE, 0.0, 1.0)
     # max height per cell in one O(N) pass via an unbuffered ufunc;
     # ~3-4x faster than argsort + unique + reduceat on a full point cloud
     out_flat = np.full(n * n, -np.inf, np.float32)
@@ -326,24 +336,25 @@ def downscale_bev(grid, n=BEV_N):
 def bev_to_obs(grid):
     """[0, 1] float BEV grid (NaN = no LiDAR return) -> the uint8 observation.
 
-    Empty cells become the road level (0.5 -> BEV_ROAD_LEVEL); a leading
-    channel dim is added so SB3's CombinedExtractor sees a 3-D image space
-    and runs a CNN on the BEV instead of flattening it.
+    Empty cells become the street level (BEV_ROAD_LEVEL); a leading channel dim
+    is added so SB3's CombinedExtractor sees a 3-D image space and runs a CNN on
+    the BEV instead of flattening it.
     """
-    grid = np.nan_to_num(grid, nan=0.5)
+    grid = np.nan_to_num(grid, nan=BEV_ROAD_LEVEL / 255.0)
     return (np.clip(grid, 0.0, 1.0) * 255).round().astype(np.uint8)[None, ...]
 
 
 def correct_lidar_bev(bev, road):
-    """The road-corrected LiDAR BEV: the road network fills the road surface
-    with the road level, everything else stays as the LiDAR saw it.
+    """The road-corrected LiDAR BEV: the road network flattens the street level
+    on the road surface, everything else stays as the LiDAR saw it.
 
-    Every cell the road mask marks drivable is set to exactly
-    BEV_ROAD_LEVEL, except the most aggressive obstacles (returns above
-    BEV_AGGRESSIVE_LEVEL), which are kept; off-road cells are untouched.
-    ``bev`` is a uint8 LiDAR BEV ((1, n, n) or (n, n)); ``road`` a road mask
-    (1.0 = drivable, same grid convention as the LiDAR BEV) or None (no
-    correction, ``bev`` returned as-is). The beams are computed on the
+    Every cell the road mask marks drivable whose reading is below the curb
+    level (empty, or a road-surface leftover the point-cloud pass missed) is
+    set to the street level; a reading at or above it - a curb, a wall's base,
+    another car - is kept, so curbs still stick out of the road. Off-road cells
+    are untouched. ``bev`` is a uint8 LiDAR BEV ((1, n, n) or (n, n)); ``road``
+    a road mask (1.0 = drivable, same grid convention as the LiDAR BEV) or None
+    (no correction, ``bev`` returned as-is). The beams are computed on the
     result (wrappers.bev_to_beams).
     """
     if road is None:
@@ -352,7 +363,7 @@ def correct_lidar_bev(bev, road):
     road = np.asarray(road, float)
     if road.ndim == 3 and road.shape[0] == 1:
         road = road[0]
-    fill = (road > 0.5) & (bev <= BEV_AGGRESSIVE_LEVEL)
+    fill = (road > 0.5) & (bev < BEV_CURB_LEVEL)
     return np.where(fill, BEV_ROAD_LEVEL, bev).astype(bev.dtype, copy=False)
 
 
@@ -425,7 +436,7 @@ def state_snapshot(state):
 
 
 def neutral_obs():
-    """A zeroed observation with the BEV at the road level, used to end an
+    """A zeroed observation with the BEV at the street level, used to end an
     episode when a recovery leaves no usable sensor data.
 
     Every channel is a plain numpy array, like the env's other observations.
@@ -440,7 +451,8 @@ def neutral_obs():
         "gear":        np.zeros(1, dtype=np.float32),
         "ffb":         np.zeros(1, dtype=np.float32),
         "steering":    np.zeros(1, dtype=np.float32),
-        "bev":         bev_to_obs(np.full((BEV_N, BEV_N), 0.5, np.float32)),
+        "bev":         bev_to_obs(np.full((BEV_N, BEV_N),
+                                         BEV_ROAD_LEVEL / 255.0, np.float32)),
     }
     return {k: v for k, v in obs.items()}
 

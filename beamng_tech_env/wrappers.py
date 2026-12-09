@@ -1,6 +1,6 @@
 """Observation wrappers: ultrasonic beams and the route channels.
 
-The env's BEV (64x64 uint8) is kept as-is; this module derives compact
+The env's BEV (128x128 uint8) is kept as-is; this module derives compact
 observations from the env:
 
 - **beams** (BeamsWrapper): 20 radial distances sweeping the whole circle -
@@ -17,24 +17,28 @@ observations from the env:
   NEXT / ATTACK / TURNS, normalized into [-1, 1].
 
 An obstacle (for the beams) is a LiDAR return more than ~15 cm above the
-local road level (curbs and sidewalks count). The road level is the median
-of the returns in a central band around the car, estimated per frame: the
-road tilts in the car frame because the vehicle banks while drifting, so
-the nominal level (128) alone would misread a banked road as an obstacle.
+local street level (curbs and sidewalks count). The street level is the zero
+of the BEV's height range, so the road surface itself reads empty; the level is
+still estimated per frame as the median of the returns in a central band around
+the car, because the road tilts in the car frame when the vehicle banks while
+drifting and the nominal level (0) alone would misread a banked road as an
+obstacle.
 
 Usage:
     from beamng_tech_env.wrappers import BeamsWrapper, RouteObsWrapper
     env = RouteObsWrapper(env)     # obs: + "next" / "attack" / "turns"
     env = BeamsWrapper(env)        # obs: "bev" swapped for "beams"
-    beams = bev_to_beams(obs["bev"])  # dataset side, (T,1,64,64) -> (T,20)
+    beams = bev_to_beams(obs["bev"])  # dataset side, (T,1,128,128) -> (T,20)
 """
 import gymnasium as gym
 import numpy as np
 
 from beamng_tech_env.core.constants import (
     BEAM_ANGLES,
+    BEV_CURB_LEVEL,
     BEV_N,
     BEV_ROAD_LEVEL,
+    BEV_Z_RANGE,
     LIDAR_MAX_DIST,
     N_BEAMS,
     NEXT_DELTA_MAX,
@@ -44,16 +48,16 @@ from beamng_tech_env.core.constants import (
 _CELL = 2.0 * LIDAR_MAX_DIST / BEV_N
 
 # road-level estimation: the median of the returns in this central band
-# (the road under and around the car); returns outside this value range are
-# walls/ceilings, not road. The tables are plain numpy, as is the beam math
-# itself (see _grid).
+# (the road under and around the car); returns higher than _ROAD_MAX (about a
+# metre above the street level) are walls/ceilings, not road. The tables are
+# plain numpy, as is the beam math itself (see _grid).
 _XG = -LIDAR_MAX_DIST + (np.arange(BEV_N) + 0.5) * _CELL
 _YG = LIDAR_MAX_DIST - (np.arange(BEV_N) + 0.5) * _CELL
 _X, _Y = np.meshgrid(_XG, _YG)
 _ROAD_CENTER = (np.abs(_X) < 4.0) & (np.abs(_Y) < 8.0)
-_ROAD_LO, _ROAD_HI = 60, 220
-# a return this far (~15 cm) above the road level is an obstacle
-_ROAD_MARGIN = 19
+_ROAD_MAX = int(1.0 * 255 // BEV_Z_RANGE)
+# a return this far (~15 cm, BEV_CURB_HEIGHT) above the road level is an obstacle
+_ROAD_MARGIN = BEV_CURB_LEVEL
 
 
 def _beam_table():
@@ -88,27 +92,26 @@ _CENTER = (_ROWS == _ROWS[:, 0][:, None]) & (_COLS == _COLS[:, 0][:, None])
 def _grid(bev):
     """The BEV as a CPU numpy grid without its leading channel dim.
 
-    (1, 64, 64) -> (64, 64), batched (..., 1, 64, 64) -> (..., 64, 64). The
-    beam math is a handful of arrays this small, so plain numpy is enough.
+    (1, n, n) -> (n, n), batched (..., 1, n, n) -> (..., n, n). The beam math is
+    a handful of arrays this small, so plain numpy is enough.
     """
     return bev[..., 0, :, :] if (bev.ndim >= 3 and bev.shape[-3] == 1) else bev
 
 
 def _road_levels(grid):
-    """Per-frame road level (one per BEV): the median of the road-like
-    returns in the central band. Frames without such returns fall back to
-    the nominal level (128)."""
+    """Per-frame street level (one per BEV): the median of the returns in the
+    central band. A cell above _ROAD_MAX is a wall or a ceiling rather than
+    road, so it counts as the street level; a frame with no road-like return
+    lands on the nominal level (BEV_ROAD_LEVEL)."""
     c = grid[..., _ROAD_CENTER]
-    c = np.where((c > _ROAD_LO) & (c < _ROAD_HI), c, np.nan)
-    levels = np.nanmedian(c, axis=-1)
-    return np.where(np.isnan(levels), float(BEV_ROAD_LEVEL), levels)
+    return np.median(np.where(c <= _ROAD_MAX, c, BEV_ROAD_LEVEL), axis=-1)
 
 
 def bev_to_beams(bev) -> np.ndarray:
     """First-obstacle distance per beam, normalized to [0, 1] (1 = no hit).
 
-    bev: (1, 64, 64), (64, 64), or batched (..., 1, 64, 64) / (..., 64, 64)
-    uint8 BEV. An obstacle is a LiDAR return more than _ROAD_MARGIN above
+    bev: (1, n, n), (n, n), or batched (..., 1, n, n) / (..., n, n)
+    uint8 BEV. An obstacle is a LiDAR return at least _ROAD_MARGIN above
     the per-frame road level (see _road_levels); curbs and sidewalks count.
     No car mask is subtracted: the car's own returns are dropped from the
     BEV at the point-cloud stage (obs.lidar_bev), so a return in the car's
@@ -121,7 +124,7 @@ def bev_to_beams(bev) -> np.ndarray:
         raise ValueError(f"expected a {BEV_N}x{BEV_N} BEV, got {bev.shape}")
     grid = _grid(bev)
     level = _road_levels(grid)
-    raised = grid > level[..., None, None] + _ROAD_MARGIN
+    raised = grid >= level[..., None, None] + _ROAD_MARGIN
     hit = raised[..., _ROWS, _COLS] & _VALID
     # the beam ignores the cell it lands on (the grid center, where the car
     # is): a return in the car's own cell is not an obstacle, so every sample

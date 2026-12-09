@@ -6,7 +6,7 @@ from gymnasium import spaces
 from beamng_tech_env.core.constants import (
     BEAM_FRONT,
     BEAM_REAR,
-    BEV_AGGRESSIVE_LEVEL,
+    BEV_CURB_LEVEL,
     BEV_N,
     BEV_ROAD_LEVEL,
     LIDAR_MAX_DIST,
@@ -20,28 +20,46 @@ from beamng_tech_env.wrappers import (
     obs_to_beams,
 )
 
+CELL = 2.0 * LIDAR_MAX_DIST / BEV_N   # the BEV's cell size, in metres
+MID = BEV_N // 2                      # the grid cell the car sits in
+AHEAD = int(np.argmin(np.abs(BEAM_ANGLES)))   # the beam pointing straight ahead
 
-def _bev(value=128):
+
+def _bev(value=BEV_ROAD_LEVEL):
     return np.full((1, BEV_N, BEV_N), value, dtype=np.uint8)
+
+
+def _ahead(dist):
+    """The (row, col) of the cell a point ``dist`` m straight ahead lands in.
+
+    Mirrors the forward beam's own sampling, so an obstacle placed here is
+    found by the beam pointing straight ahead (index BEAM_FRONT // 2).
+    """
+    return int((LIDAR_MAX_DIST - dist) / CELL), MID
+
+
+def _cell_dist(row):
+    """The distance ahead the centre of a grid row is (the ray enters the cell
+    somewhere inside it, so the reading is only approximate to a cell)."""
+    return LIDAR_MAX_DIST - (row + 0.5) * CELL
 
 
 def test_all_road_reads_full_range():
     beams = bev_to_beams(_bev())
-    assert beams.shape == (20,)
+    assert beams.shape == (N_BEAMS,)
     assert np.all(beams == 1.0)
 
 
 def test_forward_wall_distance():
     bev = _bev()
-    # beam 10 points straight ahead (0 deg), so its ray runs down column 32
-    # and crosses 10 m ahead at cell (row 24, col 32)
-    bev[0, 24, 32] = 255
+    # the straight-ahead beam crosses 10 m ahead in one grid cell
+    row, col = _ahead(10.0)
+    bev[0, row, col] = 255
     beams = bev_to_beams(bev)
-    # the ray enters the cell (center 9.375 m ahead) at some radius inside
-    # the cell's extent
-    assert abs(beams[10] - 9.375 / LIDAR_MAX_DIST) < (2 * LIDAR_MAX_DIST / BEV_N) / LIDAR_MAX_DIST
+    # the ray enters the cell at some radius inside the cell's extent
+    assert abs(beams[AHEAD] - _cell_dist(row) / LIDAR_MAX_DIST) < 2 * CELL / LIDAR_MAX_DIST
     # neighbouring beams miss the single cell, and so does the rear fan
-    assert beams[9] == 1.0 and beams[11] == 1.0
+    assert beams[AHEAD - 1] == 1.0 and beams[AHEAD + 1] == 1.0
     assert beams[0] == 1.0 and beams[-1] == 1.0
 
 
@@ -50,8 +68,8 @@ def test_return_in_car_region_is_an_obstacle():
     # region (a wall right at the car's edge, its points just outside the
     # bounding box but in a footprint cell) reads as an obstacle
     bev = _bev()
-    bev[0, 30, 31:33] = 255   # the front-edge wall's cells
-    assert bev_to_beams(bev)[10] < 1.0
+    bev[0, MID - 2, MID - 1:MID + 1] = 255   # the front-edge wall's cells
+    assert bev_to_beams(bev)[AHEAD] < 1.0
 
 
 def test_center_cell_return_is_not_an_obstacle():
@@ -59,7 +77,7 @@ def test_center_cell_return_is_not_an_obstacle():
     # is): a return in the car's own cell is not an obstacle, so an
     # obstacle-free frame with only that return reads full range
     bev = _bev()
-    bev[0, 32, 32] = 200   # the grid-center cell (beam sample 0)
+    bev[0, MID, MID] = 200   # the grid-center cell (beam sample 0)
     assert np.all(bev_to_beams(bev) == 1.0)
 
 
@@ -77,32 +95,35 @@ def test_beam_hits_wall_at_car_edge():
                      for z in (0.0, 0.5, 1.0)], dtype=np.float32)
     bev = bev_to_obs(downscale_bev(lidar_bev(wall, state, drift)))
     beams = bev_to_beams(bev)
-    # the forward beams (10 at 0 deg, 9 at -12 deg) hit the wall near
-    # its face, not full range
-    assert beams[10] < 1.0 and beams[9] < 1.0
-    assert abs(beams[10] - 2.3 / LIDAR_MAX_DIST) \
-        < (2 * LIDAR_MAX_DIST / BEV_N) / LIDAR_MAX_DIST
+    # the forward beams (the one at 0 deg and the one at -12 deg) hit the
+    # wall near its face, not full range
+    forward = AHEAD
+    assert beams[forward] < 1.0 and beams[forward - 1] < 1.0
+    assert abs(beams[forward] - 2.3 / LIDAR_MAX_DIST) < 2 * CELL / LIDAR_MAX_DIST
 
 
 def test_banked_road_is_not_an_obstacle():
     # the road tilts in the car frame (the vehicle banks while drifting): a
-    # smooth gradient of road returns in the central band must not trigger
+    # smooth gradient of road returns in the central band, all of them below
+    # the curb level, must not trigger
     bev = _bev()
-    for r in range(27, 37):
-        bev[0, r, 29:36] = 128 + (r - 27)             # 128..139
+    for i, r in enumerate(range(MID - 5, MID + 5)):
+        bev[0, r, MID - 3:MID + 3] = i % BEV_CURB_LEVEL
     assert np.all(bev_to_beams(bev) == 1.0)
     # a curb ~20 cm above the road, 9.4 m ahead, is an obstacle
-    bev[0, 24, 31:34] = 160
-    assert bev_to_beams(bev)[10] < 1.0
+    row, col = _ahead(9.4)
+    bev[0, row, col - 1:col + 2] = BEV_CURB_LEVEL + 1
+    assert bev_to_beams(bev)[AHEAD] < 1.0
 
 
 def test_batched_input():
     bev = _bev()
-    bev[0, 24, 32] = 255
+    bev[0, *_ahead(10.0)] = 255
     batch = np.stack([bev, _bev()])
     beams = bev_to_beams(batch)
-    assert beams.shape == (2, 20)
-    assert abs(beams[0][10] - 9.375 / LIDAR_MAX_DIST) < (2 * LIDAR_MAX_DIST / BEV_N) / LIDAR_MAX_DIST
+    assert beams.shape == (2, N_BEAMS)
+    row, _ = _ahead(10.0)
+    assert abs(beams[0][AHEAD] - _cell_dist(row) / LIDAR_MAX_DIST) < 2 * CELL / LIDAR_MAX_DIST
     assert np.all(beams[1] == 1.0)
 
 
@@ -138,7 +159,7 @@ def test_rear_beams_see_behind_the_car():
     front = [i for i, a in enumerate(angles) if abs(a) < 90.0]
     assert len(rear) == BEAM_REAR and len(front) == BEAM_FRONT
     bev = _bev()
-    bev[0, 34:42, :] = 200   # a wall spanning everything behind the car
+    bev[0, MID + 2:MID + 10, :] = 200   # a wall spanning everything behind the car
     beams = bev_to_beams(bev)
     assert all(beams[i] < 1.0 for i in rear)
     assert all(beams[i] == 1.0 for i in front)
@@ -146,67 +167,68 @@ def test_rear_beams_see_behind_the_car():
 
 # -- correct_lidar_bev (the road-corrected LiDAR) --------------------------
 
-def _road_mask(rows=(20, 30), cols=(27, 37)):
+def _road_mask():
     road = np.zeros((BEV_N, BEV_N), float)
-    road[rows[0]:rows[1], cols[0]:cols[1]] = 1.0
+    road[MID - 10:MID, MID - 7:MID + 7] = 1.0
     return road
 
 
 def test_correct_lidar_bev_fills_road_surface():
-    # road cells that read below the aggressive level become the road level
-    bev = _bev(100)
+    # road cells that read below the curb level (empty or a street-level
+    # leftover) become the street level
+    bev = _bev(BEV_CURB_LEVEL - 1)
     out = correct_lidar_bev(bev, _road_mask())
-    assert (out[0, 20:30, 27:37] == BEV_ROAD_LEVEL).all()
+    assert (out[0, MID - 10:MID, MID - 7:MID + 7] == BEV_ROAD_LEVEL).all()
     # off-road cells are untouched
-    assert out[0, 0, 0] == 100
-    assert out[0, -1, -1] == 100
+    assert out[0, 0, 0] == BEV_CURB_LEVEL - 1
+    assert out[0, -1, -1] == BEV_CURB_LEVEL - 1
 
 
-def test_correct_lidar_bev_keeps_aggressive_obstacles():
-    # a return above the aggressive level survives on the road
-    bev = _bev(100)
-    bev[0, 25, 32] = BEV_AGGRESSIVE_LEVEL + 1
+def test_correct_lidar_bev_keeps_curbs_and_walls():
+    # a curb at the curb level survives the road correction, so it still
+    # sticks out of the road
+    bev = _bev(BEV_CURB_LEVEL - 1)
+    bev[0, MID - 5, MID] = BEV_CURB_LEVEL
     out = correct_lidar_bev(bev, _road_mask())
-    assert out[0, 25, 32] == BEV_AGGRESSIVE_LEVEL + 1
-    # a return at the aggressive level is still road surface
-    bev = _bev(100)
-    bev[0, 25, 32] = BEV_AGGRESSIVE_LEVEL
+    assert out[0, MID - 5, MID] == BEV_CURB_LEVEL
+    # a tall obstacle too
+    bev[0, MID - 5, MID] = 200
     out = correct_lidar_bev(bev, _road_mask())
-    assert out[0, 25, 32] == BEV_ROAD_LEVEL
+    assert out[0, MID - 5, MID] == 200
 
 
 def test_correct_lidar_bev_no_road_mask():
-    bev = _bev(100)
+    bev = _bev(BEV_CURB_LEVEL - 1)
     assert np.array_equal(correct_lidar_bev(bev, None), bev)
 
 
 def test_beams_on_corrected_lidar():
     road = np.ones((BEV_N, BEV_N), float)
-    # a ~20 cm curb on the road (160) stops beam 10 uncorrected...
-    bev = _bev(128)
-    bev[0, 24, 31:34] = 160
-    assert bev_to_beams(bev)[10] < 1.0
-    # ...but the correction clears it (160 <= aggressive level): full range
+    # a curb on the road stops the forward beam uncorrected...
+    bev = _bev()
+    row, col = _ahead(9.4)
+    bev[0, row, col - 1:col + 2] = BEV_CURB_LEVEL
+    assert bev_to_beams(bev)[AHEAD] < 1.0
+    # ...and it survives the correction, so it still stops it
+    assert bev_to_beams(correct_lidar_bev(bev, road))[AHEAD] < 1.0
+    # street-level returns on the road are cleared by the correction: full range
+    bev = _bev(BEV_CURB_LEVEL - 1)
     assert np.all(bev_to_beams(correct_lidar_bev(bev, road)) == 1.0)
-    # an aggressive return (250) survives the correction and still stops it
-    bev = _bev(128)
-    bev[0, 24, 31:34] = 250
-    assert bev_to_beams(correct_lidar_bev(bev, road))[10] < 1.0
 
 
 # -- obs_to_beams (the (road-corrected) LiDAR BEV) -------------------------
 
 def test_obs_to_beams_uses_lidar_bev():
-    # a road-level LiDAR BEV reads full range, an all-obstacle BEV hits everywhere
-    assert np.all(obs_to_beams({"bev": _bev(128)}) == 1.0)
+    # a street-level LiDAR BEV reads full range, an all-obstacle BEV hits everywhere
+    assert np.all(obs_to_beams({"bev": _bev()}) == 1.0)
     assert np.all(obs_to_beams({"bev": _bev(255)}) < 1.0)
 
 
 def test_obs_to_beams_batched():
     # a batch of obs (each an array) gives (T, 20)
-    obs = {"bev": np.stack([_bev(128), _bev(255)])}
+    obs = {"bev": np.stack([_bev(), _bev(255)])}
     beams = obs_to_beams(obs)
-    assert beams.shape == (2, 20)
+    assert beams.shape == (2, N_BEAMS)
     assert np.all(beams[0] == 1.0) and np.all(beams[1] < 1.0)
 
 
@@ -236,16 +258,16 @@ def test_wrapper_swaps_bev_for_beams():
 
 
 def test_beams_of_a_stacked_bev_are_per_frame():
-    """A frame-stacked BEV (frames, 64, 64) yields one 20-vector per frame.
+    """A frame-stacked BEV (frames, BEV_N, BEV_N) yields one beam vector per frame.
 
     This is how the beams of a frame-stacked policy are rebuilt from the image
     the student sees: concatenated oldest frame first, the order SB3's
     VecFrameStack puts a stacked beams channel in.
     """
     single = np.zeros((BEV_N, BEV_N), np.uint8)
-    single[20, 30] = 200
+    single[MID - 4, MID + 2] = 200
     other = np.zeros((BEV_N, BEV_N), np.uint8)
-    other[40, 12] = 200
+    other[MID + 4, MID - 6] = 200
     stacked = np.stack([single, other])
     per_frame = np.concatenate([bev_to_beams(single), bev_to_beams(other)])
     np.testing.assert_allclose(bev_to_beams(stacked).reshape(-1), per_frame)

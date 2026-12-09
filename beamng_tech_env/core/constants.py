@@ -299,7 +299,7 @@ NEXT_DELTA_MAX = 50.0  # (m) next-waypoint delta -> [-1, 1]
 ROUTE_ANGLE_MAX = 180.0  # (deg) attack angle / turn windows -> [-1, 1]
 AIRSPEED_MAX_KPH = 300.0  # kph -> [0, 1]
 BEV_N_RAW = 256  # LiDAR BEV grid size: the grid the point cloud is binned into
-BEV_N = 64       # the BEV the observation uses (BEV_N_RAW downscaled to it)
+BEV_N = 128      # the BEV the observation uses (BEV_N_RAW downscaled to it)
 BEV_SCALE = BEV_N_RAW // BEV_N  # the downscaling factor between the two grids
 # ego body box: drops the car's own LiDAR returns at the point-cloud stage.
 # x/y are enlarged to cover the full LiDAR-visible body (the roof LiDAR
@@ -320,13 +320,21 @@ CAR_Z_LO, CAR_Z_HI = 1.0, 1.8  # (m) body-height band: returns here are dropped
 # behind the car.
 CAR_MASK_LAG_S = 0.05  # (s)
 CAR_MASK_LAG_MAX = 2.5  # (m) cap on the extra rear reach of the body box
-Z_LO, Z_HI = -1.0, 1.0  # (m) road band: squeeze the scale so the raised divider pops
-BEV_MAX_HEIGHT = 2.0  # (m) drop LiDAR returns above this (tunnel/overpass ceilings)
-BEV_ROAD_LEVEL = 128  # uint8 value of the 0.5 road level (0.5 * 255, rounded)
-# the road correction fills the road surface with the road level, but keeps
-# returns above this level: the most aggressive obstacles (walls, other
-# vehicles, overpass structures)
-BEV_AGGRESSIVE_LEVEL = 240  # uint8
+# the BEV's height axis: 0 is the local street level (the road surface under
+# the car), the range runs BEV_Z_RANGE metres up from it and maps linearly onto
+# the uint8 observation, so one step is BEV_Z_RANGE / 255 = ~3.9 cm. The street
+# level itself reads 0 (the road surface is dropped from the point cloud), so
+# everything that stands above it - a curb, a wall base, another car - is a
+# positive reading.
+BEV_Z_RANGE = 10.0  # (m) the vertical span of the BEV, measured from the street
+BEV_MAX_HEIGHT = BEV_Z_RANGE  # (m) drop LiDAR returns above the top of the range
+BEV_ROAD_LEVEL = 0  # uint8: the street level, the value of a road cell
+# a return this far above the street level is a real obstacle rather than a
+# road-surface leftover: a curb (10-20 cm), a wall's base, a tree branch. The
+# road correction flattens road cells below it and keeps everything at or above
+# it, so curbs still stick out of the road.
+BEV_CURB_HEIGHT = 0.15  # (m)
+BEV_CURB_LEVEL = round(BEV_CURB_HEIGHT * 255 / BEV_Z_RANGE)  # uint8
 # the BEV grid is aligned with the travel direction only above this speed
 # and while the car moves forward: below it (or in reverse) the travel
 # direction is unreliable (a crawl, a stop), so the rotation angle is forced
@@ -370,15 +378,14 @@ BEAM_ANGLES = np.sort(((np.concatenate((
 ROAD_BEV_Z_TOL = 3.0  # (m)
 # road-surface removal: LiDAR returns within this distance of the road
 # surface (the nearby navigraph segments' ribbons) are dropped from the
-# point cloud, so the BEV reads the road as empty (road level) and only the
+# point cloud, so the BEV reads the road as empty (street level) and only the
 # obstacles (returns above the road) as returns. The ribbon follows the
 # road's longitudinal slope and lateral bank (the navigraph's per-node
 # surface normals; the flat unbanked approximation when the navigraph lacks
-# them). 0.5 m covers the low structures (a wall's base, a curb, a tree
-# branch) that sit 0.25-0.5 m above the road (measured live: the majority of
-# the on-road false obstacles are such structures, not road surface), while
-# real obstacles sit well above the road.
-ROAD_SURFACE_TOL = 0.5  # (m)
+# them). It has to stay under BEV_CURB_HEIGHT: a curb's top sits 15-20 cm
+# above the road, and a tolerance that reaches that far removes the curb
+# along with the street level instead of leaving it standing out.
+ROAD_SURFACE_TOL = 0.10  # (m)
 # on-road detection (debug window; a future observation, see
 # Navigraph.is_on_road): the car is on-road when its position is within this
 # distance of the road surface (horizontal distance to the nearest segment

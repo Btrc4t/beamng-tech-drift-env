@@ -115,6 +115,9 @@ class VehicleRig:
         self._imu_angvel = np.zeros(3, dtype=np.float32)
         # BEV of the last get_obs (read by callbacks)
         self._last_bev = None
+        # the z of the street level (the road surface under the car) in the BEV
+        # frame, the zero of the BEV's height range (see obs.lidar_bev)
+        self._street_z = 0.0
         # the full navigraph, fetched once and cached (core.roads.get_navigraph)
         self._navigraph = None
         # the route planned with the game's own pathfinding (core.roads.Route);
@@ -289,6 +292,7 @@ class VehicleRig:
         self._imu_acc = np.zeros(3, dtype=np.float32)
         self._imu_angvel = np.zeros(3, dtype=np.float32)
         self._last_bev = None
+        self._street_z = 0.0
         self._navigraph = None
         # clear the per-step caches (keyed on the State time and pose): a stale key
         # would otherwise survive the reset and, if the sim time happened not
@@ -605,7 +609,10 @@ class VehicleRig:
         trip. Returns the BEV-frame filtered points, so lidar_bev
         (in_car_frame) skips the transform and the car-body mask; the point
         cloud is returned unchanged (world frame) only when there is no
-        vehicle."""
+        vehicle. The height of the dropped road surface is cached as
+        self._street_z on the way: the BEV's height range is measured from it,
+        so the street level reads 0 and a curb stands out above it."""
+        self._street_z = 0.0
         if pc.shape[0] == 0 or self.vehicle is None:
             return pc
         state = self.vehicle.state
@@ -631,6 +638,12 @@ class VehicleRig:
                     road = self._navigraph.road_surface_mask(
                         pc, pos, sel=self._nearby_sel())
                     keep = keep & ~road
+                    # the returns the mask dropped are the street surface
+                    # itself: their height in the BEV frame is the level the
+                    # height range starts from
+                    surface = p_car[road & ~in_car]
+                    if surface.shape[0]:
+                        self._street_z = float(np.median(surface[:, 2]))
             except Exception:
                 pass   # keep the car-body-only mask
         return p_car[keep]
@@ -1086,11 +1099,12 @@ class VehicleRig:
         angle = self._bev_rotation_angle(drift)
         # the LiDAR point cloud with the road surface removed (the returns
         # within ROAD_SURFACE_TOL of the road surface are dropped on-road),
-        # so the BEV reads the road as empty (road level) and only the
+        # so the BEV reads the road as empty (street level) and only the
         # obstacles (returns above the road) as returns; off-road the
         # road-surface drop is skipped (raw terrain height). It returns the
         # BEV-frame points, so lidar_bev skips the transform and the
-        # car-body mask
+        # car-body mask, and caches the street level in self._street_z, the
+        # zero of the BEV's height range
         pc = self._remove_road_surface(self.poll_lidar_points(), rot, drift)
         # the LiDAR bins its cloud into the 256x256 grid and the observation
         # is the pooling of that grid down to BEV_N (obs.downscale_bev): the
@@ -1098,7 +1112,7 @@ class VehicleRig:
         # of a cell still reads as an obstacle
         bev = bev_to_obs(downscale_bev(lidar_bev(
             pc, self.vehicle.state, drift, n=BEV_N_RAW, rot=rot,
-            rotation_angle=angle, in_car_frame=True)))
+            rotation_angle=angle, in_car_frame=True, street_z=self._street_z)))
         self._last_bev = bev
 
         obs = {
