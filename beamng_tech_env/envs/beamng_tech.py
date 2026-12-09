@@ -276,14 +276,38 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         elif self.ai_mode:
             self._setup_ai_mode()
         else:
-            # tcom vehicles spawn in neutral; release the parking brake and
-            # hand the car over in neutral (the policy shifts for itself)
-            r = self.ego._send(dict(type="Control", steering=0.0, throttle=0.0,
-                                    brake=0.0, parkingbrake=0.0, gear=0))
-            r.recv("Controlled")
+            # tcom vehicles spawn in neutral with the handbrake on; release it
+            # and hand the car over in neutral (the policy shifts for itself)
+            self._release_parking_brake()
         time.sleep(1)
         if not self.free_driving:
             self.driver.pause()
+
+    def _release_parking_brake(self, ticks=2, attempts=3):
+        """Hand the car over with the handbrake off.
+
+        A tcom spawn starts braked, and the release only reaches the electrics
+        after a physics tick has run, so the Control is followed by a couple of
+        ticks and the result is checked. The car is stationary at the start of
+        an episode, so stepping it here costs nothing a step() would not have
+        paid anyway; without the ticks the first thing the agent sees is a
+        parked car it has to unbrake.
+        """
+        brake = 1.0
+        for _ in range(attempts):
+            r = self.ego._send(dict(type="Control", steering=0.0, throttle=0.0,
+                                    brake=0.0, parkingbrake=0.0, gear=0))
+            r.recv("Controlled")
+            # the tick runs inside the Step handler and the game processes
+            # requests in order, so the sensor read below sees the inputs of
+            # this release
+            self.beamng._send(dict(type="Step", count=ticks, ack=False))
+            self.rig.poll_sensors()
+            brake = float(self.ego.sensors["electrics"].get("parkingbrake", 0.0))
+            if brake <= 0.0:
+                _dbg("reset: parking brake released")
+                return
+        _dbg(f"reset: parking brake still engaged ({brake:g}) after release")
 
     def _orient_to_route(self, spawn_pos, spawn_quat):
         """A spawn quaternion (add_vehicle convention) facing along the route:

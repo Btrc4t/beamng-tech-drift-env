@@ -56,6 +56,21 @@ def test_smoke(env, n_steps=30):
     # reaching this point without raising is the pass condition
 
 
+def test_car_is_handed_over_unbraked(env):
+    """The reset releases the handbrake a tcom spawn comes in with.
+
+    The parking brake only shows up in the electrics once a physics tick has
+    run, so the release is checked after the reset's own ticks. An agent
+    handed a braked car has to spend its first steps undoing it, and an agent
+    that starts with no input then looks parked to the reward window.
+    """
+    env.reset(seed=0)
+    e = env.unwrapped
+    e.rig.poll_sensors()
+    brake = float(e.ego.sensors["electrics"].get("parkingbrake", 0.0))
+    assert brake <= 0.0, f"car handed over with the parking brake at {brake}"
+
+
 def test_debug_window(env, n_steps=10):
     """The live debug window wraps the env and streams frames without slowing
     the loop. Only the window is closed (the shared game env stays alive for
