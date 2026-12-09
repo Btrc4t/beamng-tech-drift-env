@@ -309,12 +309,13 @@ def test_car_grid_axes_slow_keeps_heading():
 
 
 def test_car_grid_axes_slow_partial_alignment():
-    # slow drift: the grid is rotated by a fraction of the drift angle
-    # (airSpeed / TRAVEL_ALIGN_MIN_KPH), not the full angle
+    # slow drift: the drift angle is already scaled below DRIFT_ANGLE_SPEED_KPH,
+    # then the BEV rotation damps it by airSpeed / TRAVEL_ALIGN_MIN_KPH
     th = np.deg2rad(-30.0)
     vel = tuple(1.0 * c for c in (np.cos(th), np.sin(th), 0.0))  # 3.6 kph
     speed_kph = float(np.linalg.norm(vel) * 3.6)
-    rot = np.deg2rad(-30.0 * speed_kph / TRAVEL_ALIGN_MIN_KPH)
+    drift = drift_from_state(_state(vel=vel))
+    rot = np.deg2rad(drift["angle"] * speed_kph / TRAVEL_ALIGN_MIN_KPH)
     fwd, left = car_grid_axes(_state(vel=vel))
     dirv = np.array([1.0, 0.0, 0.0])
     leftv = np.array([0.0, 1.0, 0.0])

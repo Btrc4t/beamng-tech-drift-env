@@ -6,6 +6,7 @@ which is the function that replaced the per-frame Lua round trip.
 import math
 
 from beamng_tech_env.core.constants import (
+    DRIFT_ANGLE_SPEED_KPH,
     DRIFT_MAX_ANGLE,
     DRIFT_MIN_AIRSPEED,
     DRIFT_MIN_ANGLE,
@@ -80,6 +81,19 @@ def test_low_speed_angle_reported():
     assert r["isDrifting"] is False
     assert r["scoreAdded"] == 0.0
     assert r["reversing"] is False
+
+
+def test_angle_is_scaled_under_five_kph():
+    speed = DRIFT_ANGLE_SPEED_KPH / 2.0
+    r = drift_from_state(state_at(45.0, speed))
+    assert abs(abs(r["angle"]) - 22.5) < 1e-3
+    assert r["angle"] < 0.0
+    assert r["scoreAdded"] == 0.0
+
+
+def test_angle_is_not_scaled_at_five_kph():
+    r = drift_from_state(state_at(45.0, DRIFT_ANGLE_SPEED_KPH))
+    assert abs(abs(r["angle"]) - 45.0) < 1e-3
 
 
 def test_low_speed_reversing():

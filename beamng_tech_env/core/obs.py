@@ -24,6 +24,7 @@ from beamng_tech_env.core.constants import (
     CAR_Z_HI,
     CAR_Z_LO,
     DAMAGE_HIT_DELTA,
+    DRIFT_ANGLE_SPEED_KPH,
     DRIFT_MAX_ANGLE,
     DRIFT_MIN_AIRSPEED,
     DRIFT_MIN_ANGLE,
@@ -46,8 +47,10 @@ def drift_from_state(state):
     for a group of vehicles we compute a per-frame score proxy here instead.
 
     The angle is reported at any speed (0 at rest, where the velocity
-    direction is undefined); the BEV alignment damps it toward 0 below
-    TRAVEL_ALIGN_MIN_KPH (see bev_rotation_angle).
+    direction is undefined), but below DRIFT_ANGLE_SPEED_KPH it is scaled toward
+    0 with the speed because the travel direction is unreliable. The BEV
+    alignment damps it further below TRAVEL_ALIGN_MIN_KPH (see
+    bev_rotation_angle).
     """
     vel = np.asarray(state["vel"], float)
     dirv = np.asarray(state["dir"], float)
@@ -70,6 +73,8 @@ def drift_from_state(state):
     else:
         # at rest the velocity direction is undefined
         angle, sign, reversing = 0.0, 0.0, False
+    if speed_kph < DRIFT_ANGLE_SPEED_KPH:
+        angle *= speed_kph / DRIFT_ANGLE_SPEED_KPH
     is_drifting = (DRIFT_MIN_ANGLE < angle < DRIFT_MAX_ANGLE
                    and speed_kph > DRIFT_MIN_AIRSPEED)
     # per-frame score proxy, scaled so the reward stays in a similar range

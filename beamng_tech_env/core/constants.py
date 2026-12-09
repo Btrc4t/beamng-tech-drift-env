@@ -285,6 +285,7 @@ def wheel_position_deg(electrics_steering) -> float:
 DRIFT_MIN_ANGLE = 7.0  # deg, below this is not a drift
 DRIFT_MAX_ANGLE = 165.0  # deg, above this is a spin
 DRIFT_MIN_AIRSPEED = 10.0  # kph, minimum speed to count as drifting
+DRIFT_ANGLE_SPEED_KPH = 5.0  # kph; below this, the drift angle is scaled by speed
 
 # sensor value limits
 IMU_ACC_MAX = 20.0  # m/s^2  (~2 g per axis, covers hard drift loads)
