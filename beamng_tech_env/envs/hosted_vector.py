@@ -119,10 +119,9 @@ class BeamNGTechHostedVectorEnv(AsyncVectorEnv):
                                sub_env_wrapper=sub_env_wrapper, index=i)
              for i, (host, port) in enumerate(self.endpoints)],
             shared_memory=shared_memory,
-            # The workers run the cupy beam math, but importing this package
-            # has already initialized CUDA in the parent. fork/forkserver
-            # inherit that (fork-unsafe) CUDA context and die on the first cupy
-            # op; spawn starts each worker fresh so it initializes CUDA itself.
+            # spawn gives every worker its own fresh process; fork/forkserver
+            # would hand the workers a copy of the parent's already-initialized
+            # game connection and shared-memory state.
             context="spawn",
         )
 

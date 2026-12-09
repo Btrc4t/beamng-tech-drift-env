@@ -23,7 +23,6 @@ import numpy as np
 import zmq
 from gymnasium import spaces  # noqa: F401  (re-exported for the space helpers)
 
-from beamng_tech_env.core.array import use_device
 from beamng_tech_env.core.constants import FPS
 from beamng_tech_env.envs.base import make_action_space, make_observation_space
 from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
@@ -130,9 +129,6 @@ class RemoteGameServer:
         The receive has a short timeout so a :meth:`stop` from another thread
         is noticed promptly; a pending request is still returned immediately.
         """
-        # a new thread defaults to CUDA device 0, but the env's arrays live
-        # on CUPY_DEVICE, so the whole serve loop must run on it
-        use_device()
         self.socket.setsockopt(zmq.RCVTIMEO, 100)
         while not self._stopped:
             try:

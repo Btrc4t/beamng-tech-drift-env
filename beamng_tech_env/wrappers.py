@@ -29,9 +29,8 @@ Usage:
     beams = bev_to_beams(obs["bev"])  # dataset side, (T,1,64,64) -> (T,20)
 """
 import gymnasium as gym
-import numpy as _numpy
+import numpy as np
 
-from beamng_tech_env.core.array import np, to_cpu
 from beamng_tech_env.core.constants import (
     BEAM_ANGLES,
     BEV_N,
@@ -46,12 +45,12 @@ _CELL = 2.0 * LIDAR_MAX_DIST / BEV_N
 
 # road-level estimation: the median of the returns in this central band
 # (the road under and around the car); returns outside this value range are
-# walls/ceilings, not road. The tables are plain numpy so the beam math stays
-# on the CPU even when the observation itself is built on the GPU (see _grid).
-_XG = -LIDAR_MAX_DIST + (_numpy.arange(BEV_N) + 0.5) * _CELL
-_YG = LIDAR_MAX_DIST - (_numpy.arange(BEV_N) + 0.5) * _CELL
-_X, _Y = _numpy.meshgrid(_XG, _YG)
-_ROAD_CENTER = (_numpy.abs(_X) < 4.0) & (_numpy.abs(_Y) < 8.0)
+# walls/ceilings, not road. The tables are plain numpy, as is the beam math
+# itself (see _grid).
+_XG = -LIDAR_MAX_DIST + (np.arange(BEV_N) + 0.5) * _CELL
+_YG = LIDAR_MAX_DIST - (np.arange(BEV_N) + 0.5) * _CELL
+_X, _Y = np.meshgrid(_XG, _YG)
+_ROAD_CENTER = (np.abs(_X) < 4.0) & (np.abs(_Y) < 8.0)
 _ROAD_LO, _ROAD_HI = 60, 220
 # a return this far (~15 cm) above the road level is an obstacle
 _ROAD_MARGIN = 19
@@ -65,15 +64,15 @@ def _beam_table():
     (obs.lidar_bev), so rays may start at the center.
     """
     half = 0.5 * _CELL
-    n = int(_numpy.ceil(LIDAR_MAX_DIST / half))
-    radii = half * _numpy.arange(n)                   # (n,)
-    th = _numpy.deg2rad(_numpy.asarray(BEAM_ANGLES))  # (N_BEAMS,)
+    n = int(np.ceil(LIDAR_MAX_DIST / half))
+    radii = half * np.arange(n)                   # (n,)
+    th = np.deg2rad(np.asarray(BEAM_ANGLES))  # (N_BEAMS,)
     # grid: row 0 = forward, col 0 = left; x lateral (col), y forward (row)
-    x = -_numpy.outer(_numpy.sin(th), radii)          # (N_BEAMS, n)
-    y = _numpy.outer(_numpy.cos(th), radii)
-    cols = _numpy.clip(((x + LIDAR_MAX_DIST) / _CELL).astype(int), 0, BEV_N - 1)
-    rows = _numpy.clip(((LIDAR_MAX_DIST - y) / _CELL).astype(int), 0, BEV_N - 1)
-    valid = (_numpy.abs(x) < LIDAR_MAX_DIST) & (_numpy.abs(y) < LIDAR_MAX_DIST)
+    x = -np.outer(np.sin(th), radii)          # (N_BEAMS, n)
+    y = np.outer(np.cos(th), radii)
+    cols = np.clip(((x + LIDAR_MAX_DIST) / _CELL).astype(int), 0, BEV_N - 1)
+    rows = np.clip(((LIDAR_MAX_DIST - y) / _CELL).astype(int), 0, BEV_N - 1)
+    valid = (np.abs(x) < LIDAR_MAX_DIST) & (np.abs(y) < LIDAR_MAX_DIST)
     return rows, cols, radii, valid
 
 
@@ -90,11 +89,8 @@ def _grid(bev):
     """The BEV as a CPU numpy grid without its leading channel dim.
 
     (1, 64, 64) -> (64, 64), batched (..., 1, 64, 64) -> (..., 64, 64). The
-    beam math is a handful of arrays this small, so it runs on plain numpy even
-    when the observation itself is built on the GPU: there the launch and
-    allocation overhead of each op outweighs the work itself.
+    beam math is a handful of arrays this small, so plain numpy is enough.
     """
-    bev = to_cpu(bev)
     return bev[..., 0, :, :] if (bev.ndim >= 3 and bev.shape[-3] == 1) else bev
 
 
@@ -103,9 +99,9 @@ def _road_levels(grid):
     returns in the central band. Frames without such returns fall back to
     the nominal level (128)."""
     c = grid[..., _ROAD_CENTER]
-    c = _numpy.where((c > _ROAD_LO) & (c < _ROAD_HI), c, _numpy.nan)
-    levels = _numpy.nanmedian(c, axis=-1)
-    return _numpy.where(_numpy.isnan(levels), float(BEV_ROAD_LEVEL), levels)
+    c = np.where((c > _ROAD_LO) & (c < _ROAD_HI), c, np.nan)
+    levels = np.nanmedian(c, axis=-1)
+    return np.where(np.isnan(levels), float(BEV_ROAD_LEVEL), levels)
 
 
 def bev_to_beams(bev) -> np.ndarray:
@@ -120,7 +116,7 @@ def bev_to_beams(bev) -> np.ndarray:
     grid center, where the car is) and looks for the next obstacle. A beam
     that hits nothing reads as the full range.
     """
-    bev = _numpy.asarray(to_cpu(bev))
+    bev = np.asarray(bev)
     if bev.shape[-2:] != (BEV_N, BEV_N):
         raise ValueError(f"expected a {BEV_N}x{BEV_N} BEV, got {bev.shape}")
     grid = _grid(bev)
@@ -132,9 +128,9 @@ def bev_to_beams(bev) -> np.ndarray:
     # that lands on that cell is skipped and the beam looks for the next one
     hit[..., _CENTER] = False
     first = hit.argmax(axis=-1)                       # (..., 20)
-    ranges = _numpy.where(hit.any(axis=-1), _RADII[first], _numpy.inf)
-    dist = _numpy.where(_numpy.isfinite(ranges), ranges, LIDAR_MAX_DIST)
-    return (dist / LIDAR_MAX_DIST).astype(_numpy.float32)
+    ranges = np.where(hit.any(axis=-1), _RADII[first], np.inf)
+    dist = np.where(np.isfinite(ranges), ranges, LIDAR_MAX_DIST)
+    return (dist / LIDAR_MAX_DIST).astype(np.float32)
 
 
 def obs_to_beams(obs: dict) -> np.ndarray:
@@ -142,7 +138,7 @@ def obs_to_beams(obs: dict) -> np.ndarray:
     array), from the (road-corrected) LiDAR BEV: the distance to the first
     raised return. A single obs (a (1, n, n) BEV) gives (20,); a batch gives
     (..., 20). The result is CPU numpy, like the other observation channels."""
-    return to_cpu(bev_to_beams(obs["bev"]))
+    return bev_to_beams(obs["bev"])
 
 
 def beams_space(obs_space: gym.spaces.Dict, use_beams: bool = True) -> gym.spaces.Dict:
@@ -211,9 +207,9 @@ def route_obs_space(obs_space: gym.spaces.Dict) -> gym.spaces.Dict:
 def neutral_route_obs() -> dict:
     """The route channels at their neutral (no-route) values: all zeros."""
     return {
-        "next": to_cpu(np.zeros(3, dtype=np.float32)),
-        "attack": to_cpu(np.zeros(1, dtype=np.float32)),
-        "turns": to_cpu(np.zeros(3, dtype=np.float32)),
+        "next": np.zeros(3, dtype=np.float32),
+        "attack": np.zeros(1, dtype=np.float32),
+        "turns": np.zeros(3, dtype=np.float32),
     }
 
 
@@ -246,8 +242,7 @@ def route_channels(route, pos, fwd, s=None) -> dict:
         "turns": np.clip(windows / ROUTE_ANGLE_MAX, -1.0,
                          1.0).astype(np.float32),
     }
-    # plain numpy (the GPU when cupy is used), like the env's other channels
-    return {k: to_cpu(v) for k, v in obs.items()}
+    return obs
 
 
 def route_obs(rig) -> dict:

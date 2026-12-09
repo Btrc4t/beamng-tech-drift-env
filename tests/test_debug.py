@@ -13,7 +13,6 @@ import gymnasium as gym
 import numpy as np
 import pytest
 
-from beamng_tech_env.core.array import to_cpu
 from beamng_tech_env.core.constants import (
     ALLOWED_GEARS,
     BEV_N,
@@ -54,7 +53,7 @@ def _payload(bev=None, **overrides):
         "reward": 0.5,
         "on_road": None,
         "action": np.concatenate([_steering_axes(0.7, 0.0), [0.0, 0.0],
-                                  to_cpu(gear_to_action(1, 0.5))]).astype(np.float32),
+                                  gear_to_action(1, 0.5)]).astype(np.float32),
     }
     p.update(overrides)
     return p
@@ -249,26 +248,8 @@ def test_close_joins_thread():
     win.close()  # idempotent
 
 
-def test_payload_from_cupy_bev():
-    """A cupy BEV must end up as a plain numpy array in the payload (cupy 14
-    forbids the implicit np.asarray conversion, and the display thread
-    renders with cv2/numpy)."""
-    from beamng_tech_env.core.array import USE_CUPY, to_gpu
-    if not USE_CUPY:
-        pytest.skip("cupy not installed")
-    bev = to_gpu(np.full((1, BEV_N, BEV_N), 128, np.uint8))
-    p = _payload_from(_obs(bev=None), None, 0.0, bev)
-    assert type(p["bev"]) is np.ndarray
-    assert p["bev"].shape == (1, BEV_N, BEV_N)
-
-
 def test_render_frame_in_new_thread():
-    """The display thread is a new thread whose current CUDA device defaults
-    to 0; the render must select CUPY_DEVICE or bev_to_beams raises a device
-    mismatch (its beam tables live on CUPY_DEVICE)."""
-    from beamng_tech_env.core.array import USE_CUPY
-    if not USE_CUPY:
-        pytest.skip("cupy not installed")
+    """The render runs on the display thread, a thread of its own."""
     L = make_layout(960)
     bev = np.full((1, BEV_N, BEV_N), 128, np.uint8)
     out = []

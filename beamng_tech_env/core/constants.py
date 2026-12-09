@@ -4,14 +4,11 @@ The drive and replay environments share one source of truth for the tuning
 values, sensor limits and tcom ports.
 
 The array-valued data (BEAM_ANGLES, the gear one-hot) is plain numpy: it is
-small, shared with the numpy-based callers (the env's action encoding, the
-dataset, the debug window), and the cupy hot path converts it where it needs
-it (core.roads / wrappers beam tables).
+small and shared with every caller (the env's action encoding, the dataset,
+the debug window).
 """
 
-import numpy as _numpy
-
-from beamng_tech_env.core.array import np
+import numpy as np
 
 # general limits
 DAMAGE_LIMIT = 10  # damage above this ends the episode: light contact is tolerated
@@ -248,7 +245,7 @@ def steering_position_from_action(values, lock: float = DEFAULT_STEERING_WHEEL_L
     saturate at the action bounds, and a policy that drives both axes to 1.0
     nets out to a centred wheel instead of ratcheting to one extreme.
     """
-    left, right = (float(value) for value in _numpy.asarray(values, float)[:STEERING_AXES])
+    left, right = (float(value) for value in np.asarray(values, float)[:STEERING_AXES])
     ratio = max(-1.0, min(1.0, right - left))
     return lock * ratio
 
@@ -261,8 +258,8 @@ def steering_action_from_position(deg: float, lock: float = DEFAULT_STEERING_WHE
     angle a human or a replay actually had into the action space.
     """
     ratio = max(-1.0, min(1.0, float(deg) / lock))
-    return _numpy.array([-ratio if ratio < 0 else 0.0,
-                         ratio if ratio > 0 else 0.0], dtype=_numpy.float32)
+    return np.array([-ratio if ratio < 0 else 0.0,
+                         ratio if ratio > 0 else 0.0], dtype=np.float32)
 
 
 def wheel_position_deg(electrics_steering) -> float:
@@ -357,9 +354,9 @@ LIDAR_DENSITY = 50  # point density (1 = dense, 100 = sparse)
 BEAM_FRONT = 15  # beams above the horizon row (BEV row BEV_N // 2)
 BEAM_REAR = 5    # beams below it, pointing back
 N_BEAMS = BEAM_FRONT + BEAM_REAR
-BEAM_ANGLES = _numpy.sort(((_numpy.concatenate((
-    (_numpy.arange(BEAM_FRONT) - (BEAM_FRONT - 1) / 2) * (180.0 / BEAM_FRONT),
-    180.0 + (_numpy.arange(BEAM_REAR) - (BEAM_REAR - 1) / 2) * (180.0 / BEAM_REAR),
+BEAM_ANGLES = np.sort(((np.concatenate((
+    (np.arange(BEAM_FRONT) - (BEAM_FRONT - 1) / 2) * (180.0 / BEAM_FRONT),
+    180.0 + (np.arange(BEAM_REAR) - (BEAM_REAR - 1) / 2) * (180.0 / BEAM_REAR),
 )) + 180.0) % 360.0) - 180.0)
 # road-network BEV: only segments at the car's height are rasterized - an
 # overpass or a road under a bridge is a different level and would otherwise
@@ -481,7 +478,7 @@ def gear_to_action(gear, throttle=1.0):
     A gear requested with no throttle is kept just above zero, so the gear stays
     selected even when its throttle is below GEAR_ENGAGE.
     """
-    vec = _numpy.zeros(len(ALLOWED_GEARS), dtype=_numpy.float32)
+    vec = np.zeros(len(ALLOWED_GEARS), dtype=np.float32)
     if gear != 0:
         idx = min(range(len(ALLOWED_GEARS)), key=lambda i: abs(ALLOWED_GEARS[i] - gear))
         vec[idx] = min(1.0, max(GEAR_MIN, float(throttle)))
@@ -529,7 +526,7 @@ def gear_mask(airspeed_kph):
     2nd-4th above GEAR1_MAX_AIRSPEED_KPH (reverse joins at or below
     REVERSE_MASK_AIRSPEED_KPH).
     """
-    mask = _numpy.ones(len(ALLOWED_GEARS), dtype=bool)
+    mask = np.ones(len(ALLOWED_GEARS), dtype=bool)
     for i, gear in enumerate(ALLOWED_GEARS):
         if gear == MIN_GEAR and airspeed_kph > REVERSE_MASK_AIRSPEED_KPH:
             mask[i] = False

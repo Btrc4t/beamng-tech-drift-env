@@ -7,9 +7,8 @@ and reused by any environment that builds the same observation.
 """
 import inspect
 
-import numpy as _numpy
+import numpy as np
 
-from beamng_tech_env.core.array import np, to_cpu
 from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
     BEV_AGGRESSIVE_LEVEL,
@@ -148,17 +147,16 @@ def wheel_plane_normal(positions):
 
     ``positions`` is a (4, 3) array of the wheel centers' world positions.
 
-    Runs on the CPU (numpy): the 4x3 SVD is tiny, and the cupy path cost a
-    round trip to the GPU plus a sync for every singular value read - far
-    more than the math itself.
+    The 4x3 SVD is tiny, so it is done on the CPU rather than in a
+    vectorized pass that would cost a round trip per singular value.
     """
-    w = _numpy.asarray(to_cpu(positions), float)
+    w = np.asarray(positions, float)
     if w.shape != (4, 3):
         return None
     x = w - w.mean(axis=0)
     try:
-        _, s, vt = _numpy.linalg.svd(x, full_matrices=False)
-    except _numpy.linalg.LinAlgError:
+        _, s, vt = np.linalg.svd(x, full_matrices=False)
+    except np.linalg.LinAlgError:
         return None
     # a degenerate plane (the wheels not on a common surface, e.g. airborne)
     # has a large smallest singular value; reject it
@@ -430,9 +428,7 @@ def neutral_obs():
     """A zeroed observation with the BEV at the road level, used to end an
     episode when a recovery leaves no usable sensor data.
 
-    Every channel is plain CPU numpy, like the env's other observations: a GPU
-    array (the backend when cupy is installed) cannot be read back by numpy,
-    gymnasium or SB3, all of which do an implicit conversion cupy refuses.
+    Every channel is a plain numpy array, like the env's other observations.
     """
     obs = {
         "rpm":         np.zeros(1, dtype=np.float32),
@@ -446,7 +442,7 @@ def neutral_obs():
         "steering":    np.zeros(1, dtype=np.float32),
         "bev":         bev_to_obs(np.full((BEV_N, BEV_N), 0.5, np.float32)),
     }
-    return {k: to_cpu(v) for k, v in obs.items()}
+    return {k: v for k, v in obs.items()}
 
 
 def gear_to_obs(gear):

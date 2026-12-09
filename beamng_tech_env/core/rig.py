@@ -7,18 +7,10 @@ running one. Given a ``beamngpy.Vehicle`` handle it attaches the electrics,
 damage and LiDAR sensors, polls them (blocking or pipelined), derives the IMU
 from State snapshots, and builds the shared observation dict.
 """
-from contextlib import nullcontext
 
-import numpy as _numpy
+import numpy as np
 from beamngpy.sensors import Damage, Electrics, Lidar
 
-from beamng_tech_env.core.array import (
-    make_stream,
-    np,
-    to_cpu,
-    to_gpu,
-    use_device,
-)
 from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
     ANGLE_MAX,
@@ -150,8 +142,7 @@ class VehicleRig:
         # per-step cache (keyed on the State time and pose, see _step_key): the
         # on-road determination and the nearby-segment mask are each computed
         # once per step and shared by on_road / _bev_up / _remove_road_surface,
-        # which would otherwise each re-run the same navigraph query (a GPU
-        # sync each)
+        # which would otherwise each re-run the same navigraph query
         self._on_road_step = None
         self._on_road_value = None
         self._nearby_step = None
@@ -170,9 +161,6 @@ class VehicleRig:
         # in-flight sensor request responses (see send_sensor_request)
         self._sensor_engine_resp = None
         self._sensor_vehicle_resp = None
-        # non-blocking CUDA stream for the get_obs LiDAR path (None when cupy
-        # is not used)
-        self._pc_stream = make_stream()
 
     # -- vehicle access -----------------------------------------------------
     @property
@@ -370,18 +358,17 @@ class VehicleRig:
 
         Mirrors Lidar._convert_binary_to_array: in streaming mode the game
         writes the point count as the last float of the buffer. The buffer is
-        read into a numpy array (the shared memory is a CPU buffer) and then
-        moved to the active backend (the GPU when cupy is used) with to_gpu.
+        read into a numpy array (the shared memory is a CPU buffer).
         """
         if self.lidar is None:
-            return to_gpu(_numpy.empty((0, 3), dtype=_numpy.float32))
+            return np.empty((0, 3), dtype=np.float32)
         shmem = self.lidar.point_cloud_shmem
-        buf = _numpy.frombuffer(shmem.read(self.lidar.point_cloud_shmem_size),
-                                dtype=_numpy.float32)
+        buf = np.frombuffer(shmem.read(self.lidar.point_cloud_shmem_size),
+                                dtype=np.float32)
         n = int(buf[-1])
         if n <= 0 or n * 3 > len(buf) - 1:
-            return to_gpu(_numpy.empty((0, 3), dtype=_numpy.float32))
-        return to_gpu(buf[: 3 * n].reshape(-1, 3).copy())
+            return np.empty((0, 3), dtype=np.float32)
+        return buf[: 3 * n].reshape(-1, 3).copy()
 
     def send_ffb_wheel_request(self):
         """Queue the merged FFB + wheel-position read without waiting (send
@@ -676,12 +663,12 @@ class VehicleRig:
             return None
         # the route's arrays are numpy; keep the math on the CPU (the grid
         # is small and the display path copies to the CPU anyway)
-        d = to_cpu(centerline) - to_cpu(pos)
+        d = centerline - pos
         cell = 2.0 * range_m / n
-        row = (range_m - d @ to_cpu(fwd)) / cell
-        col = (range_m - d @ to_cpu(left)) / cell
-        return _numpy.stack([row, col], axis=1), \
-            float(_numpy.linalg.norm(d, axis=1).min())
+        row = (range_m - d @ fwd) / cell
+        col = (range_m - d @ left) / cell
+        return np.stack([row, col], axis=1), \
+            float(np.linalg.norm(d, axis=1).min())
 
     def route_waypoints(self, n=BEV_N, range_m=LIDAR_MAX_DIST):
         """The route waypoints (gates) in BEV grid (row, col) units for the
@@ -715,12 +702,12 @@ class VehicleRig:
             mask = route.active_gates(pos)
             waypoints = waypoints[mask]
             states = route.gate_states[mask]
-            d = to_cpu(waypoints) - to_cpu(pos)
+            d = waypoints - pos
             cell = 2.0 * range_m / n
-            row = (range_m - d @ to_cpu(fwd)) / cell
-            col = (range_m - d @ to_cpu(left)) / cell
-            return {"points": _numpy.stack([row, col], axis=1),
-                    "state": to_cpu(states)}
+            row = (range_m - d @ fwd) / cell
+            col = (range_m - d @ left) / cell
+            return {"points": np.stack([row, col], axis=1),
+                    "state": states}
         except Exception:
             return None
 
@@ -870,7 +857,7 @@ class VehicleRig:
         try:
             if self.vehicle is None:
                 return None
-            pos = to_cpu(np.asarray(self.vehicle.state["pos"], float))
+            pos = np.asarray(self.vehicle.state["pos"], float)
             if normalize and self._navigraph is not None:
                 return self._navigraph.normalize_world(pos)
             return pos.tolist()
@@ -919,9 +906,9 @@ class VehicleRig:
         if centerline is None and waypoints is None:
             return None
         return {
-            "centerline": to_cpu(centerline) if centerline is not None else None,
-            "waypoints": to_cpu(waypoints) if waypoints is not None else None,
-            "gate_s": to_cpu(gate_s) if gate_s is not None else None,
+            "centerline": centerline if centerline is not None else None,
+            "waypoints": waypoints if waypoints is not None else None,
+            "gate_s": gate_s if gate_s is not None else None,
         }
 
     def bev_pose(self):
@@ -934,9 +921,9 @@ class VehicleRig:
             if self.vehicle is None:
                 return None
             state = self.vehicle.state
-            pos = to_cpu(np.asarray(state["pos"], float))
+            pos = np.asarray(state["pos"], float)
             fwd, left = car_grid_axes(state, angle=self._bev_rotation_angle())
-            return (pos, to_cpu(fwd), to_cpu(left))
+            return (pos, fwd, left)
         except Exception:
             return None
 
@@ -949,7 +936,7 @@ class VehicleRig:
         the replayed vehicle's State time stays frozen at the moment playback
         attached, so a time-only key would freeze every per-step cache (the BEV's
         travel-direction rotation, the on-road determination, the nearby
-        segments) at the spawn step for the whole episode. A CPU tuple, no GPU
+        segments) at the spawn step for the whole episode. A plain tuple
         sync. None when the vehicle / read is unavailable."""
         try:
             state = self.vehicle.state
@@ -968,7 +955,7 @@ class VehicleRig:
     def _on_road_cached(self):
         """The on-road determination (a plain bool) for the current step,
         computed once and shared by _bev_up / _remove_road_surface (each would
-        otherwise re-run the same strict navigraph check - a GPU sync).
+        otherwise re-run the same strict navigraph check).
 
         on_road (the env's per-step call, which runs before get_obs) stores
         its result here; a stale key (a different time or pose - e.g. a call
@@ -996,7 +983,7 @@ class VehicleRig:
         """The nearby-segment mask (Navigraph.nearby, the LIDAR_MAX_DIST /
         ROAD_BEV_Z_TOL filter) for the current step, computed once and shared
         by _on_road_cached / _remove_road_surface (each would otherwise re-run
-        the same query - a GPU sync). None when the vehicle / navigraph is
+        the same query). None when the vehicle / navigraph is
         unavailable (the callers then compute it themselves)."""
         key = self._step_key()
         if key is not None and self._nearby_step == key:
@@ -1087,43 +1074,31 @@ class VehicleRig:
             acc = np.zeros(3, dtype=np.float32)
             angvel = np.zeros(3, dtype=np.float32)
 
-        # the LiDAR path runs on its own non-blocking CUDA stream when cupy is
-        # used (a null context otherwise); the stream is synced before the
-        # result is read back to the CPU
-        use_device()
-        with (self._pc_stream or nullcontext()):
-            # the BEV-frame rotation (the road-normal up when on-road, the
-            # world up off-road - see _bev_up), computed once and shared by the
-            # road-surface removal and the LiDAR BEV (both transform the point
-            # cloud into the BEV frame; car_bev_rotation does H2D copies of the
-            # State vectors, so computing it twice per step is wasteful)
-            rot = car_bev_rotation(self.vehicle.state, up=self._bev_up())
-            # the grid rotation this step (the travel-direction alignment, frozen
-            # to the previous step's rotation on a damaged step, see
-            # _bev_rotation_angle)
-            angle = self._bev_rotation_angle(drift)
-            # the LiDAR point cloud with the road surface removed (the returns
-            # within ROAD_SURFACE_TOL of the road surface are dropped on-road),
-            # so the BEV reads the road as empty (road level) and only the
-            # obstacles (returns above the road) as returns; off-road the
-            # road-surface drop is skipped (raw terrain height). It returns the
-            # BEV-frame points, so lidar_bev skips the transform and the
-            # car-body mask
-            pc = self._remove_road_surface(self.poll_lidar_points(), rot, drift)
-            # the LiDAR bins its cloud into the 256x256 grid and the observation
-            # is the pooling of that grid down to BEV_N (obs.downscale_bev): the
-            # highest return in every block, so a thin wall covering only part
-            # of a cell still reads as an obstacle
-            bev = bev_to_obs(downscale_bev(lidar_bev(
-                pc, self.vehicle.state, drift, n=BEV_N_RAW, rot=rot,
-                rotation_angle=angle, in_car_frame=True)))
-        if self._pc_stream is not None:
-            self._pc_stream.synchronize()
-
-        # the observation is computed on the active backend (the GPU when
-        # cupy is used); move it back to the CPU so the callbacks and the
-        # rest of the stack keep seeing plain numpy arrays
-        bev = to_cpu(bev)
+        # the BEV-frame rotation (the road-normal up when on-road, the world
+        # up off-road - see _bev_up), computed once and shared by the
+        # road-surface removal and the LiDAR BEV (both transform the point
+        # cloud into the BEV frame; car_bev_rotation copies the State vectors,
+        # so computing it twice per step is wasteful)
+        rot = car_bev_rotation(self.vehicle.state, up=self._bev_up())
+        # the grid rotation this step (the travel-direction alignment, frozen
+        # to the previous step's rotation on a damaged step, see
+        # _bev_rotation_angle)
+        angle = self._bev_rotation_angle(drift)
+        # the LiDAR point cloud with the road surface removed (the returns
+        # within ROAD_SURFACE_TOL of the road surface are dropped on-road),
+        # so the BEV reads the road as empty (road level) and only the
+        # obstacles (returns above the road) as returns; off-road the
+        # road-surface drop is skipped (raw terrain height). It returns the
+        # BEV-frame points, so lidar_bev skips the transform and the
+        # car-body mask
+        pc = self._remove_road_surface(self.poll_lidar_points(), rot, drift)
+        # the LiDAR bins its cloud into the 256x256 grid and the observation
+        # is the pooling of that grid down to BEV_N (obs.downscale_bev): the
+        # highest return in every block, so a thin wall covering only part
+        # of a cell still reads as an obstacle
+        bev = bev_to_obs(downscale_bev(lidar_bev(
+            pc, self.vehicle.state, drift, n=BEV_N_RAW, rot=rot,
+            rotation_angle=angle, in_car_frame=True)))
         self._last_bev = bev
 
         obs = {
@@ -1140,4 +1115,4 @@ class VehicleRig:
                                            np.float32), -1.0, 1.0),
             "bev":         bev,
         }
-        return {k: to_cpu(v) for k, v in obs.items()}
+        return {k: v for k, v in obs.items()}

@@ -41,9 +41,8 @@ outlines and centerline.
 """
 import heapq
 
-import numpy as _numpy
+import numpy as np
 
-from beamng_tech_env.core.array import USE_CUPY, np, to_cpu, to_gpu
 from beamng_tech_env.core.constants import (
     BEV_N,
     LIDAR_MAX_DIST,
@@ -63,77 +62,6 @@ from beamng_tech_env.core.constants import (
     WAYPOINT_MERGE_DIST,
 )
 from beamng_tech_env.core.obs import bev_rotation_angle, drift_from_state
-
-# A fused CUDA kernel for the road_surface_mask (N, M) pass (cupy only): one
-# thread per (point, segment) pair computes the ribbon distance directly, so
-# the pass writes only the (N, M) output (the point cloud and the per-segment
-# data are read from L2) instead of the several (N, M) temporaries the
-# vectorized form needs. The per-segment data is packed into one (M, 17) row:
-# ab(3), l2(1), lat(3), normal(3), ha(1), hb(1), a.ab(1), a.lat(1),
-# ab.lat(1), a.normal(1), ab.normal(1). ``normal`` is the road surface normal
-# (the navigraph's, banked; the flat one when the navigraph lacks it) and
-# ``lat`` the in-surface lateral direction; the flat ribbon is the special
-# case lat = horizontal left, normal = cross(ab_dir, lat). None when cupy is
-# not used (the vectorized form runs instead).
-if USE_CUPY:
-    _RSM_SRC = r"""
-    extern "C" __global__
-    void road_surface_dist(const float* __restrict__ pc,
-                           const float* __restrict__ seg,
-                           float* __restrict__ out, int N, int M) {
-        int n = blockIdx.y * blockDim.y + threadIdx.y;
-        int m = blockIdx.x * blockDim.x + threadIdx.x;
-        if (n >= N || m >= M) return;
-        const float* p = pc + 3 * n;
-        const float* s = seg + 17 * m;
-        float abx = s[0], aby = s[1], abz = s[2], l2 = s[3];
-        float lnx = s[4], lny = s[5], lnz = s[6];
-        float nx = s[7], ny = s[8], nz = s[9];
-        float ha = s[10], hb = s[11];
-        float a_ab = s[12], a_lat = s[13], ab_lat = s[14];
-        float a_normal = s[15], ab_normal = s[16];
-        float t = (p[0] * abx + p[1] * aby + p[2] * abz - a_ab) / l2;
-        t = fminf(fmaxf(t, 0.f), 1.f);
-        float d_lat = (p[0] * lnx + p[1] * lny + p[2] * lnz)
-                      - a_lat - t * ab_lat;
-        float d_perp = fabsf(p[0] * nx + p[1] * ny + p[2] * nz
-                             - a_normal - t * ab_normal);
-        float hw = ha + t * (hb - ha);
-        float lat = fabsf(d_lat) - hw;
-        if (lat < 0.f) lat = 0.f;
-        out[n * M + m] = sqrtf(lat * lat + d_perp * d_perp);
-    }
-    """
-    _RSM_KERNEL = np.RawKernel(_RSM_SRC, "road_surface_dist")
-    # fused CUDA kernel for the road-BEV rasterization (cupy only): one thread
-    # per grid cell takes the min over the samples of the squared gap to the
-    # sample's disk (a cell is drivable when that min is <= 0), so the pass
-    # writes only the (n, n) output (the sample centers/half-widths are read
-    # from L2) instead of the several (n, n, N) temporaries the vectorized
-    # form needs. None when cupy is not used (the vectorized form runs).
-    _RASTER_SRC = r"""
-    extern "C" __global__
-    void road_rasterize(const float* __restrict__ row0,
-                        const float* __restrict__ col0,
-                        const float* __restrict__ hws,
-                        float* __restrict__ out, int N, int n) {
-        int c = blockIdx.x * blockDim.x + threadIdx.x;
-        int r = blockIdx.y * blockDim.y + threadIdx.y;
-        if (r >= n || c >= n) return;
-        float min_gap = 1e30f;
-        for (int i = 0; i < N; i++) {
-            float dr = (float)r - row0[i];
-            float dc = (float)c - col0[i];
-            float gap = dr * dr + dc * dc - hws[i] * hws[i];
-            if (gap < min_gap) min_gap = gap;
-        }
-        out[r * n + c] = (min_gap <= 0.0f) ? 1.0f : 0.0f;
-    }
-    """
-    _RASTER_KERNEL = np.RawKernel(_RASTER_SRC, "road_rasterize")
-else:
-    _RSM_KERNEL = None
-    _RASTER_KERNEL = None
 
 
 def car_grid_axes(state, gear=0, drift=None, angle=None):
@@ -297,19 +225,9 @@ def _rasterize_centerline(mids, hws, pos, n, range_m, fwd, left):
                       (row0[keep], col0[keep], hws[keep]))
     # the exact union test: a cell is drivable when its center is within the
     # half-width of any sample (the min over samples of the squared gap to the
-    # sample's disk is <= 0). The fused kernel (cupy) does it with one thread
-    # per cell and no (n, n, N) temporaries (the sample data is read from L2);
-    # the vectorized (n, n, N) pass is the numpy fallback. Both run in float32
-    # (the grid units are small, so the precision loss is far below the cell
-    # size)
-    if _RASTER_KERNEL is not None:
-        # the half-widths in grid units (metres / cell): the kernel compares
-        # the cell's squared grid-unit distance to the sample's disk against
-        # this, so no per-cell scale factor is needed in the kernel
-        out = np.empty((n, n), np.float32)
-        _RASTER_KERNEL(((n + 7) // 8, (n + 7) // 8), (8, 8),
-                       (row0, col0, hws / cell, out, row0.shape[0], n))
-        return out
+    # sample's disk is <= 0). The (n, n, N) temporaries are unavoidable here,
+    # and float32 keeps them cheap: the grid units are small, so the precision
+    # loss is far below the cell size
     grid = _RASTER_GRIDS.get(n)
     if grid is None:
         grid = np.meshgrid(np.arange(n, dtype=np.float32),
@@ -488,7 +406,7 @@ def _sample_segments(a, b, ha, hb, spacing, max_seglen=None):
     size) and no per-segment Python loop is needed.
 
     ``max_seglen`` (metres) is the longest segment's length; None (the
-    default) computes it from the inputs (one GPU sync). The per-step callers
+    default) computes it from the inputs. The per-step callers
     pass None: the global network max would set the sampling density from the
     longest road in the whole map (a 460 m highway) and over-sample the short
     nearby segments 10x+ (3690 samples where 360 suffice), and the one sync is
@@ -516,17 +434,16 @@ def _point_seg_dist_2d(p, a, b):
     """The distance from point ``p`` (2-D) to each segment ``a[i] -> b[i]``
     (``a`` and ``b`` are (N, 2) arrays): the shortest point-to-segment
     distance (clamped to the segment, not the infinite line through it). Runs
-    on the CPU (numpy): N is small (the nearby segments), so the GPU transfer
-    is not worth it."""
-    p = _numpy.asarray(to_cpu(p), float)
-    a = _numpy.asarray(to_cpu(a), float)
-    b = _numpy.asarray(to_cpu(b), float)
+    vectorized over ``a`` and ``b``."""
+    p = np.asarray(p, float)
+    a = np.asarray(a, float)
+    b = np.asarray(b, float)
     ab = b - a                                              # (N, 2)
     l2 = (ab * ab).sum(axis=1)                              # (N,)
-    t = _numpy.clip(((p[None, :] - a) * ab).sum(axis=1)
-                    / _numpy.maximum(l2, 1e-12), 0.0, 1.0)  # (N,)
+    t = np.clip(((p[None, :] - a) * ab).sum(axis=1)
+                    / np.maximum(l2, 1e-12), 0.0, 1.0)  # (N,)
     closest = a + t[:, None] * ab                           # (N, 2)
-    return _numpy.hypot(*(p[None, :] - closest).T)          # (N,)
+    return np.hypot(*(p[None, :] - closest).T)          # (N,)
 
 
 def _flat_normals(a, b):
@@ -586,8 +503,8 @@ class Navigraph:
             n = node_normals.get(node)
             if n is None:
                 return None
-            n = _numpy.asarray(n, float)
-            nrm = float(_numpy.linalg.norm(n))
+            n = np.asarray(n, float)
+            nrm = float(np.linalg.norm(n))
             if nrm < 1e-9:
                 return None
             return (float(n[0] / nrm), float(n[1] / nrm), float(n[2] / nrm))
@@ -624,9 +541,6 @@ class Navigraph:
         # normal when either node lacks one
         self.normal = (self._segment_normals(self.a, self.b, n_list)
                        if self.a.shape[0] else np.empty((0, 3), float))
-        # cached packed per-segment data for the road_surface_mask kernel
-        # (see _seg_data_all); None until first use
-        self._seg_cache = None
         # the routing graph: a CSR adjacency over the graph's nodes, with the
         # per-edge fields graphpath.getPath uses for its costs (len, oneWay,
         # inNode). It is what road_distances walks to rank candidate route
@@ -634,17 +548,17 @@ class Navigraph:
         node_names = sorted(coords)
         node_index = {n: i for i, n in enumerate(node_names)}
         self._route_nodes = node_names
-        self._route_coords = _numpy.array(
+        self._route_coords = np.array(
             [coords[n] for n in node_names], float)
-        counts = _numpy.array(
-            [len(graph.get(n, ())) for n in node_names], _numpy.int64)
-        indptr = _numpy.concatenate(
-            ([0], _numpy.cumsum(counts))).astype(_numpy.int64)
+        counts = np.array(
+            [len(graph.get(n, ())) for n in node_names], np.int64)
+        indptr = np.concatenate(
+            ([0], np.cumsum(counts))).astype(np.int64)
         ecount = int(indptr[-1])
-        indices = _numpy.empty(ecount, _numpy.int64)
-        edge_len = _numpy.empty(ecount, float)
-        edge_oneway = _numpy.empty(ecount, bool)
-        edge_innode = _numpy.empty(ecount, _numpy.int64)
+        indices = np.empty(ecount, np.int64)
+        edge_len = np.empty(ecount, float)
+        edge_oneway = np.empty(ecount, bool)
+        edge_innode = np.empty(ecount, np.int64)
         cursor = indptr[:-1].copy()
         for n in node_names:
             i = node_index[n]
@@ -670,18 +584,17 @@ class Navigraph:
         endpoint node normals, re-normalised; the flat (unbanked) normal
         (see _flat_normals) when either node lacks one. The per-node math is
         plain numpy (the normals are small python tuples from the game), so
-        no per-segment GPU sync; the result is moved to the active backend
-        once."""
-        flat = to_cpu(_flat_normals(a, b))
-        out = _numpy.empty_like(flat)
+        so no per-segment round trip."""
+        flat = _flat_normals(a, b)
+        out = np.empty_like(flat)
         for i, (na, nb) in enumerate(node_normals):
             if na is None or nb is None:
                 out[i] = flat[i]
                 continue
-            n = _numpy.asarray(na, float) + _numpy.asarray(nb, float)
-            nrm = float(_numpy.linalg.norm(n))
+            n = np.asarray(na, float) + np.asarray(nb, float)
+            nrm = float(np.linalg.norm(n))
             out[i] = n / nrm if nrm > 1e-9 else flat[i]
-        return to_gpu(out)
+        return out
 
     @property
     def num_segments(self):
@@ -699,8 +612,8 @@ class Navigraph:
             if self.a.shape[0] == 0:
                 return None
             a, b, _, _ = self._arrays()
-            lo = to_cpu(np.minimum(a, b).min(axis=0) - self.max_hw)
-            hi = to_cpu(np.maximum(a, b).max(axis=0) + self.max_hw)
+            lo = np.minimum(a, b).min(axis=0) - self.max_hw
+            hi = np.maximum(a, b).max(axis=0) + self.max_hw
             span = (lo, hi)
             self._world_span = span
         return span
@@ -718,11 +631,11 @@ class Navigraph:
         if span is None:
             return [float("nan")] * 3
         lo, hi = span
-        vec = to_cpu(_numpy.asarray(vec, float))
-        half = _numpy.maximum((hi - lo) / 2.0, 1e-9)
+        vec = np.asarray(vec, float)
+        half = np.maximum((hi - lo) / 2.0, 1e-9)
         if center:
             vec = vec - (lo + hi) / 2.0
-        return _numpy.clip(vec / half, -1.0, 1.0).tolist()
+        return np.clip(vec / half, -1.0, 1.0).tolist()
 
     def _arrays(self):
         """The segment endpoint/half-width arrays on the active backend (the
@@ -756,43 +669,6 @@ class Navigraph:
                 + (near_pt[:, 1] - pos[1]) ** 2) <= lim * lim
         zok = np.abs(near_pt[:, 2] - pos[2]) <= z_tol
         return near & zok
-
-    def _seg_data_all(self):
-        """The packed per-segment data for the road_surface_mask kernel
-        (_RSM_KERNEL), for ALL segments, computed once and cached: it depends
-        only on the segment geometry (endpoints + half-widths + surface
-        normals), never on the car or the point cloud, so a step only gathers
-        the nearby rows. Layout per row (17 floats): ab(3), l2(1), lat(3),
-        normal(3), ha(1), hb(1), a.ab(1), a.lat(1), ab.lat(1), a.normal(1),
-        ab.normal(1) - the same quantities the vectorized pass derives,
-        precomputed here."""
-        cache = getattr(self, "_seg_cache", None)
-        if cache is not None:
-            return cache
-        a, b, ha, hb = (x.astype(np.float32) for x in self._arrays())
-        normal = np.asarray(self.normal, np.float32)
-        ab = b - a                                                    # (S, 3)
-        l2 = np.maximum((ab * ab).sum(axis=1), 1e-12)                 # (S,)
-        ab_dir = ab / np.sqrt(l2)[:, None]                            # (S, 3)
-        # the in-surface lateral direction: perpendicular to the segment
-        # direction and to the surface normal (the flat ribbon's horizontal
-        # left when the normal is the flat one)
-        lat = np.cross(ab_dir, normal)
-        lat = lat / np.maximum(np.linalg.norm(lat, axis=1)[:, None], 1e-9)
-        seg = np.empty((a.shape[0], 17), np.float32)
-        seg[:, 0:3] = ab
-        seg[:, 3] = l2
-        seg[:, 4:7] = lat
-        seg[:, 7:10] = normal
-        seg[:, 10] = ha
-        seg[:, 11] = hb
-        seg[:, 12] = (a * ab).sum(axis=1)
-        seg[:, 13] = (a * lat).sum(axis=1)
-        seg[:, 14] = (ab * lat).sum(axis=1)
-        seg[:, 15] = (a * normal).sum(axis=1)
-        seg[:, 16] = (ab * normal).sum(axis=1)
-        self._seg_cache = seg
-        return seg
 
     def to_bev(self, pos, n=BEV_N, range_m=LIDAR_MAX_DIST, fwd=None, left=None,
                z_tol=ROAD_BEV_Z_TOL, merge_margin=0.0, sel=None):
@@ -935,19 +811,7 @@ class Navigraph:
             sel = self.nearby(pos, LIDAR_MAX_DIST, ROAD_BEV_Z_TOL)
         if not sel.any():
             return np.zeros(n, bool)
-        if _RSM_KERNEL is not None:
-            # fused kernel: the per-segment data is cached (it depends only on
-            # the segment geometry), so a step is one boolean gather of the
-            # nearby rows + one kernel (one thread per point-segment pair
-            # computes the ribbon distance, writing only the (N, M) output) +
-            # one min reduction
-            seg = self._seg_data_all()[sel]                    # (M, 17)
-            m = seg.shape[0]
-            out = np.empty((n, m), np.float32)
-            _RSM_KERNEL(((m + 7) // 8, (n + 7) // 8), (8, 8),
-                        (pc, seg, out, n, m))
-            return out.min(axis=1) <= tol
-        # vectorized (N, M) pass (the numpy backend, or cupy without the kernel)
+        # vectorized (N, M) pass
         a, b, ha, hb = (x[sel].astype(np.float32) for x in self._arrays())
         normal = np.asarray(self.normal[sel], np.float32)       # (M, 3)
         ab = b - a                                                    # (M, 3)
@@ -1080,44 +944,42 @@ class Navigraph:
         to the road surface the car is closest to (see
         :meth:`_closest_surface_mask`) and False for the other nearby
         surfaces. Empty when no segment is nearby (nothing alters the BEV)."""
-        # The per-segment loop syncs on every iteration, so it runs on the CPU
-        # (numpy): the nearby data is small, so the GPU transfer is not worth it.
-        pos_c = _numpy.asarray(to_cpu(pos), float)
-        fwd_c = (_numpy.asarray(to_cpu(fwd), float) if fwd is not None
-                 else _numpy.ones(3))
-        left_c = (_numpy.asarray(to_cpu(left), float) if left is not None
-                  else _numpy.array([0.0, 1.0, 0.0]))
-        fwd_c = fwd_c / _numpy.linalg.norm(fwd_c)
-        left_c = left_c / _numpy.linalg.norm(left_c)
+        pos_c = np.asarray(pos, float)
+        fwd_c = (np.asarray(fwd, float) if fwd is not None
+                 else np.ones(3))
+        left_c = (np.asarray(left, float) if left is not None
+                  else np.array([0.0, 1.0, 0.0]))
+        fwd_c = fwd_c / np.linalg.norm(fwd_c)
+        left_c = left_c / np.linalg.norm(left_c)
         sel = self.nearby(pos, range_m, z_tol)
         if not sel.any():
             return []
         idx = np.flatnonzero(sel)
         active = self._closest_surface_mask(pos, idx, node_tol)
-        idx_c = to_cpu(idx)
-        active_c = to_cpu(active)
+        idx_c = idx
+        active_c = active
         cell = 2.0 * range_m / n
         spacing = range_m / n   # ~one cell between samples, as in to_bev
-        a_all, b_all, ha_all, hb_all = (to_cpu(x) for x in self._arrays())
+        a_all, b_all, ha_all, hb_all = (x for x in self._arrays())
         outlines = []
         for j, i in enumerate(idx_c):
             i = int(i)
             a, b = a_all[i], b_all[i]
             d = b - a
-            seglen = float(_numpy.linalg.norm(d))
+            seglen = float(np.linalg.norm(d))
             if seglen < 1e-9:
                 continue
-            k = max(2, int(_numpy.ceil(seglen / spacing)) + 1)
-            t = _numpy.linspace(0.0, 1.0, k)
+            k = max(2, int(np.ceil(seglen / spacing)) + 1)
+            t = np.linspace(0.0, 1.0, k)
             mids = a[:2] + t[:, None] * (b[:2] - a[:2])
             hw = ha_all[i] + t * (hb_all[i] - ha_all[i])
             d2 = d[:2] / seglen
-            leftn = _numpy.array([-float(d2[1]), float(d2[0])])
+            leftn = np.array([-float(d2[1]), float(d2[0])])
             for edge in (mids + leftn * hw[:, None], mids - leftn * hw[:, None]):
                 dp = edge - pos_c[:2]
                 row = (range_m - dp @ fwd_c[:2]) / cell
                 col = (range_m - dp @ left_c[:2]) / cell
-                outlines.append((_numpy.stack([row, col], axis=1).clip(0.0, float(n)),
+                outlines.append((np.stack([row, col], axis=1).clip(0.0, float(n)),
                                  bool(active_c[j])))
         return outlines
 
@@ -1139,12 +1001,12 @@ class Navigraph:
         # the union-find is a Python loop with per-step scalar syncs, which is
         # far faster on the CPU: move the (small) segment endpoints to numpy
         a, b, _, _ = self._arrays()
-        a2 = to_cpu(a[idx])[:, :2]
-        b2 = to_cpu(b[idx])[:, :2]
+        a2 = a[idx][:, :2]
+        b2 = b[idx][:, :2]
         # the segment endpoints, a/b interleaved (ends2[2s] = seg s start,
         # ends2[2s + 1] = seg s end)
-        ends2 = _numpy.stack((a2, b2), axis=1).reshape(-1, 2)  # (2n, 2)
-        parent = _numpy.arange(2 * n)
+        ends2 = np.stack((a2, b2), axis=1).reshape(-1, 2)  # (2n, 2)
+        parent = np.arange(2 * n)
 
         def find(x):
             x = int(x)
@@ -1155,7 +1017,7 @@ class Navigraph:
 
         # merge endpoints that are the same navigraph node (within node_tol)
         d2 = ((ends2[:, None, :] - ends2[None, :, :]) ** 2).sum(axis=2)
-        nz = _numpy.nonzero(_numpy.triu(d2 <= node_tol * node_tol, 1))
+        nz = np.nonzero(np.triu(d2 <= node_tol * node_tol, 1))
         for i, j in zip(nz[0].tolist(), nz[1].tolist()):
             ri, rj = find(i), find(j)
             if ri != rj:
@@ -1165,18 +1027,18 @@ class Navigraph:
             ra, rb = find(2 * s), find(2 * s + 1)
             if ra != rb:
                 parent[ra] = rb
-        comp = _numpy.array([find(2 * s) for s in range(n)])
-        dists = _point_seg_dist_2d(to_cpu(pos)[:2], a2, b2)
-        mask = comp == comp[int(_numpy.argmin(dists))]
-        return to_gpu(mask)
+        comp = np.array([find(2 * s) for s in range(n)])
+        dists = _point_seg_dist_2d(pos[:2], a2, b2)
+        mask = comp == comp[int(np.argmin(dists))]
+        return mask
 
     def _nearest_node(self, pos):
         """The index of the graph node nearest world position ``pos`` (3D
         distance, so a car on an overpass snaps to the overpass, not the
         road below)."""
-        pos = _numpy.asarray(to_cpu(pos), float)
+        pos = np.asarray(pos, float)
         d2 = ((self._route_coords - pos) ** 2).sum(axis=1)
-        return int(_numpy.argmin(d2))
+        return int(np.argmin(d2))
 
     def road_distances(self, start, dir_mult=1.0):
         """The shortest road distance (metres) from world position ``start``
@@ -1188,7 +1050,7 @@ class Navigraph:
         far waypoint (a short route is unlikely); the route itself is always
         planned by the game (see :func:`plan_route_game`)."""
         if self._route_coords.shape[0] == 0:
-            return _numpy.empty(0, float)
+            return np.empty(0, float)
         if self._route_lists is None:
             self._route_lists = (
                 self._route_csr_indptr.tolist(),
@@ -1214,7 +1076,7 @@ class Navigraph:
                 if nc < dist[v]:
                     dist[v] = nc
                     heapq.heappush(heap, (nc, v))
-        return _numpy.asarray(dist, float)
+        return np.asarray(dist, float)
 
     def save(self, path):
         """Persist the network (segments + routing graph) to a compressed
@@ -1249,24 +1111,22 @@ class Navigraph:
                 nav.normal = z["normal"]
             except KeyError:  # a file saved before the normals were added
                 nav.normal = _flat_normals(nav.a, nav.b)
-            nav._seg_cache = None
             try:
-                # the routing graph stays on the CPU (road_distances runs its
-                # Dijkstra in plain python; np.load returns GPU arrays under
-                # cupy)
-                nav._route_coords = to_cpu(z["route_coords"])
-                nav._route_csr_indptr = to_cpu(z["route_indptr"])
-                nav._route_csr_indices = to_cpu(z["route_indices"])
-                nav._route_edge_len = to_cpu(z["route_len"])
-                nav._route_edge_oneway = to_cpu(z["route_oneway"])
-                nav._route_edge_innode = to_cpu(z["route_innode"])
+                        # the routing graph stays on the CPU (road_distances runs its
+                # Dijkstra in plain python)
+                nav._route_coords = z["route_coords"]
+                nav._route_csr_indptr = z["route_indptr"]
+                nav._route_csr_indices = z["route_indices"]
+                nav._route_edge_len = z["route_len"]
+                nav._route_edge_oneway = z["route_oneway"]
+                nav._route_edge_innode = z["route_innode"]
             except KeyError:  # saved before the routing graph was added
-                nav._route_coords = _numpy.empty((0, 3), float)
-                nav._route_csr_indptr = _numpy.empty(0, _numpy.int64)
-                nav._route_csr_indices = _numpy.empty(0, _numpy.int64)
-                nav._route_edge_len = _numpy.empty(0, float)
-                nav._route_edge_oneway = _numpy.empty(0, bool)
-                nav._route_edge_innode = _numpy.empty(0, _numpy.int64)
+                nav._route_coords = np.empty((0, 3), float)
+                nav._route_csr_indptr = np.empty(0, np.int64)
+                nav._route_csr_indices = np.empty(0, np.int64)
+                nav._route_edge_len = np.empty(0, float)
+                nav._route_edge_oneway = np.empty(0, bool)
+                nav._route_edge_innode = np.empty(0, np.int64)
             nav._route_nodes = [str(i) for i in range(
                 nav._route_coords.shape[0])]
             nav._route_lists = None
@@ -1278,23 +1138,23 @@ def polyline_distances(pts, points, chunk=1024):
     ``pts`` (N, 3): the distance to the nearest segment, clamped to its ends.
     Computed in chunks of ``chunk`` points so a long recording checked against
     a long route stays memory-friendly."""
-    pts = _numpy.asarray(pts, float)
-    points = _numpy.asarray(points, float)
+    pts = np.asarray(pts, float)
+    points = np.asarray(points, float)
     if pts.shape[0] == 0 or points.shape[0] == 0:
-        return _numpy.full(points.shape[0], float("nan"))
+        return np.full(points.shape[0], float("nan"))
     if pts.shape[0] == 1:
-        return _numpy.linalg.norm(points - pts[0], axis=1)
+        return np.linalg.norm(points - pts[0], axis=1)
     seg = pts[1:] - pts[:-1]
     seg2 = (seg * seg).sum(axis=1)
-    seg2 = _numpy.where(seg2 <= 1e-12, 1e-12, seg2)
-    out = _numpy.empty(points.shape[0], float)
+    seg2 = np.where(seg2 <= 1e-12, 1e-12, seg2)
+    out = np.empty(points.shape[0], float)
     for i in range(0, points.shape[0], chunk):
         block = points[i:i + chunk]
         t = (((block[:, None, :] - pts[:-1][None, :, :]) * seg[None, :, :])
              .sum(axis=2) / seg2[None, :])
-        t = _numpy.clip(t, 0.0, 1.0)
+        t = np.clip(t, 0.0, 1.0)
         closest = pts[:-1][None, :, :] + t[:, :, None] * seg[None, :, :]
-        out[i:i + chunk] = _numpy.linalg.norm(closest - block[:, None, :],
+        out[i:i + chunk] = np.linalg.norm(closest - block[:, None, :],
                                              axis=2).min(axis=1)
     return out
 
@@ -1323,7 +1183,7 @@ class Route:
         finishes at the goal."""
         self = cls.__new__(cls)
         self.node_path = []
-        self._init_from_points(nav, start, _numpy.asarray(points, float), end)
+        self._init_from_points(nav, start, np.asarray(points, float), end)
         return self
 
     @classmethod
@@ -1337,7 +1197,7 @@ class Route:
         the game. The recorded centerline is already dense, so it doubles as
         the node polyline; without recorded gates they are regenerated every
         10 m along it."""
-        pts = _numpy.asarray(centerline, float)
+        pts = np.asarray(centerline, float)
         if pts.shape[0] < 2:
             raise ValueError("a route needs at least two centerline points")
         self = cls.__new__(cls)
@@ -1347,20 +1207,20 @@ class Route:
         # its ends are the route's ends (no endpoint stitching, unlike
         # _init_from_points)
         self._pts = pts
-        seg = _numpy.linalg.norm(_numpy.diff(pts, axis=0), axis=1)
-        self._cum = _numpy.concatenate(([0.0], _numpy.cumsum(seg)))
+        seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+        self._cum = np.concatenate(([0.0], np.cumsum(seg)))
         self.length = float(self._cum[-1])
         self._centerline = pts
         if waypoints is not None and gate_s is not None:
-            wps = _numpy.asarray(waypoints, float)
-            s = _numpy.asarray(gate_s, float)
+            wps = np.asarray(waypoints, float)
+            s = np.asarray(gate_s, float)
             if wps.shape[0] >= 2 and wps.shape[0] == s.shape[0]:
                 self._waypoints, self._gate_s = wps, s
             else:
                 self._waypoints, self._gate_s = self._resample(10.0)
         else:
             self._waypoints, self._gate_s = self._resample(10.0)
-        self._gate_state = _numpy.zeros(self._waypoints.shape[0], _numpy.int8)
+        self._gate_state = np.zeros(self._waypoints.shape[0], np.int8)
         self._last_s = None
         self._progress_pos = None
         self._progress_val = 0.0
@@ -1374,21 +1234,21 @@ class Route:
         # connect the actual endpoints to the first/last node, so the
         # centerline starts at the car (on the road it is on) and ends at
         # the goal, not at the nearest nodes (which can be far away)
-        start = _numpy.asarray(start, float)
-        end = _numpy.asarray(end, float)
+        start = np.asarray(start, float)
+        end = np.asarray(end, float)
         if pts.shape[0] > 0:
-            if _numpy.linalg.norm(pts[0] - start) > 0.5:
-                pts = _numpy.vstack((start, pts))
-            if _numpy.linalg.norm(pts[-1] - end) > 0.5:
-                pts = _numpy.vstack((pts, end))
+            if np.linalg.norm(pts[0] - start) > 0.5:
+                pts = np.vstack((start, pts))
+            if np.linalg.norm(pts[-1] - end) > 0.5:
+                pts = np.vstack((pts, end))
         else:
-            pts = _numpy.vstack((start, end))
+            pts = np.vstack((start, end))
         self._pts = pts
         if pts.shape[0] > 1:
-            seg = _numpy.linalg.norm(_numpy.diff(pts, axis=0), axis=1)
+            seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
         else:
-            seg = _numpy.empty(0)
-        self._cum = _numpy.concatenate(([0.0], _numpy.cumsum(seg)))
+            seg = np.empty(0)
+        self._cum = np.concatenate(([0.0], np.cumsum(seg)))
         self.length = float(self._cum[-1])
         self._centerline, _ = self._resample(1.0)
         self._waypoints, self._gate_s = self._resample(10.0,
@@ -1398,7 +1258,7 @@ class Route:
         # the gate state per waypoint: 0 = not crossed yet, 1 = crossed
         # toward the goal (green), -1 = crossed away from it (red); the last
         # crossing wins (see update_gates)
-        self._gate_state = _numpy.zeros(self._waypoints.shape[0], _numpy.int8)
+        self._gate_state = np.zeros(self._waypoints.shape[0], np.int8)
         self._last_s = None
         # cache the last progress query (position -> arc length): the step loop
         # asks for the progress several times with the same position (route
@@ -1418,12 +1278,12 @@ class Route:
         pts = self._pts
         cum = self._cum
         total = float(cum[-1])
-        targets = _numpy.unique(_numpy.concatenate((
-            _numpy.arange(0.0, total + 1e-9, spacing),
-            _numpy.asarray(list(extra) + [total], float))))
+        targets = np.unique(np.concatenate((
+            np.arange(0.0, total + 1e-9, spacing),
+            np.asarray(list(extra) + [total], float))))
         if pts.shape[0] == 1:
-            return _numpy.tile(pts, (targets.shape[0], 1)), targets
-        out = _numpy.empty((targets.shape[0], 3), float)
+            return np.tile(pts, (targets.shape[0], 1)), targets
+        out = np.empty((targets.shape[0], 3), float)
         j = 0
         for i, t in enumerate(targets):
             t = min(max(float(t), 0.0), total)
@@ -1442,12 +1302,12 @@ class Route:
         target, and two nearly coincident gates are a degenerate target (and
         a degenerate spawn orientation). The merge is transitive: a merged
         point is re-checked against its successor."""
-        pts = [to_cpu(p).astype(float).tolist() for p in points]
-        s = [float(x) for x in to_cpu(gate_s)]
+        pts = [p.astype(float).tolist() for p in points]
+        s = [float(x) for x in gate_s]
         i = 1
         while i < len(pts):
-            d = float(_numpy.linalg.norm(_numpy.asarray(pts[i])
-                                         - _numpy.asarray(pts[i - 1])))
+            d = float(np.linalg.norm(np.asarray(pts[i])
+                                         - np.asarray(pts[i - 1])))
             if d < WAYPOINT_MERGE_DIST:
                 pts[i - 1] = [(a + b) / 2.0
                               for a, b in zip(pts[i - 1], pts[i])]
@@ -1456,7 +1316,7 @@ class Route:
                 # keep i: re-check the merged point against its successor
             else:
                 i += 1
-        return _numpy.asarray(pts, float), _numpy.asarray(s, float)
+        return np.asarray(pts, float), np.asarray(s, float)
 
     def progress(self, pos):
         """The arc length (metres) along the route of the point on the route
@@ -1465,19 +1325,19 @@ class Route:
         result is cached per position: the step loop queries it several times
         with the same position (route progress, the debug window's waypoints
         and attack angle), so a repeat query returns the cached value."""
-        pos = _numpy.asarray(to_cpu(pos), float)
+        pos = np.asarray(pos, float)
         pts = self._pts
         if pts.shape[0] < 2:
             return 0.0
         if self._progress_pos is not None \
-                and _numpy.array_equal(pos, self._progress_pos):
+                and np.array_equal(pos, self._progress_pos):
             return self._progress_val
         d = pts[1:] - pts[:-1]
         dd = (d * d).sum(axis=1)
-        dd = _numpy.where(dd <= 1e-12, 1e-12, dd)
-        t = _numpy.clip(((pos - pts[:-1]) * d).sum(axis=1) / dd, 0.0, 1.0)
+        dd = np.where(dd <= 1e-12, 1e-12, dd)
+        t = np.clip(((pos - pts[:-1]) * d).sum(axis=1) / dd, 0.0, 1.0)
         closest = pts[:-1] + t[:, None] * d
-        i = int(_numpy.argmin(((closest - pos) ** 2).sum(axis=1)))
+        i = int(np.argmin(((closest - pos) ** 2).sum(axis=1)))
         s = float(self._cum[i] + t[i] * (self._cum[i + 1] - self._cum[i]))
         self._progress_pos = pos
         self._progress_val = s
@@ -1518,28 +1378,28 @@ class Route:
         nothing in the window qualifies the search is the global one, so a car
         that really jumps (a corner cut, a respawn) is still placed correctly.
         """
-        pos = _numpy.asarray(to_cpu(pos), float)
+        pos = np.asarray(pos, float)
         pts = self._pts
         if pts.shape[0] < 2:
             return float("nan")
         near = None if near_s is None else float(near_s)
         if self._progress_route_pos is not None \
-                and _numpy.array_equal(pos, self._progress_route_pos) \
+                and np.array_equal(pos, self._progress_route_pos) \
                 and self._progress_route_near == near:
             return self._progress_route_val
         d = pts[1:] - pts[:-1]
         dd = (d * d).sum(axis=1)
         usable = dd > 1e-12
         # how far along each segment's line the perpendicular from pos lands
-        t = ((pos - pts[:-1]) * d).sum(axis=1) / _numpy.where(usable, dd, 1.0)
+        t = ((pos - pts[:-1]) * d).sum(axis=1) / np.where(usable, dd, 1.0)
         foot = pts[:-1] + t[:, None] * d
-        dist = _numpy.linalg.norm(foot - pos, axis=1)
+        dist = np.linalg.norm(foot - pos, axis=1)
         # metres the foot sits past the nearer end of its segment (0 when it
         # lands between the ends)
-        seg_len = _numpy.sqrt(_numpy.where(usable, dd, 0.0))
-        overshoot = _numpy.where(t < 0.0, -t, t - 1.0) * seg_len
+        seg_len = np.sqrt(np.where(usable, dd, 0.0))
+        overshoot = np.where(t < 0.0, -t, t - 1.0) * seg_len
         # only the two end segments may be overshot, and only by end_margin
-        is_end = _numpy.zeros(d.shape[0], dtype=bool)
+        is_end = np.zeros(d.shape[0], dtype=bool)
         is_end[0] = is_end[-1] = True
         on_segment = (usable & (dist <= max_dist)
                       & ((t >= 0.0) & (t <= 1.0)
@@ -1553,19 +1413,19 @@ class Route:
             if candidates.any():
                 on_segment = candidates
         if on_segment.any():
-            i = int(_numpy.argmin(_numpy.where(on_segment, dist, _numpy.inf)))
+            i = int(np.argmin(np.where(on_segment, dist, np.inf)))
             # the extended ends land outside the route, so the arc length is the
             # segment's own: overshooting an end counts as being on the route,
             # not as extra progress along it
-            t_on = _numpy.clip(t[i], 0.0, 1.0)
+            t_on = np.clip(t[i], 0.0, 1.0)
             s = float(self._cum[i] + t_on * (self._cum[i + 1] - self._cum[i]))
         else:
             # no perpendicular meets a segment, so the nearest route point is a
             # vertex: an interior one is a corner of the route the car is at (a
             # hairpin, a cut corner), while being past the route's first or last
             # point means the car is off it
-            vd = _numpy.linalg.norm(pts - pos, axis=1)
-            i = int(_numpy.argmin(vd))
+            vd = np.linalg.norm(pts - pos, axis=1)
+            i = int(np.argmin(vd))
             if i == 0 or i == pts.shape[0] - 1 or float(vd[i]) > max_dist:
                 s = float("nan")
             else:
@@ -1583,7 +1443,7 @@ class Route:
         pts = self._pts
         if pts.shape[0] == 0:
             return float("nan")
-        return float(polyline_distances(pts, [_numpy.asarray(to_cpu(pos), float)])[0])
+        return float(polyline_distances(pts, [np.asarray(pos, float)])[0])
 
     def _point_at(self, s):
         """The point on the route's polyline ``s`` metres of arc from its start,
@@ -1593,7 +1453,7 @@ class Route:
         if pts.shape[0] < 2:
             return None
         s = float(min(max(float(s), 0.0), float(cum[-1])))
-        i = int(_numpy.searchsorted(cum, s, side="right")) - 1
+        i = int(np.searchsorted(cum, s, side="right")) - 1
         i = min(max(i, 0), pts.shape[0] - 2)
         span = cum[i + 1] - cum[i]
         f = 0.0 if span <= 1e-12 else (s - cum[i]) / span
@@ -1621,13 +1481,13 @@ class Route:
         if pts.shape[0] < 2:
             return None
         s = self.progress(pos) if s is None else float(s)
-        if not _numpy.isfinite(s):
+        if not np.isfinite(s):
             return None
         cum = self._cum
-        i = int(_numpy.searchsorted(cum, s, side="right")) - 1
+        i = int(np.searchsorted(cum, s, side="right")) - 1
         i = min(max(i, 0), pts.shape[0] - 2)
         d = pts[i + 1] - pts[i]
-        n = float(_numpy.linalg.norm(d))
+        n = float(np.linalg.norm(d))
         if n >= ROUTE_STITCH_MAX:
             return d / n
         # the car sits on a stitch: the direction of the route over the stretch
@@ -1635,14 +1495,14 @@ class Route:
         span = min(ROUTE_ORIENT_DIST, float(cum[-1]) - s)
         if span > 0.0:
             ahead = self._point_at(s + span) - self._point_at(s)
-            n = float(_numpy.linalg.norm(ahead))
+            n = float(np.linalg.norm(ahead))
             if n >= 1e-9:
                 return ahead / n
         # nothing usable ahead: the nearest non-degenerate segment decides
         for k in (i + 1, i - 1):
             if 0 <= k < pts.shape[0] - 1:
                 dk = pts[k + 1] - pts[k]
-                nk = float(_numpy.linalg.norm(dk))
+                nk = float(np.linalg.norm(dk))
                 if nk >= 1e-9:
                     return dk / nk
         return None
@@ -1665,7 +1525,7 @@ class Route:
             return None
         target = min(float(dist), float(cum[-1]))
         d = self._point_at(target) - pts[0]
-        n = float(_numpy.linalg.norm(d))
+        n = float(np.linalg.norm(d))
         if n < 1e-6:
             return self.tangent(pts[0], target)
         return d / n
@@ -1741,9 +1601,9 @@ class Route:
         wps = self._waypoints
         if wps.shape[0] == 0:
             return None
-        pos = _numpy.asarray(to_cpu(pos), float)
-        d = _numpy.linalg.norm(wps - pos, axis=1)
-        i = int(_numpy.argmin(d))
+        pos = np.asarray(pos, float)
+        d = np.linalg.norm(wps - pos, axis=1)
+        i = int(np.argmin(d))
         return {"index": i, "waypoint": wps[i].tolist(),
                 "distance": float(d[i])}
 
@@ -1756,7 +1616,7 @@ class Route:
         gate the car reaches next while following the route: it anchors the
         route lookahead (VehicleRig.route_turn_windows)."""
         s = self.progress(pos)
-        ahead = _numpy.nonzero(self._gate_s > s)[0]
+        ahead = np.nonzero(self._gate_s > s)[0]
         if ahead.shape[0] == 0:
             return None
         return int(ahead[0])
@@ -1771,8 +1631,8 @@ class Route:
         i = self.next_waypoint_index(pos)
         if i is None:
             return [float("nan")] * 3
-        pos = _numpy.asarray(to_cpu(pos), float)
-        return (to_cpu(self._waypoints[i]) - pos).tolist()
+        pos = np.asarray(pos, float)
+        return (self._waypoints[i] - pos).tolist()
 
     def attack_angle(self, pos, fwd, s=None):
         """The attack angle (degrees, signed) on the route centerline at the
@@ -1788,14 +1648,14 @@ class Route:
         t = self.tangent(pos, s)
         if t is None:
             return float("nan")
-        f = _numpy.asarray(to_cpu(fwd), float)
-        n = float(_numpy.linalg.norm(f))
+        f = np.asarray(fwd, float)
+        n = float(np.linalg.norm(f))
         if n < 1e-9:
             return float("nan")
         f = f / n
         cross = float(t[0] * f[1] - t[1] * f[0])
         dot = float(t[0] * f[0] + t[1] * f[1])
-        return float(_numpy.degrees(_numpy.arctan2(cross, dot)))
+        return float(np.degrees(np.arctan2(cross, dot)))
 
     def turn_windows(self, pos, normalize=True):
         """The cumulative signed angle change (degrees) of the route over the
@@ -1809,13 +1669,13 @@ class Route:
         i0 = self.next_waypoint_index(pos)
         if i0 is None:
             return [0.0, 0.0, 0.0]
-        wps = to_cpu(self._waypoints[i0 - 1:i0 + 10])
+        wps = self._waypoints[i0 - 1:i0 + 10]
         if wps.shape[0] < 3:
             return [0.0, 0.0, 0.0]
         # the horizontal plane only (steering is planar)
         pts = wps[:, :2]
-        d = _numpy.diff(pts, axis=0)
-        n = _numpy.linalg.norm(d, axis=1)
+        d = np.diff(pts, axis=0)
+        n = np.linalg.norm(d, axis=1)
         if (n < 1e-9).any():
             return [0.0, 0.0, 0.0]
         d = d / n[:, None]
@@ -1823,7 +1683,7 @@ class Route:
         dot = d[:-1, 0] * d[1:, 0] + d[:-1, 1] * d[1:, 1]
         # turns[k] is the heading change at pts[k + 1] (the (k + 1)th upcoming
         # gate, 1-based): the angle between the segments into and out of it
-        turns = _numpy.degrees(_numpy.arctan2(cross, dot))
+        turns = np.degrees(np.arctan2(cross, dot))
         # the windows (1-based gate numbers) 1-2, 3-5 and 5-10: the turn at
         # gate k is turns[k - 1], so a window (a, b) sums turns[a - 1:b]
         sums = [float(turns[0:2].sum()),
@@ -1850,12 +1710,12 @@ class Route:
         if s >= float(cum[-1]) - 1e-6:
             return None
         pts = self._pts
-        i = int(_numpy.searchsorted(cum, s, side="right")) - 1
+        i = int(np.searchsorted(cum, s, side="right")) - 1
         i = min(max(i, 0), pts.shape[0] - 2)
         span = cum[i + 1] - cum[i]
         f = 0.0 if span <= 1e-12 else (s - cum[i]) / span
         cut = pts[i] + f * (pts[i + 1] - pts[i])
-        tail_pts = _numpy.vstack((cut, pts[i + 1:]))
+        tail_pts = np.vstack((cut, pts[i + 1:]))
         if tail_pts.shape[0] < 2:
             return None
         return Route.from_points(self._nav, tail_pts[0], tail_pts,
@@ -1868,7 +1728,7 @@ class Route:
         centerline, waypoints/gates and length are recomputed from the joined
         polyline. Used by the env to grow a route that is too short by
         continuing the search from its destination (see BeamNGTechEnv._plan_route)."""
-        pts = _numpy.vstack((self._pts, other._pts))
+        pts = np.vstack((self._pts, other._pts))
         return Route.from_points(self._nav, self._pts[0], pts, other._pts[-1])
 
 
@@ -1917,11 +1777,11 @@ def _trim_to_span(pts, start, end):
     is meant to follow."""
     if len(pts) < 2:
         return list(pts)
-    arr = _numpy.asarray(pts, float)
-    i = int(_numpy.argmin(_numpy.linalg.norm(arr - _numpy.asarray(start, float),
+    arr = np.asarray(pts, float)
+    i = int(np.argmin(np.linalg.norm(arr - np.asarray(start, float),
                                             axis=1)))
     arr = arr[i:]
-    j = int(_numpy.argmin(_numpy.linalg.norm(arr - _numpy.asarray(end, float),
+    j = int(np.argmin(np.linalg.norm(arr - np.asarray(end, float),
                                             axis=1)))
     return [tuple(p) for p in arr[:j + 1]]
 
@@ -1938,8 +1798,8 @@ def plan_route_game(bng, nav, start, end, dir_mult=GAME_DIR_MULT, wz=GAME_WZ):
     shortest road path regardless of direction. Returns a :class:`Route`, or
     None when the game finds no path."""
     from beamngpy.connection.comm_base import CommBase
-    sx, sy, sz = (float(c) for c in to_cpu(start))
-    ex, ey, ez = (float(c) for c in to_cpu(end))
+    sx, sy, sz = (float(c) for c in start)
+    ex, ey, ez = (float(c) for c in end)
     chunk = (
         "local p = map.getPointToPointPath("
         f"vec3({sx}, {sy}, {sz}), vec3({ex}, {ey}, {ez}), "
@@ -1999,13 +1859,13 @@ def recording_route(planner, positions, max_divergence=ROUTE_DIVERGENCE_MAX,
     the car took that a half-leg would not; that chain may run up to ``max_hops``
     legs.
     """
-    pts = _numpy.asarray(to_cpu(positions), float)
+    pts = np.asarray(positions, float)
     if pts.shape[0] < 2:
         return None
     # how far along the recording each pose sits, so a split can be checked for
     # the road it leaves on each side rather than for the number of poses
-    arc = _numpy.concatenate(
-        [[0.0], _numpy.cumsum(_numpy.linalg.norm(_numpy.diff(pts, axis=0),
+    arc = np.concatenate(
+        [[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0),
                                                  axis=1))])
     # legs are planned per pair of poses, and the budgets below reuse them, so
     # each pair costs one game round trip
@@ -2039,18 +1899,18 @@ def recording_route(planner, positions, max_divergence=ROUTE_DIVERGENCE_MAX,
             # (rather than at the first pose over the line) keeps both halves
             # long, and long halves are the ones the game plans along the road
             # instead of looping around it
-            j = i0 + 1 + int(_numpy.argmax(polyline_distances(leg._pts, inside)))
+            j = i0 + 1 + int(np.argmax(polyline_distances(leg._pts, inside)))
         else:
             # the leg's own vertex furthest from the driving: split at the pose
             # the driving passes nearest to it, so each half is planned to the
             # place the car actually went
-            far = leg._pts[int(_numpy.argmax(polyline_distances(span, leg._pts)))]
-            j = i0 + int(_numpy.argmin(_numpy.linalg.norm(span - far, axis=1)))
+            far = leg._pts[int(np.argmax(polyline_distances(span, leg._pts)))]
+            j = i0 + int(np.argmin(np.linalg.norm(span - far, axis=1)))
         # both halves need real road between their ends: the game plans nothing
         # for two poses that are effectively the same point, so a split that
         # shaves a stub off one end loses the whole chain
-        lo = int(_numpy.searchsorted(arc, arc[i0] + min_leg_arc))
-        hi = int(_numpy.searchsorted(arc, arc[i1] - min_leg_arc, side="right")) - 1
+        lo = int(np.searchsorted(arc, arc[i0] + min_leg_arc))
+        hi = int(np.searchsorted(arc, arc[i1] - min_leg_arc, side="right")) - 1
         if lo > hi:
             # this span is too short to split into two plausibly routed halves
             return None
@@ -2133,7 +1993,7 @@ def display_route_game(bng, goal):
     ``QueueLuaCommandGE`` round trip; best-effort - a failure only means no
     in-game display, the env's own route is unaffected."""
     from beamngpy.connection.comm_base import CommBase
-    gx, gy, gz = (float(c) for c in to_cpu(goal))
+    gx, gy, gz = (float(c) for c in goal)
     chunk = (
         "if not core_groundMarkers then\n"
         "  extensions.load('core_groundMarkers')\n"

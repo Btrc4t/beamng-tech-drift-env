@@ -93,15 +93,6 @@ the route channels); `--beams` swaps the BEV for the beams, and
 
 More details are available on the training project page: [BeamNG.tech Drift AI](https://btrc4t.github.io/beamng-tech-drift-ai/)
 
-## GPU processing (cupy)
-
-The observation and point-cloud processing runs on the GPU via cupy when
-it is installed; otherwise it falls back to the CPU. Set the `USE_CUPY`
-environment variable to `0` (or `false`/`no`/`off`) to force the CPU
-backend even when cupy is installed. `CUPY_DEVICE` selects the CUDA device
-by numeric id (default: the last one, so the game's renderer and the env
-can share a machine without contending for the same GPU).
-
 ## Remote env (ZeroMQ)
 
 The tcom interaction loop must run on the machine that hosts the game

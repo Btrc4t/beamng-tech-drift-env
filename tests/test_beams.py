@@ -3,7 +3,6 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
-from beamng_tech_env.core.array import to_cpu
 from beamng_tech_env.core.constants import (
     BEAM_FRONT,
     BEAM_REAR,
@@ -112,7 +111,7 @@ def test_angle_coverage():
     direction: BEAM_FRONT beams above the BEV horizon row, BEAM_REAR behind it.
     Both arcs are odd, so one beam points straight ahead and one straight back.
     """
-    angles = to_cpu(BEAM_ANGLES)
+    angles = BEAM_ANGLES
     assert len(angles) == N_BEAMS == BEAM_FRONT + BEAM_REAR
     # mirror-symmetric about the travel axis: negating the fan gives the same
     # fan back (180 and -180 being the same ray)
@@ -134,7 +133,7 @@ def test_rear_beams_see_behind_the_car():
     """The rear beams close the 90-degree blind spot the -135..+135 fan left:
     a band of raised returns below the horizon row registers on every rear beam
     and on none of the front ones."""
-    angles = to_cpu(BEAM_ANGLES)
+    angles = BEAM_ANGLES
     rear = [i for i, a in enumerate(angles) if abs(a) > 90.0]
     front = [i for i, a in enumerate(angles) if abs(a) < 90.0]
     assert len(rear) == BEAM_REAR and len(front) == BEAM_FRONT
@@ -250,3 +249,18 @@ def test_beams_of_a_stacked_bev_are_per_frame():
     stacked = np.stack([single, other])
     per_frame = np.concatenate([bev_to_beams(single), bev_to_beams(other)])
     np.testing.assert_allclose(bev_to_beams(stacked).reshape(-1), per_frame)
+
+
+def test_agent_observation_channels_are_numpy():
+    """Every channel the agent can read must be a plain numpy array.
+
+    SB3 converts an episode's terminal observation with ``np.array``, so a
+    non-numpy array reaching the observation crashes training.
+    """
+    from beamng_tech_env.core.obs import neutral_obs
+
+    obs = neutral_obs()
+    backend = {key: type(value).__name__ for key, value in obs.items()}
+    assert all(isinstance(value, np.ndarray) for value in obs.values()), backend
+    beams = obs_to_beams({"bev": np.zeros((BEV_N, BEV_N), np.uint8)})
+    assert isinstance(beams, np.ndarray), type(beams).__name__

@@ -33,7 +33,6 @@ _GYM_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 sys.path.insert(0, _GYM_DIR)
 from benchmark_single import headline_fps
 
-from beamng_tech_env.core.array import to_cpu, use_device
 from beamng_tech_env.core.constants import (
     ALLOWED_GEARS,
     DRIFT_CARS_6SPEED,
@@ -67,7 +66,7 @@ def _sample_obs():
     obs = neutral_obs()
     obs["bev"] = (np.random.default_rng(0).random((1, 64, 64)) * 255
                   ).astype(np.uint8)
-    return {k: to_cpu(v) for k, v in obs.items()}
+    return {k: v for k, v in obs.items()}
 
 
 def _sample_info():
@@ -148,17 +147,6 @@ def pure_overhead(n_steps=200):
     return total_ms
 
 
-def _run_server(server):
-    """The server's run loop on the right CUDA device.
-
-    host_game.py runs it on the main thread (which core.array put on
-    CUPY_DEVICE at import); a new thread defaults to device 0, so select the
-    device first or to_gpu allocates on the wrong one.
-    """
-    use_device()
-    server.run()
-
-
 def _measure(env, n_steps=N_STEPS):
     """headline_fps as (fps, ms/step), skipping terminated episodes."""
     fps, ms = headline_fps(env, n_steps)
@@ -185,7 +173,7 @@ def game_benchmark(configs=("remote", "remote-debug", "direct")):
             if config in ("remote", "remote-debug"):
                 server = RemoteGameServer(zmq_port=ZMQ_PORT,
                                           debug_window=(config == "remote-debug"))
-                thread = threading.Thread(target=_run_server,
+                thread = threading.Thread(target=server.run,
                                           args=(server,), daemon=True)
                 thread.start()
                 client = RemoteBeamNGEnv(host="localhost", zmq_port=ZMQ_PORT)

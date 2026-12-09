@@ -30,7 +30,6 @@ from types import SimpleNamespace
 import gymnasium as gym
 import numpy as np
 
-from beamng_tech_env.core.array import to_cpu, use_device
 from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
     ALLOWED_GEARS,
@@ -378,11 +377,7 @@ def _draw_panel(cv2, frame, p, traces, L):
 def _render_frame(cv2, p, traces, L):
     """Draw one frame (the (road-corrected) LiDAR BEV with its road surface
     outlines and beams on the left, telemetry on the right) and return it as
-    a uint8 BGR array. Runs on the display thread, a new thread whose current
-    CUDA device defaults to 0: select CUPY_DEVICE first, or the cupy ops in
-    bev_to_beams (whose beam tables live on CUPY_DEVICE) raise a device
-    mismatch."""
-    use_device()
+    a uint8 BGR array."""
     frame = np.zeros((L.height, L.width, 3), np.uint8)
     if p["bev"] is not None:
         # ultrasonic beam overlay: one ray per beam to the first obstacle
@@ -421,20 +416,20 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
     if bev is None:
         bev = obs.get("bev")
     return {
-        "bev": to_cpu(bev).copy() if bev is not None else None,
+        "bev": bev.copy() if bev is not None else None,
         "road_outlines": (
-            [((np.asarray(to_cpu(o[0]), float), bool(o[1])) if isinstance(o, (tuple, list))
-              else (np.asarray(to_cpu(o), float), True)) for o in outlines]
+            [((np.asarray(o[0], float), bool(o[1])) if isinstance(o, (tuple, list))
+              else (np.asarray(o, float), True)) for o in outlines]
             if outlines else None),
-        "centerline": (np.asarray(to_cpu(centerline), float)
+        "centerline": (np.asarray(centerline, float)
                        if centerline is not None and len(centerline) else None),
         "centerline_dist": (float(centerline_dist)
                             if centerline_dist is not None
                             and np.isfinite(centerline_dist) else None),
         "on_road": (bool(on_road) if on_road is not None else None),
         "waypoints": (
-            {"points": np.asarray(to_cpu(waypoints["points"]), float),
-             "state": np.asarray(to_cpu(waypoints["state"]), np.int8)}
+            {"points": np.asarray(waypoints["points"], float),
+             "state": np.asarray(waypoints["state"], np.int8)}
             if waypoints is not None and len(waypoints["points"]) else None),
         "attack_angle": (float(attack_angle)
                          if attack_angle is not None

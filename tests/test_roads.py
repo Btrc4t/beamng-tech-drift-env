@@ -8,7 +8,6 @@ a grid; ``car_grid_axes`` gives the world vectors for the grid axes.
 import numpy as np
 import pytest
 
-from beamng_tech_env.core.array import to_cpu
 from beamng_tech_env.core.constants import (
     BEV_N,
     LIDAR_MAX_DIST,
@@ -160,7 +159,7 @@ def test_rasterize_centerline_matches_bruteforce():
     for i in range(mids.shape[0]):
         d2 = (wx - mids[i, 0]) ** 2 + (wy - mids[i, 1]) ** 2
         ref |= d2 <= hws[i] ** 2
-    assert np.array_equal(to_cpu(bev) > 0.5, ref)
+    assert np.array_equal(bev > 0.5, ref)
 
 
 def test_rasterize_centerline_empty():
@@ -682,7 +681,7 @@ def test_navigraph_road_surface_mask_banked():
     n = np.array([0.0, np.sin(bank), np.cos(bank)])
     nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)],
                                     normals={"n0a": list(n), "n0b": list(n)}))
-    assert np.allclose(to_cpu(nav.normal), n, atol=1e-6)
+    assert np.allclose(nav.normal, n, atol=1e-6)
     s = np.array([0.0, 0.0, 0.0])
     pc = np.array([
         s,                           # on the surface -> dropped
@@ -698,27 +697,6 @@ def test_navigraph_road_surface_mask_banked():
     nav_flat = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)]))
     assert nav_flat.road_surface_mask(pc, [0, 0, 0]).tolist() == \
         [True, False, True, False, True]
-
-
-def test_navigraph_road_surface_mask_banked_vectorized(monkeypatch):
-    # the vectorized pass (no cupy kernel) must agree with the fused kernel
-    # on the banked ribbon
-    from beamng_tech_env.core import roads
-    bank = np.deg2rad(10.0)
-    n = np.array([0.0, np.sin(bank), np.cos(bank)])
-    nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)],
-                                    normals={"n0a": list(n), "n0b": list(n)}))
-    s = np.array([0.0, 0.0, 0.0])
-    pc = np.array([
-        s,
-        [0.0, 3.0, -3.0 * np.tan(bank)],
-        s + 0.4 * n,
-        s + 0.6 * n,
-        [0.0, 3.0, 0.0],
-    ])
-    expected = nav.road_surface_mask(pc, [0, 0, 0]).tolist()
-    monkeypatch.setattr(roads, "_RSM_KERNEL", None)
-    assert nav.road_surface_mask(pc, [0, 0, 0]).tolist() == expected
 
 
 def test_navigraph_is_on_road():
@@ -838,21 +816,20 @@ def test_remove_road_surface_skipped_off_road():
     # distinguishes the two cases.
     from types import SimpleNamespace
 
-    from beamng_tech_env.core.array import np as bnp
     from beamng_tech_env.core.rig import VehicleRig
 
     nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)]))
     state = {"pos": [0.0, 0.0, 0.0], "dir": [1.0, 0.0, 0.0],
              "up": [0.0, 0.0, 1.0], "vel": [10.0, 0.0, 0.0]}
     # a road-surface return (z = 0) and an obstacle return (z = 1) ahead
-    pc = bnp.array([[10.0, 0.0, 0.0], [10.0, 0.0, 1.0]], bnp.float32)
+    pc = np.array([[10.0, 0.0, 0.0], [10.0, 0.0, 1.0]], np.float32)
     rig = VehicleRig()
     rig.beamng = object()
     rig._navigraph = nav
     # on-road: the road-surface return is dropped, the obstacle is kept
     rig.vehicle = SimpleNamespace(state=state)
     out = rig._remove_road_surface(pc.copy())
-    assert out.shape[0] == 1 and bnp.allclose(out[0], [10.0, 0.0, 1.0])
+    assert out.shape[0] == 1 and np.allclose(out[0], [10.0, 0.0, 1.0])
     # off-road (20 m from the centerline): the flattening is skipped, both kept
     rig.vehicle = SimpleNamespace(state=dict(state, pos=[0.0, 20.0, 0.0]))
     out = rig._remove_road_surface(pc.copy())
@@ -882,7 +859,7 @@ def test_navigraph_save_load_normals_round_trip(tmp_path):
     path = tmp_path / "nav.npz"
     nav.save(path)
     nav2 = Navigraph.load(path)
-    assert np.allclose(to_cpu(nav2.normal), n, atol=1e-6)
+    assert np.allclose(nav2.normal, n, atol=1e-6)
     pc = np.array([[0.0, 3.0, -3.0 * np.tan(bank)], [0.0, 3.0, 0.0]])
     assert nav2.road_surface_mask(pc, [0, 0, 0]).tolist() == \
         nav.road_surface_mask(pc, [0, 0, 0]).tolist()
@@ -894,8 +871,8 @@ def test_navigraph_load_without_normals(tmp_path):
     nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0),
                                      ((0, -30, 0), (0, 30, 0), 3.0)]))
     path = tmp_path / "old.npz"
-    np.savez_compressed(path, a=to_cpu(nav.a), b=to_cpu(nav.b),
-                        hw_a=to_cpu(nav.hw_a), hw_b=to_cpu(nav.hw_b))
+    np.savez_compressed(path, a=nav.a, b=nav.b,
+                        hw_a=nav.hw_a, hw_b=nav.hw_b)
     nav2 = Navigraph.load(path)
     assert nav2.num_segments == nav.num_segments
     assert np.allclose(nav2.normal, nav.normal)

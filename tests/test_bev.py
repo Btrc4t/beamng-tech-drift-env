@@ -8,7 +8,6 @@ low obstacles (walls, curbs) and the road must be kept.
 import numpy as np
 import pytest
 
-from beamng_tech_env.core.array import to_cpu
 from beamng_tech_env.core.constants import (
     BEV_MAX_HEIGHT,
     BEV_N,
@@ -338,16 +337,15 @@ def test_car_bev_rotation_pins_z_to_world_up():
     # car still has up = (0, 0, 1), so body roll does not tilt the height axis;
     # the forward is the heading projected onto the horizontal plane. The full
     # 3-D car_rotation, by contrast, tilts the z-axis with the roll.
-    from beamng_tech_env.core.array import np as bnp
     from beamng_tech_env.core.obs import car_bev_rotation, car_rotation
     a = np.deg2rad(30.0)
     state = {"pos": [0.0, 0.0, 0.0], "dir": [1.0, 0.0, 0.0],
              "up": [0.0, np.sin(a), np.cos(a)]}
-    R = bnp.asarray(car_bev_rotation(state), float)
-    assert bnp.allclose(R[:, 2], [0.0, 0.0, 1.0])   # z = world up
-    assert bnp.allclose(R[:, 0], [1.0, 0.0, 0.0])   # fwd = heading
-    R_full = bnp.asarray(car_rotation(state), float)
-    assert not bnp.allclose(R_full[:, 2], [0.0, 0.0, 1.0])
+    R = np.asarray(car_bev_rotation(state), float)
+    assert np.allclose(R[:, 2], [0.0, 0.0, 1.0])   # z = world up
+    assert np.allclose(R[:, 0], [1.0, 0.0, 0.0])   # fwd = heading
+    R_full = np.asarray(car_rotation(state), float)
+    assert not np.allclose(R_full[:, 2], [0.0, 0.0, 1.0])
 
 
 def test_bev_height_is_independent_of_roll():
@@ -372,18 +370,17 @@ def test_car_bev_rotation_uses_road_normal_up():
     # road (not the world up), so a sloped road reads flat; the forward is the
     # heading projected onto the road surface plane. The default (no up) still
     # pins z to the world up.
-    from beamng_tech_env.core.array import np as bnp
     from beamng_tech_env.core.obs import car_bev_rotation
     slope = np.deg2rad(15.0)
-    n = bnp.array([-np.sin(slope), 0.0, np.cos(slope)])   # road up in +X
+    n = np.array([-np.sin(slope), 0.0, np.cos(slope)])   # road up in +X
     state = {"pos": [0.0, 0.0, 0.0], "dir": [1.0, 0.0, 0.0], "up": n}
-    R = bnp.asarray(car_bev_rotation(state, up=n), float)
-    assert bnp.allclose(R[:, 2], n)                       # z = road normal
+    R = np.asarray(car_bev_rotation(state, up=n), float)
+    assert np.allclose(R[:, 2], n)                       # z = road normal
     # the forward is the heading projected onto the road surface plane
-    assert bnp.allclose(R[:, 0], [np.cos(slope), 0.0, np.sin(slope)])
+    assert np.allclose(R[:, 0], [np.cos(slope), 0.0, np.sin(slope)])
     # the default (no up) still pins z to the world up
-    R_world = bnp.asarray(car_bev_rotation(state), float)
-    assert bnp.allclose(R_world[:, 2], [0.0, 0.0, 1.0])
+    R_world = np.asarray(car_bev_rotation(state), float)
+    assert np.allclose(R_world[:, 2], [0.0, 0.0, 1.0])
 
 
 def test_bev_road_normal_makes_sloped_road_flat():
@@ -392,20 +389,19 @@ def test_bev_road_normal_makes_sloped_road_flat():
     # (10 m up the grade) has zero height along the road normal, so the
     # road-normal BEV reads it as road level; the world-up BEV reads it as a
     # tall obstacle (10*tan(15) above the car).
-    from beamng_tech_env.core.array import np as bnp
     from beamng_tech_env.core.obs import car_bev_rotation
     slope = np.deg2rad(15.0)
-    n = bnp.array([-np.sin(slope), 0.0, np.cos(slope)])
+    n = np.array([-np.sin(slope), 0.0, np.cos(slope)])
     state = {"pos": [0.0, 0.0, 0.0], "dir": [1.0, 0.0, 0.0], "up": n}
-    pts = bnp.array([[10.0, 0.0, 10.0 * np.tan(slope)]], bnp.float32)
-    rel = pts - bnp.asarray(state["pos"], float)
+    pts = np.array([[10.0, 0.0, 10.0 * np.tan(slope)]], np.float32)
+    rel = pts - np.asarray(state["pos"], float)
     # road-normal up: the point is on the road surface -> z = 0 -> road level
-    R_road = bnp.asarray(car_bev_rotation(state, up=n), float)
+    R_road = np.asarray(car_bev_rotation(state, up=n), float)
     z_road = rel @ R_road
     # world-up default: the point is 10*tan(15) above the car -> z > 0
-    R_world = bnp.asarray(car_bev_rotation(state), float)
+    R_world = np.asarray(car_bev_rotation(state), float)
     z_world = rel @ R_world
-    assert bnp.allclose(z_road[:, 2], 0.0, atol=1e-3)
+    assert np.allclose(z_road[:, 2], 0.0, atol=1e-3)
     assert float(z_world[0, 2]) > 1.0
 
 
@@ -477,16 +473,15 @@ def test_bev_wheel_plane_normal_makes_sloped_road_flat():
     # (-sin(15), 0, cos(15)). A point on the road surface ahead of the car has
     # zero height along it, so the BEV reads it as road level (the world-up BEV
     # would read it as a tall obstacle).
-    from beamng_tech_env.core.array import np as bnp
     from beamng_tech_env.core.obs import car_bev_rotation, wheel_plane_normal
     slope = np.deg2rad(15.0)
     t = np.tan(slope)
     up = wheel_plane_normal(_wheels([-t, t, -t, t]))
     state = {"pos": [0.0, 0.0, 0.0], "dir": [1.0, 0.0, 0.0], "up": up}
-    R = bnp.asarray(car_bev_rotation(state, up=up), float)
-    pts = bnp.array([[10.0, 0.0, 10.0 * t]], bnp.float32)
-    rel = pts - bnp.asarray(state["pos"], float)
-    assert bnp.allclose((rel @ R)[:, 2], 0.0, atol=1e-3)
+    R = np.asarray(car_bev_rotation(state, up=up), float)
+    pts = np.array([[10.0, 0.0, 10.0 * t]], np.float32)
+    rel = pts - np.asarray(state["pos"], float)
+    assert np.allclose((rel @ R)[:, 2], 0.0, atol=1e-3)
 
 
 # -- VehicleRig._bev_up (wheel-plane normal, road-normal, world-up fallback) --
@@ -617,7 +612,7 @@ def test_downscale_batches_and_leaves_an_obs_sized_grid_alone():
     assert pooled[0, 2, 2] == 1.0
     assert np.isnan(pooled[1, 2, 2])
     grid = np.full((BEV_N, BEV_N), 0.5, np.float32)
-    assert np.array_equal(to_cpu(downscale_bev(grid)), grid)
+    assert np.array_equal(downscale_bev(grid), grid)
 
 
 def test_downscale_rejects_a_grid_that_does_not_divide():
