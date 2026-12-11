@@ -65,23 +65,29 @@ WAYPOINT_DEBUG_MAX_DIST = 100.0  # (m of route)
 # at the same point of the route.
 # The provably doubled-back opening is always cut first: the route is walked
 # forward and cut at the first waypoint (of at most ROUTE_SKIP_WAYPOINTS) where
-# it either turns more than ROUTE_SKIP_TURN_ANGLE or comes back within
-# ROUTE_SKIP_BACK_DIST of ground it already ran through, heading the other way;
-# a tail that doubles back again is cut the same way. On top of that a random
-# number of further waypoints is skipped, so each episode starts partway down
-# its route - a cut is only taken when the tail it leaves is still longer than
-# ROUTE_MIN_LENGTH, so a full episode cannot traverse it. The two together
-# never exceed ROUTE_SKIP_WAYPOINTS. The car then spawns at the cut waypoint,
-# facing along the tail's first stretch of centerline (see
-# BeamNGTechEnv._apply_route_skip and _orient_to_route)
+# it either turns more than ROUTE_SKIP_TURN_ANGLE or doubles back: a waypoint
+# within ROUTE_DOUBLE_DIST metres of an earlier one it is not directly connected
+# to - at least ROUTE_DOUBLE_MIN_GAP waypoints in between - with the two
+# stretches pointing more than ROUTE_SKIP_TURN_ANGLE apart, so a route that only
+# crosses its own path is not a doubling. A tail that doubles back again is cut
+# the same way. On top of that a random number of further waypoints is skipped,
+# so each episode starts partway down its route - a cut is only taken when the
+# tail it leaves is still longer than ROUTE_MIN_LENGTH, so a full episode cannot
+# traverse it. The two together never exceed ROUTE_SKIP_WAYPOINTS. The car then
+# spawns at the cut waypoint, facing along the tail's first stretch of
+# centerline (see BeamNGTechEnv._apply_route_skip and _orient_to_route)
 ROUTE_SKIP_WAYPOINTS = 29
 # the waypoint turn (deg) that counts as the end of the backwards segment
 ROUTE_SKIP_TURN_ANGLE = 90.0
-# how close (metres) a waypoint has to be to ground the route already ran
-# through for that to count as a return. Gates are about 10 m apart, so this
-# has to be a little more than one gate spacing: a route heading back over the
-# same road lands its gates within this distance of the outward ones
-ROUTE_SKIP_BACK_DIST = 15.0
+# how close (metres) a waypoint has to be to an earlier, unconnected waypoint of
+# the route for the pair to count as a return over ground the route already ran
+# through. Gates are about 10 m apart, so waypoints ROUTE_DOUBLE_MIN_GAP apart are
+# only this close when the route has folded back on itself
+ROUTE_DOUBLE_DIST = 20.0
+# the number of waypoints that must lie between the pair for it to count: two
+# directly connected waypoints are always closer than ROUTE_DOUBLE_DIST, so the
+# gap in between is what turns the proximity into a doubling rather than a turn
+ROUTE_DOUBLE_MIN_GAP = 3
 # route length: the driven route (after the start skip) must be long enough
 # that a full EPISODE_TIMEOUT run cannot traverse it, so an episode ends on
 # the timer rather than at the route end; _plan_route retries with fresh

@@ -438,24 +438,52 @@ def test_apply_route_skip_leaves_a_forward_route_whole():
         env.close()
 
 
-def test_route_retraces_detects_an_out_and_back():
-    """_route_retraces is True where a waypoint lands back within
-    ROUTE_SKIP_BACK_DIST of ground the route ran through more than twice that
-    far of arc earlier, heading the other way: plain gate spacing is not a
-    return, and neither is a waypoint that only grazes an earlier stretch
-    without the route turning back."""
+def test_route_doubles_detects_a_u_turn():
+    """_route_doubles is True where a waypoint sits within ROUTE_DOUBLE_DIST
+    metres of an earlier waypoint it is not directly connected to (at least
+    ROUTE_DOUBLE_MIN_GAP in between) and the two stretches point more than
+    ROUTE_SKIP_TURN_ANGLE apart. Ordinary gate spacing is not a doubling, a
+    route that keeps going forward - even one that loops around a block and
+    passes within 20 m of its own path at a right angle - is not either, and the
+    last waypoint has no outgoing stretch to compare."""
+    from beamng_tech_env.core.constants import (
+        ROUTE_DOUBLE_DIST,
+        ROUTE_DOUBLE_MIN_GAP,
+        ROUTE_SKIP_TURN_ANGLE,
+    )
     from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
 
     env = BeamNGTechEnv()
-    wps = np.array([(0.0, 0.0, 0.0), (-10.0, 0.0, 0.0), (-20.0, 0.0, 0.0),
-                   (-30.0, 0.0, 0.0), (-20.0, 0.0, 0.0), (-10.0, 0.0, 0.0),
-                   (0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (20.0, 0.0, 0.0)])
-    gate_s = np.arange(0.0, 90.0, 10.0)
-    assert not env._route_retraces(wps, gate_s, 1, 15.0, 90.0)
-    assert not env._route_retraces(wps, gate_s, 4, 15.0, 90.0)
-    assert env._route_retraces(wps, gate_s, 5, 15.0, 90.0)
-    assert env._route_retraces(wps, gate_s, 6, 15.0, 90.0)
-    assert not env._route_retraces(wps, gate_s, 8, 15.0, 90.0)
+    args = (ROUTE_DOUBLE_DIST, ROUTE_SKIP_TURN_ANGLE, ROUTE_DOUBLE_MIN_GAP)
+
+    # out 30 m, a hairpin, back 30 m, then off the other way
+    back = np.array([(0.0, 0.0, 0.0), (-10.0, 0.0, 0.0), (-20.0, 0.0, 0.0),
+                     (-30.0, 0.0, 0.0), (-20.0, 0.0, 0.0), (-10.0, 0.0, 0.0),
+                     (0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (20.0, 0.0, 0.0)])
+    assert not env._route_doubles(back, 1, *args)   # nothing is that far back yet
+    assert not env._route_doubles(back, 3, *args)   # the hairpin: the turn, not a return
+    assert env._route_doubles(back, 4, *args)       # level with the outward stretch
+    assert env._route_doubles(back, 6, *args)       # back at the waypoint it started at
+    assert env._route_doubles(back, 7, *args)
+    assert not env._route_doubles(back, 8, *args)   # no stretch leaves it
+
+    # a straight route never doubles
+    straight = np.array([(10.0 * i, 0.0, 0.0) for i in range(9)])
+    assert not any(env._route_doubles(straight, i, *args) for i in range(1, 8))
+
+    # a loop around a 30 m block: waypoint 15 lands on a spot the route ran
+    # through, but it crosses it at a right angle rather than turning back
+    loop = np.array([(0.0, 0.0, 0.0), (0.0, 10.0, 0.0), (0.0, 20.0, 0.0),
+                     (0.0, 30.0, 0.0), (0.0, 40.0, 0.0), (0.0, 50.0, 0.0),
+                     (0.0, 60.0, 0.0), (10.0, 60.0, 0.0), (20.0, 60.0, 0.0),
+                     (30.0, 60.0, 0.0), (30.0, 50.0, 0.0), (30.0, 40.0, 0.0),
+                     (30.0, 30.0, 0.0), (20.0, 30.0, 0.0), (10.0, 30.0, 0.0),
+                     (0.0, 30.0, 0.0), (-10.0, 30.0, 0.0), (-10.0, 20.0, 0.0),
+                     (-10.0, 10.0, 0.0)])
+    assert np.linalg.norm(loop[15] - loop[3]) <= ROUTE_DOUBLE_DIST
+    assert env._segment_angle(loop, 15, 3) == 90.0
+    assert not env._route_doubles(loop, 15, *args)
+
 
 
 def test_apply_route_skip_cuts_a_tail_that_doubles_back_again():
@@ -530,10 +558,11 @@ def test_apply_route_skip_cuts_a_route_that_returns_to_the_spawn():
         q = env._orient_to_route(spawn, (0.0, 0.0, 0.0, 1.0))
         fwd, _, _ = quat_to_axes(q)
         assert np.allclose(fwd, tail.start_direction(), atol=1e-6)
-        # the cut is where the route comes back to the spawn, so the car starts
-        # near the point its route started at rather than deep down the road
+        # the cut is where the route starts heading back over ground it already
+        # covered, just before it reaches the spawn again, so the car begins near
+        # the point its route started at rather than deep down the road
         assert np.linalg.norm(np.asarray(spawn, float)
-                              - np.asarray(pts[0], float)) < 20.0
+                              - np.asarray(pts[0], float)) < 25.0
         assert tail.length < route.length
         # the car faces the way the tail goes, not back toward the spawn
         assert np.dot(tail.start_direction(),

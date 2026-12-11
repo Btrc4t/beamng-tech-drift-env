@@ -32,9 +32,10 @@ from beamng_tech_env.core.constants import (
     PROGRESS_MIN_DISTANCE,
     RENDER_FPS,
     RESET_TIMEOUT,
+    ROUTE_DOUBLE_DIST,
+    ROUTE_DOUBLE_MIN_GAP,
     ROUTE_MIN_LENGTH,
     ROUTE_PLAN_ATTEMPTS,
-    ROUTE_SKIP_BACK_DIST,
     ROUTE_SKIP_TURN_ANGLE,
     ROUTE_SKIP_WAYPOINTS,
     STEERING_AXES,
@@ -490,17 +491,21 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         return float(np.degrees(np.arccos(cos)))
 
     @staticmethod
-    def _route_retraces(wps, gate_s, i, back_dist, turn_angle):
-        """True when waypoint ``i`` lands back within ``back_dist`` metres of an
-        earlier waypoint ``j`` the route ran through more than twice that far of
-        arc before, with the two stretches pointing more than ``turn_angle``
-        apart: the route is heading back over ground it already covered (an out
-        and back), not merely crossing it. Waypoints are a few metres apart, so
-        the arc-gap half of the test keeps ordinary gate spacing from reading as
-        a return. Used by _leading_detour."""
-        for j in range(i):
-            if gate_s[i] - gate_s[j] <= 2.0 * back_dist:
-                continue
+    def _route_doubles(wps, i, back_dist=ROUTE_DOUBLE_DIST,
+                       turn_angle=ROUTE_SKIP_TURN_ANGLE,
+                       min_gap=ROUTE_DOUBLE_MIN_GAP):
+        """True when waypoint ``i`` sits within ``back_dist`` metres of an earlier
+        waypoint ``j`` the route is not directly connected to - at least
+        ``min_gap`` waypoints in between - and the two stretches point more than
+        ``turn_angle`` apart. Waypoints far apart along the route that end up this
+        close to each other mean the route came back over ground it already ran
+        through (an out and back, a U-turn). Directly connected waypoints are
+        always closer than ``back_dist``, so the waypoints in between are what make
+        the proximity a doubling, and the direction half keeps a route that merely
+        crosses its own path from counting as one. Used by _leading_detour."""
+        if i + 1 >= len(wps):
+            return False   # no outgoing stretch to compare against
+        for j in range(i - min_gap):
             if float(np.linalg.norm(wps[i] - wps[j])) > back_dist:
                 continue
             if BeamNGTechEnv._segment_angle(wps, i, j) > turn_angle:
@@ -525,19 +530,17 @@ class BeamNGTechEnv(BeamNGBaseEnv):
     def _leading_detour(self, route, limit):
         """The waypoint where the route's opening detour ends: the first waypoint
         (of at most ``limit``) at which the route either turns more than
-        ROUTE_SKIP_TURN_ANGLE, or comes back over ground it already covered
-        heading the other way (within ROUTE_SKIP_BACK_DIST of an earlier
-        waypoint). None when the route's opening stretch is driven forward from
-        the spawn. Used by _apply_route_skip."""
+        ROUTE_SKIP_TURN_ANGLE, or doubles back within ROUTE_DOUBLE_DIST metres of
+        an earlier waypoint it is not directly connected to (see
+        _route_doubles). None when the route's opening stretch is driven forward
+        from the spawn. Used by _apply_route_skip."""
         wps = route.waypoints
         m = wps.shape[0]
         if m < 3:
             return None
-        gate_s = route.gate_s
         for i in range(1, min(limit, m - 2) + 1):
             if (self._differential_angle(wps, i) > ROUTE_SKIP_TURN_ANGLE
-                    or self._route_retraces(wps, gate_s, i, ROUTE_SKIP_BACK_DIST,
-                                           ROUTE_SKIP_TURN_ANGLE)):
+                    or self._route_doubles(wps, i)):
                 return i
         return None
 
