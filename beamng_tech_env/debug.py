@@ -5,7 +5,7 @@ overlaid, plus the action and the telemetry), but live and async: the agent
 loop never renders. The window shows the (road-corrected) LiDAR BEV with the
 road surface edge outlines (the navigraph segments that fill the road cells)
 and its beams, and the telemetry panel on the right. ``DebugWindow.update`` snapshots the small
-frame payload (one 128x128 BEV plus a handful of scalars) into a single-slot
+frame payload (one 64x64 BEV plus a handful of scalars) into a single-slot
 queue and returns without blocking; a daemon thread renders with plain
 cv2/numpy (no matplotlib) and shows the window. If the thread falls behind,
 frames are dropped, so the loop is paced by the game, not by the display.

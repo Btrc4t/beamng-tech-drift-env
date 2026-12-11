@@ -16,6 +16,7 @@ from beamng_tech_env.core.obs import correct_lidar_bev, downscale_bev
 from beamng_tech_env.wrappers import (
     BEAM_ANGLES,
     BeamsWrapper,
+    _road_levels,
     bev_to_beams,
     obs_to_beams,
 )
@@ -110,10 +111,15 @@ def test_banked_road_is_not_an_obstacle():
     for i, r in enumerate(range(MID - 5, MID + 5)):
         bev[0, r, MID - 3:MID + 3] = i % BEV_CURB_LEVEL
     assert np.all(bev_to_beams(bev) == 1.0)
-    # a curb ~20 cm above the road, 9.4 m ahead, is an obstacle
+    # a curb ~20 cm above the road, 9.4 m ahead, is an obstacle. The gradient
+    # fills the whole central band at this grid size, so the street level the
+    # beams use is the band's median rather than the nominal road level, and
+    # the curb has to clear that level by the curb margin
     row, col = _ahead(9.4)
-    bev[0, row, col - 1:col + 2] = BEV_CURB_LEVEL + 1
+    curb = int(_road_levels(bev)[0]) + BEV_CURB_LEVEL + 1
+    bev[0, row, col - 1:col + 2] = curb
     assert bev_to_beams(bev)[AHEAD] < 1.0
+    assert curb > BEV_CURB_LEVEL   # still a curb, not a wall
 
 
 def test_batched_input():

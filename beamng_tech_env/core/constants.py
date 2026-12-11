@@ -305,7 +305,7 @@ NEXT_DELTA_MAX = 50.0  # (m) next-waypoint delta -> [-1, 1]
 ROUTE_ANGLE_MAX = 180.0  # (deg) attack angle / turn windows -> [-1, 1]
 AIRSPEED_MAX_KPH = 300.0  # kph -> [0, 1]
 BEV_N_RAW = 256  # LiDAR BEV grid size: the grid the point cloud is binned into
-BEV_N = 128      # the BEV the observation uses (BEV_N_RAW downscaled to it)
+BEV_N = 64       # the BEV the observation uses (BEV_N_RAW downscaled to it)
 BEV_SCALE = BEV_N_RAW // BEV_N  # the downscaling factor between the two grids
 # ego body box: drops the car's own LiDAR returns at the point-cloud stage.
 # x/y are enlarged to cover the full LiDAR-visible body (the roof LiDAR
