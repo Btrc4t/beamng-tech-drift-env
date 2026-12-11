@@ -1,6 +1,6 @@
 """Observation wrappers: ultrasonic beams and the route channels.
 
-The env's BEV (128x128 uint8) is kept as-is; this module derives compact
+The env's BEV (64x64 uint8) is kept as-is; this module derives compact
 observations from the env:
 
 - **beams** (BeamsWrapper): 20 radial distances sweeping the whole circle -
@@ -11,6 +11,10 @@ observations from the env:
   a return in the car's region is a real obstacle (a wall right at the car's
   edge). A reading is the first return along the beam's centre ray: the grid
   the beams read is the LiDAR BEV as it is, with nothing painted behind a hit.
+  With ``source="road"`` the same 20 bearings instead measure how far the road
+  surface runs along each one before it ends, straight off the navigraph
+  ribbons the debug window outlines (core.roads.Navigraph.beam_edge_distances),
+  and fall back to the LiDAR beams once the car has left its route.
 - **route channels** (RouteObsWrapper): the delta to the next route
   waypoint (gate), the attack angle on the route centerline, and the
   cumulative route turn over three lookahead windows - the debug window's
@@ -28,7 +32,7 @@ Usage:
     from beamng_tech_env.wrappers import BeamsWrapper, RouteObsWrapper
     env = RouteObsWrapper(env)     # obs: + "next" / "attack" / "turns"
     env = BeamsWrapper(env)        # obs: "bev" swapped for "beams"
-    beams = bev_to_beams(obs["bev"])  # dataset side, (T,1,128,128) -> (T,20)
+    beams = bev_to_beams(obs["bev"])  # dataset side, (T,1,64,64) -> (T,20)
 """
 import gymnasium as gym
 import numpy as np
@@ -144,6 +148,32 @@ def obs_to_beams(obs: dict) -> np.ndarray:
     return bev_to_beams(obs["bev"])
 
 
+# where the 20 beam distances come from: the LiDAR BEV (the default) or the
+# edge of the road surface the car is on
+BEAM_SOURCE_LIDAR = "lidar"
+BEAM_SOURCE_ROAD = "road"
+BEAM_SOURCES = (BEAM_SOURCE_LIDAR, BEAM_SOURCE_ROAD)
+
+
+def rig_of(env: gym.Env):
+    """The live env's rig through the wrapper chain (gym.make adds
+    OrderEnforcing, which does not proxy attributes), or None for an env with
+    no rig (a replay or dummy env)."""
+    return getattr(getattr(env, "unwrapped", env), "rig", None)
+
+
+def on_route(rig) -> bool:
+    """Whether the car is still on the route it was given: a route exists and a
+    perpendicular through the car meets it (see roads.Route.progress_on_route,
+    the same test the env truncates an episode on). False with no route."""
+    if rig is None or getattr(rig, "route", None) is None:
+        return False
+    try:
+        return bool(np.isfinite(rig.route_progress_on_route()))
+    except Exception:
+        return False
+
+
 def beams_space(obs_space: gym.spaces.Dict, use_beams: bool = True) -> gym.spaces.Dict:
     """A Dict observation space with "bev" swapped for 20 beams (use_beams, the
     default) or left as the raw BEV image.
@@ -164,18 +194,45 @@ class BeamsWrapper(gym.Wrapper):
     The wrapped env is untouched (it still produces the BEV, which the
     TensorBoard callback and the data collector keep using); only the
     observation handed to the policy changes: "bev" is replaced by "beams"
-    (20 floats in [0, 1]). The beams are the distance to the first raised
-    return, from the (road-corrected) LiDAR BEV (the car's own returns are
-    already dropped from it, see obs.lidar_bev).
+    (20 floats in [0, 1]).
+
+    ``source`` decides what the 20 distances measure, on the same bearings and
+    the same scale, so nothing else about the observation changes:
+
+    - ``"lidar"`` (default): the first raised return along each ray of the
+      (road-corrected) LiDAR BEV (the car's own returns are already dropped
+      from it, see obs.lidar_bev).
+    - ``"road"``: how far the road surface the car is on runs along each ray
+      before its edge, taken from the cached navigraph (the road the debug
+      window outlines) rather than the point cloud. It needs the live env's
+      rig; once the car has left its route - or when the road network is not
+      available - the beams fall back to the LiDAR ones, so off the route the
+      policy still sees real obstacles.
     """
 
-    def __init__(self, env: gym.Env):
+    def __init__(self, env: gym.Env, source: str = BEAM_SOURCE_LIDAR):
+        if source not in BEAM_SOURCES:
+            raise ValueError(
+                f"unknown beam source {source!r}; expected one of "
+                f'{", ".join(BEAM_SOURCES)}')
         super().__init__(env)
+        self.source = source
         self.observation_space = beams_space(env.observation_space, use_beams=True)
+
+    def _beams(self, obs) -> np.ndarray:
+        """The 20 beams of one observation: the road edges when the source is
+        road and the car is still on its route, otherwise the LiDAR BEV."""
+        if self.source == BEAM_SOURCE_ROAD:
+            rig = rig_of(self.env)
+            if rig is not None and on_route(rig):
+                beams = rig.road_beams()
+                if beams is not None:
+                    return beams
+        return obs_to_beams(obs)
 
     def _swap(self, obs):
         obs = dict(obs)
-        obs["beams"] = obs_to_beams(obs)
+        obs["beams"] = self._beams(obs)
         obs.pop("bev", None)
         return obs
 
@@ -285,7 +342,7 @@ class RouteObsWrapper(gym.Wrapper):
             # OrderEnforcing, which does not proxy attributes), so unwrap to
             # reach the live env's rig; an env without a rig (the replay env)
             # gets the neutral values
-            rig = getattr(getattr(self.env, "unwrapped", self.env), "rig", None)
+            rig = rig_of(self.env)
             obs.update(route_obs(rig) if rig is not None
                        else neutral_route_obs())
         return obs

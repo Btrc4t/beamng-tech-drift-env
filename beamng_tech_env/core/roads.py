@@ -44,6 +44,7 @@ import heapq
 import numpy as np
 
 from beamng_tech_env.core.constants import (
+    BEAM_ANGLES,
     BEV_N,
     LIDAR_MAX_DIST,
     ON_ROAD_TOL,
@@ -1023,6 +1024,101 @@ class Navigraph:
                 outlines.append((np.stack([row, col], axis=1).clip(0.0, float(n)),
                                  bool(active_c[j])))
         return outlines
+
+    def beam_edge_distances(self, pos, fwd=None, left=None, angles=BEAM_ANGLES,
+                           range_m=LIDAR_MAX_DIST, z_tol=ROAD_BEV_Z_TOL,
+                           node_tol=0.5, merge_margin=0.0, sel=None):
+        """The distance (m) along each beam bearing to the edge of the road
+        surface the car is on.
+
+        The road surface is the **union** of the ribbons of the nearby segments
+        - the same ones :meth:`to_bev` rasterizes and :meth:`surface_outlines`
+        draws in the debug window - so the many lane ribbons that overlap one
+        another merge into a single area rather than being tested one at a
+        time: every ray is clipped against every ribbon, the on-road stretches
+        are merged, and the first point the merged area does not cover is the
+        edge that beam points at. ``range_m`` is returned when the road runs on
+        past the beam's range, 0.0 when the car is already off the surface.
+
+        ``angles`` are the bearings in degrees (0 = forward, positive = left,
+        the same convention as ``BEAM_ANGLES``), measured in the grid frame
+        given by ``fwd``/``left`` so the road beams point where the LiDAR
+        beams do. ``merge_margin`` (m) grows every ribbon's half-width before
+        the union, closing lane-divider gaps narrower than it. ``sel`` is a
+        precomputed nearby-segment mask (see :meth:`nearby`).
+
+        Returns one float per bearing, in metres (never negative, never above
+        ``range_m``); all zeros when no road surface is nearby."""
+        pos = np.asarray(pos, float)
+        angles = np.asarray(angles, float)
+        if self.a.shape[0] == 0 or angles.size == 0:
+            return np.zeros(angles.size, float)
+        if sel is None:
+            sel = self.nearby(pos, range_m, z_tol)
+        if not sel.any():
+            return np.zeros(angles.size, float)
+        idx = np.flatnonzero(sel)
+        idx = idx[self._closest_surface_mask(pos, idx, node_tol)]
+        if idx.size == 0:
+            return np.zeros(angles.size, float)
+        a, b, ha, hb = self._arrays()
+        a, b = a[idx][:, :2], b[idx][:, :2]
+        ha = np.asarray(ha[idx], float) + merge_margin
+        hb = np.asarray(hb[idx], float) + merge_margin
+        ab = b - a
+        length = np.maximum(np.linalg.norm(ab, axis=1), 1e-9)
+        along = ab / length[:, None]                          # the ribbon's axis
+        normal = np.stack([-along[:, 1], along[:, 0]], axis=1)     # its left normal
+        taper = (hb - ha) / length                            # half-width per metre
+        th = np.deg2rad(angles)
+        fwd = np.ones(3) if fwd is None else np.asarray(fwd, float)
+        left = (np.array([0.0, 1.0, 0.0]) if left is None
+                else np.asarray(left, float))
+        fwd = fwd[:2] / max(float(np.linalg.norm(fwd[:2])), 1e-9)
+        left = left[:2] / max(float(np.linalg.norm(left[:2])), 1e-9)
+        dirv = fwd[None, :] * np.cos(th)[:, None] + left[None, :] * np.sin(th)[:, None]
+        p0 = pos[:2]
+        # a point p0 + r * dirv is inside a ribbon when it is within the segment
+        # (0 <= t <= 1, t = (B + A r) / length) and no further from its axis than
+        # the local half-width ha + taper * (B + A r), i.e. two linear
+        # inequalities in r on each side of the ribbon
+        A = dirv @ along.T                                    # (K, M)
+        B = ((p0 - a) * along).sum(axis=1)                    # (M,)
+        C = dirv @ normal.T                                   # (K, M)
+        D = ((p0 - a) * normal).sum(axis=1)                   # (M,)
+        lo = np.zeros((angles.size, idx.size), float)
+        hi = np.full((angles.size, idx.size), range_m)
+        ok = np.ones((angles.size, idx.size), bool)
+
+        def clip(p, q):
+            """Apply ``p * r <= q`` to every (bearing, ribbon) interval."""
+            nonlocal lo, hi, ok
+            steep = np.abs(p) > 1e-9
+            bound = q / np.where(steep, p, 1.0)
+            hi = np.minimum(hi, np.where(p > 1e-9, bound, np.inf))
+            lo = np.maximum(lo, np.where(p < -1e-9, bound, -np.inf))
+            ok = ok & (steep | (q >= 0.0))
+
+        clip(-A, B)                                      # the ray is on the segment
+        clip(A, length - B)                              # ... between its ends
+        clip(C - taper * A, ha + taper * B - D)          # inside the left edge
+        clip(-C - taper * A, ha + taper * B + D)         # inside the right edge
+        valid = ok & (hi > lo) & (hi > 0.0) & (lo < range_m)
+        lo = np.where(valid, lo, np.inf)
+        hi = np.where(valid, hi, -np.inf)
+        # an empty stretch covering r = 0 anchors the walk: a car already off
+        # the surface opens its first gap at 0
+        lo = np.concatenate((np.zeros((angles.size, 1)), lo), axis=1)
+        hi = np.concatenate((np.zeros((angles.size, 1)), hi), axis=1)
+        order = np.argsort(lo, axis=1)
+        lo_s = np.take_along_axis(lo, order, 1)
+        hi_s = np.take_along_axis(hi, order, 1)
+        covered = np.maximum.accumulate(hi_s, axis=1)       # how far the union reaches
+        gap = lo_s[:, 1:] > covered[:, :-1]                # the first break in it
+        first = np.argmax(gap, axis=1)
+        dist = np.where(gap.any(axis=1),
+                        covered[np.arange(angles.size), first], covered[:, -1])
+        return np.clip(dist, 0.0, range_m)
 
     def _closest_surface_mask(self, pos, idx, node_tol=0.5):
         """A boolean mask (one per segment in ``idx``) that is True for the

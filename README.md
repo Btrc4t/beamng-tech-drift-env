@@ -88,10 +88,16 @@ observation (the wrapped env is untouched):
   game server applies it, so the channels cross the network with the
   observation.
 - `BeamsWrapper` - swaps the `bev` image for `beams`: 20 ultrasonic-style
-  radial distances (see the module docstring).
+  radial distances (see the module docstring). Its `source` says what those
+  distances measure, on the same bearings and the same scale: the LiDAR BEV
+  (`"lidar"`, the default) or the edge of the road surface the car is on
+  (`"road"`, the union of the nearby navigraph ribbons - the road the debug
+  window outlines), falling back to the LiDAR beams once the car has left its
+  route.
 
 The training commands use `RouteObsWrapper` by default (the BEV image plus
-the route channels); `--beams` swaps the BEV for the beams, and
+the route channels); `--beams` swaps the BEV for the beams, `--road-beams`
+takes those beams from the road edge instead, and
 `--no-route-obs` (online) drops the route channels.
 
 More details are available on the training project page: [BeamNG.tech Drift AI](https://btrc4t.github.io/beamng-tech-drift-ai/)
