@@ -26,8 +26,10 @@ planner and navigation use, with the game's parameters) via a single
 node positions, so the route follows exactly the road sections the in-game
 navigation would. ``display_route_game`` shows that route in-game with the
 game's own navigation (``core_groundMarkers.setPath``): there is no in-memory
-route planner, the graph the :class:`Navigraph` keeps is only used to rank
-candidate route goals by road distance (``road_distances``). A
+route planner, the graph the :class:`Navigraph` keeps is only used to rank the
+pins an episode's route is built between by road distance (``road_distances``,
+``pin_road_distances``): the env drops pins on the network's road centerlines
+(``route_pins``) and the game plans a leg from one to the next. A
 :class:`Route` carries its dense 3D centerline, its waypoints (evenly spaced
 targets plus one at every planned node), its length, and the distance from a
 world position to the nearest waypoint.
@@ -56,6 +58,8 @@ from beamng_tech_env.core.constants import (
     LOOKAHEAD_MIN_M,
     LOOKAHEAD_SPEED_FACTOR,
     ON_ROAD_TOL,
+    PIN_MIN_SEGMENT,
+    PIN_SPACING,
     ROAD_BEV_Z_TOL,
     ROAD_SURFACE_TOL,
     ROUTE_DIVERGENCE_MAX,
@@ -602,10 +606,17 @@ class Navigraph:
                 return None
             return (float(n[0] / nrm), float(n[1] / nrm), float(n[2] / nrm))
 
+        # the graph's nodes in a stable order: the routing graph below is built
+        # over them, and each road segment keeps the indices of the two nodes it
+        # joins, so a pin dropped on it can be ranked by its road distance
+        node_names = sorted(coords)
+        node_index = {n: i for i, n in enumerate(node_names)}
+
         # the graph is directed (each undirected edge appears twice, once per
         # direction); dedupe on eId (falling back to the node pair)
         seen = set()
         a_list, b_list, ha_list, hb_list, n_list = [], [], [], [], []
+        na_list, nb_list = [], []
         for a, nbrs in graph.items():
             for b, e in nbrs.items():
                 key = e.get("eId")
@@ -621,6 +632,8 @@ class Navigraph:
                 ha_list.append(e.get("inRadius", widths.get(in_node, 0.0)))
                 hb_list.append(e.get("outRadius", widths.get(out_node, 0.0)))
                 n_list.append((_nrm(in_node), _nrm(out_node)))
+                na_list.append(node_index.get(in_node, -1))
+                nb_list.append(node_index.get(out_node, -1))
         self.a = np.array(a_list, float)
         self.b = np.array(b_list, float)
         self.hw_a = np.array(ha_list, float)
@@ -634,12 +647,15 @@ class Navigraph:
         # normal when either node lacks one
         self.normal = (self._segment_normals(self.a, self.b, n_list)
                        if self.a.shape[0] else np.empty((0, 3), float))
+        # the two graph nodes each road segment joins, as indices into
+        # _route_coords (-1 when the edge names a node the coords table lacks)
+        self.seg_nodes = (np.array(list(zip(na_list, nb_list)), np.int64)
+                         if self.a.shape[0] else np.empty((0, 2), np.int64))
         # the routing graph: a CSR adjacency over the graph's nodes, with the
         # per-edge fields graphpath.getPath uses for its costs (len, oneWay,
-        # inNode). It is what road_distances walks to rank candidate route
-        # goals; the routes themselves come from the game (plan_route_game)
-        node_names = sorted(coords)
-        node_index = {n: i for i, n in enumerate(node_names)}
+        # inNode). It is what road_distances walks to rank the candidate route
+        # pins by road distance; the routes themselves come from the game
+        # (plan_route_game)
         self._route_nodes = node_names
         self._route_coords = np.array(
             [coords[n] for n in node_names], float)
@@ -1347,10 +1363,10 @@ class Navigraph:
         to every graph node, as a (n,) float array (inf where unreachable): a
         full Dijkstra on the CSR routing graph, with the game's one-way
         direction penalty (``dir_mult``) on the per-edge cost. ``start`` is
-        snapped to its nearest node. Only used to rank candidate route goals by
-        how far away they are on the network, so the env always plans toward a
-        far waypoint (a short route is unlikely); the route itself is always
-        planned by the game (see :func:`plan_route_game`)."""
+        snapped to its nearest node. Only used to rank the candidate route pins
+        by how far away they are on the network, so the env plans toward a far
+        pin (a short route is unlikely); the route itself is always planned by
+        the game (see :func:`plan_route_game`)."""
         if self._route_coords.shape[0] == 0:
             return np.empty(0, float)
         if self._route_lists is None:
@@ -1380,6 +1396,74 @@ class Navigraph:
                     heapq.heappush(heap, (nc, v))
         return np.asarray(dist, float)
 
+    def route_pins(self):
+        """The positions a route pin can be dropped on: every road segment
+        longer than PIN_MIN_SEGMENT, sampled every PIN_SPACING metres along its
+        centerline (both ends included). Built once and cached as an (P, 3)
+        array of world positions; alongside it each pin keeps the segment it
+        sits on (``_pin_seg``), its metres along that segment (``_pin_off``),
+        the segment's length (``_pin_len``) and its direction (``_pin_dir``),
+        which is the heading a car dropped there faces.
+        """
+        pins = getattr(self, "_pins", None)
+        if pins is not None:
+            return pins
+        if self.a.shape[0] == 0:
+            self._pins = np.empty((0, 3), float)
+            self._pin_seg = np.empty(0, np.int64)
+            self._pin_off = np.empty(0, float)
+            self._pin_len = np.empty(0, float)
+            self._pin_dir = np.empty((0, 3), float)
+            return self._pins
+        seg_len = np.linalg.norm(self.b - self.a, axis=1)
+        seg = np.nonzero(seg_len >= PIN_MIN_SEGMENT)[0]
+        counts = (seg_len[seg] // PIN_SPACING).astype(np.int64) + 1
+        total = int(counts.sum())
+        if total == 0:
+            self._pins = np.empty((0, 3), float)
+            self._pin_seg = np.empty(0, np.int64)
+            self._pin_off = np.empty(0, float)
+            self._pin_len = np.empty(0, float)
+            self._pin_dir = np.empty((0, 3), float)
+            return self._pins
+        seg = np.repeat(seg, counts)
+        offs = np.concatenate([np.arange(c, dtype=float) for c in counts])
+        offs *= PIN_SPACING
+        span = self.b[seg] - self.a[seg]
+        self._pin_seg = seg
+        self._pin_off = offs
+        self._pin_len = seg_len[seg]
+        self._pins = self.a[seg] + span * (offs / self._pin_len)[:, None]
+        norm = np.linalg.norm(span, axis=1)
+        self._pin_dir = span / norm[:, None]
+        return self._pins
+
+    def pin_road_distances(self, start, dir_mult=1.0):
+        """The road distance (metres) from world position ``start`` to every
+        route pin (see :meth:`route_pins`): the Dijkstra distance to the pin's
+        segment endpoint (road_distances) plus the pin's offset along that
+        segment, taking whichever end is nearer. inf where neither endpoint is
+        reachable. The offset is measured straight along the segment and
+        ignores one-way direction, so this is an approximation - good enough to
+        rank pins by how far off they are, not to plan a route with.
+        """
+        pins = self.route_pins()
+        if pins.shape[0] == 0:
+            return np.empty(0, float)
+        node_dist = self.road_distances(start, dir_mult)
+        if node_dist.size == 0:
+            return np.full(pins.shape[0], float("inf"))
+        ends = self.seg_nodes[self._pin_seg]
+        last = node_dist.shape[0] - 1
+        dists = []
+        for col in (0, 1):
+            idx = ends[:, col]
+            known = idx >= 0
+            dists.append(np.where(known, node_dist[np.clip(idx, 0, last)],
+                                  float("inf")))
+        return np.minimum(dists[0] + self._pin_off,
+                          dists[1] + self._pin_len - self._pin_off)
+
     def save(self, path):
         """Persist the network (segments + routing graph) to a compressed
         .npz (so it is fetched from the game only once, even across
@@ -1387,6 +1471,7 @@ class Navigraph:
         np.savez_compressed(path, a=self.a, b=self.b,
                             hw_a=self.hw_a, hw_b=self.hw_b,
                             normal=self.normal,
+                            seg_nodes=self.seg_nodes,
                             route_coords=self._route_coords,
                             route_indptr=self._route_csr_indptr,
                             route_indices=self._route_csr_indices,
@@ -1409,6 +1494,10 @@ class Navigraph:
             nav.hw_b = z["hw_b"]
             nav.max_hw = float(max(nav.hw_a.max(), nav.hw_b.max())) \
                 if nav.a.shape[0] else 0.0
+            try:
+                nav.seg_nodes = z["seg_nodes"]
+            except KeyError:  # a file saved before the pins were added
+                nav.seg_nodes = np.full((nav.a.shape[0], 2), -1, np.int64)
             try:
                 nav.normal = z["normal"]
             except KeyError:  # a file saved before the normals were added

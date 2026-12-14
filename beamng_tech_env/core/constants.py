@@ -131,6 +131,15 @@ ROUTE_MIN_LENGTH = (ROUTE_MAX_SPEED / 2) * EPISODE_TIMEOUT  # 1800 m
 # route planning: the max random goals _plan_route tries before settling
 # for the longest route found (or giving up - no route)
 ROUTE_PLAN_ATTEMPTS = 10
+# route pins: an episode's route is no longer built from the level's scenario
+# waypoints. The road network is cut into pins - every road segment longer than
+# PIN_MIN_SEGMENT, sampled every PIN_SPACING metres along its centerline - and
+# the env drops a route on pins picked at random: the car spawns at one pin and
+# each leg of the route ends at another (see Navigraph.route_pins and
+# BeamNGTechEnv._plan_route). Far pins are likelier picks than near ones, so
+# the routes stay long.
+PIN_SPACING = 25.0      # (m) spacing of the candidate pin positions
+PIN_MIN_SEGMENT = 10.0  # (m) road segments shorter than this carry no pins
 # regenerating a route from a recording (data.regenerate --lidar): the route is
 # the legs the game's pathfinding plans between the recording's start and end,
 # so a leg counts as diverging when the driving strays further than this many
@@ -209,7 +218,7 @@ ROUTE_HOP_LEG_LIMIT = 256
 CHECKPOINT_DAMAGE = 1.0  # damage below this counts as "undamaged"
 # spawn verification: damage within this many steps of a spawn means the
 # saved spawn point is bad (the car hit something right after spawning), so
-# it is invalidated and the next reset picks a waypoint
+# it is invalidated and the next reset drops the car on a fresh pin
 SPAWN_DAMAGE_STEPS = 5
 # spawn grace: the first steps after a spawn can read a negative total - the
 # route progress jitters as the game settles the car, and a respawn pose is
@@ -230,7 +239,7 @@ REWARD_MIN_PER_STEP = 0.05  # mean reward per step below which the episode ends
 # how often such an episode also gives up its respawn pose: the car is idling
 # where it stopped, so the last undamaged pose is only sometimes worth
 # respawning to. 0 always resumes at the pose the episode ended in, 1 always
-# starts the next episode at a fresh waypoint
+# starts the next episode on a fresh pin of the road network
 IDLE_SPAWN_CHANGE_CHANCE = 0.05  # probability, per idle-truncated episode
 # off-road: the total reward is scaled down while the car is off the road (the
 # env's on_road determination is False).
@@ -482,10 +491,6 @@ DRIFT_CARS_6SPEED = [
 # benchmark can still override it per-reset via options={"car": ...}
 FIXED_CAR = DRIFT_CARS_6SPEED[4]
 
-# AI (synthetic) mode: the built-in AI routes on the road network and does not
-# drive dirt tracks, so waypoints with these name prefixes are excluded from
-# AI spawns (the AI would sit still, unable to route from a dirt track)
-AI_SPAWN_EXCLUDE = ("dirttrack",)
 # how often (in steps, one step = 50 ms) AI mode re-checks the gearbox: the
 # built-in AI driver puts the gearbox back to realistic manual a second or two
 # after it takes over, and with a manual gearbox it never shifts, so the car

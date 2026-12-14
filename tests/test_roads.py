@@ -422,6 +422,45 @@ def test_navigraph_build_dedupes():
     assert nav.max_hw == 4.0
 
 
+def test_navigraph_route_pins():
+    # route_pins cuts the network into the positions a route pin can be dropped
+    # on: every segment longer than PIN_MIN_SEGMENT sampled every PIN_SPACING
+    # metres along its centerline, and nothing at all on a stub too short to
+    # carry a pin
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 4.0, "A", "B"),
+        ((100, 0, 0), (104, 0, 0), 4.0, "B", "C")]))
+    pins = nav.route_pins()
+    assert pins.shape == (5, 3)
+    assert np.allclose(pins[:, 0], [0.0, 25.0, 50.0, 75.0, 100.0])
+    assert np.allclose(pins[:, 1], 0.0)
+    assert nav._pin_off[-1] == pytest.approx(100.0)
+    assert nav._pin_len[0] == pytest.approx(100.0)
+    # a pin faces along the segment it sits on
+    assert np.allclose(nav._pin_dir[0], [1.0, 0.0, 0.0])
+    # cached: a second call returns the same array
+    assert nav.route_pins() is pins
+    # an empty network has no pins
+    assert Navigraph(_navigraph_data([])).route_pins().shape == (0, 3)
+
+
+def test_navigraph_pin_road_distances():
+    # a pin's road distance is its segment endpoint's Dijkstra distance plus
+    # how far along the segment it sits; a pin on a segment the start cannot
+    # reach is unreachable
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 4.0, "A", "B"),
+        ((0, 50, 0), (100, 50, 0), 4.0, "C", "D")]))
+    dist = nav.pin_road_distances((0, 0, 0))
+    reachable = np.isfinite(dist)
+    assert reachable.sum() == 5
+    assert np.allclose(dist[reachable], [0.0, 25.0, 50.0, 75.0, 100.0])
+    assert np.all(np.isinf(dist[~reachable]))
+    # measured from the far end, the same pins are just as far
+    assert np.allclose(nav.pin_road_distances((100, 0, 0))[reachable],
+                       [100.0, 75.0, 50.0, 25.0, 0.0])
+
+
 def test_navigraph_world_span_and_normalize():
     # world_span is the per-axis span of the network (the segment endpoints
     # extended by the max half-width), parsed once and cached;
