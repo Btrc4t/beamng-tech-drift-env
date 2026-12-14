@@ -12,7 +12,6 @@ The pure observation math lives in :mod:`beamng_tech_env.core.obs` and the
 shared constants in :mod:`beamng_tech_env.core.constants`; both are re-exported
 here so existing imports (``from ...beamng_tech import FPS``) keep working.
 """
-import random
 import time
 
 import numpy as np
@@ -21,7 +20,6 @@ from beamngpy.logging import BNGDisconnectedError, BNGError, BNGValueError
 
 from beamng_tech_env.core.constants import (
     AI_ARCADE_CHECK_STEPS,
-    AI_SPAWN_EXCLUDE,
     DEFAULT_LEVEL,
     DEFAULT_STEERING_WHEEL_LOCK,
     ENGINE_STALL_RPM,
@@ -83,12 +81,12 @@ class BeamNGTechEnv(BeamNGBaseEnv):
     level:
         The BeamNG.tech level whose scenario the env drives on.
     route_random:
-        Pick each episode's route goal at random from the scenario waypoints
-        instead of always the farthest one, so consecutive episodes run a
-        different route (see _next_goal). Routes stay long: a goal that is too
-        close is chained with further legs until the route reaches
-        ROUTE_MIN_LENGTH. Set it to False to route every episode to the
-        farthest waypoint, which repeats the same route.
+        Pick each episode's route goal at random from the pins the env drops on
+        the road network instead of always the farthest one, so consecutive
+        episodes run a different route (see _next_pin). Routes stay long: a
+        goal that is too close is chained with further legs until the route
+        reaches ROUTE_MIN_LENGTH. Set it to False to route every episode to the
+        farthest pin, which repeats the same route.
     """
 
     def __init__(self, render_mode=None, human_mode=False, ai_mode=False,
@@ -101,7 +99,7 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                         launch=launch, distance_cap_kmh=distance_cap_kmh,
                         idle_spawn_chance=idle_spawn_chance)
         self.level = level
-        # how each episode's route goal is chosen (see _next_goal)
+        # how each episode's route goal is chosen (see _next_pin)
         self.route_random = bool(route_random)
         # AI mode settings (beamngpy's Vehicle.ai): True means the "span"
         # mode (drive the whole road network); a string selects a specific
@@ -132,17 +130,14 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         if not self.driver.reuse_scenario(self.level, "Gymnasium"):
             self.driver.load_scenario(self.level, "Gymnasium")
 
-        # done in reset (the actual spawn); pick a waypoint and a vehicle.
-        # The waypoint's .rot is in the scene convention, so convert it to the
-        # add_vehicle convention (see _scene_to_add_vehicle).
+        # done in reset (the actual spawn); pick a vehicle and a first spawn
+        # pose. The waypoint's .rot is in the scene convention, so convert it to
+        # the add_vehicle convention (see _scene_to_add_vehicle).
         car = FIXED_CAR
-        self.key = random.choice(list(self.driver.waypoints.keys()))
+        spawn_pos, spawn_quat, _ = self._spawn_pose(self._navigraph())
         self.ego = Vehicle("ego", license="DRIFT", color="Red", **car)
         self.driver.scenario.add_vehicle(
-            self.ego,
-            pos=self.driver.waypoints[self.key].pos,
-            rot_quat=_scene_to_add_vehicle(
-                self.driver.waypoints[self.key].rot),
+            self.ego, pos=spawn_pos, rot_quat=spawn_quat
         )
         self.driver.start_scenario()
 
@@ -185,32 +180,21 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         self.driver.beamng.scenario.restart()
         _dbg("reset: scenario restarted")
         car = FIXED_CAR
-        waypoint_keys = list(self.driver.waypoints.keys())
-        if self.ai_mode:
-            # the built-in AI routes on the road network and does not drive
-            # dirt tracks, so keep only road waypoints for its spawns
-            waypoint_keys = [k for k in waypoint_keys
-                             if not k.startswith(AI_SPAWN_EXCLUDE)]
-        self.key = waypoint_keys[self.np_random.integers(len(waypoint_keys))]
         if "car" in options:
             car = options["car"]
-        if "eval" in options and options["eval"] is True:
-            self.key = waypoint_keys[self.np_random.integers(len(waypoint_keys))]
         # fresh_spawn (set by the data collector) starts every episode from
         # scratch: it ignores the checkpoint and the human resume pose and
-        # spawns at the random waypoint picked above, so recorded episodes are
-        # independent. Training keeps the resume so a crash mid-episode does not
-        # throw away the whole run
+        # spawns on a freshly picked pin, so recorded episodes are independent.
+        # Training keeps the resume so a crash mid-episode does not throw away
+        # the whole run
         fresh_spawn = bool(options.get("fresh_spawn", False))
-        # respawn at the last undamaged checkpoint if we have one, otherwise
-        # fall back to the fixed spawn waypoint
-        # on eval switch the spawn point
-        # human mode resumes from the saved end pose (crash/termination); AI
-        # mode and a human with no saved pose spawn at a random waypoint
-        # a waypoint's .rot is in the scene convention (object:getRotation),
-        # so convert it to the add_vehicle convention; the checkpoint/resume
-        # quats come from the State sensor's rotation, which _quat_from_dir_up
-        # already builds in the add_vehicle convention
+        # human mode resumes from the saved end pose (crash/termination), AI
+        # mode and a human with no saved pose are dropped on a pin of their
+        # own, and training respawns at the last undamaged checkpoint. The
+        # checkpoint/resume quats come from the State sensor's rotation, which
+        # _quat_from_dir_up already builds in the add_vehicle convention; a pin
+        # spawn faces along the road it sits on (see _spawn_pose)
+        nav = self._navigraph()
         if self.free_driving:
             if (self.human_mode and not fresh_spawn
                     and self._resume_pose is not None):
@@ -218,19 +202,13 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                 spawn_desc = "resume"
                 self.key = "resume"
             else:
-                spawn_pos = self.driver.waypoints[self.key].pos
-                spawn_quat = _scene_to_add_vehicle(
-                    self.driver.waypoints[self.key].rot)
-                spawn_desc = f"waypoint {self.key}"
+                spawn_pos, spawn_quat, spawn_desc = self._spawn_pose(nav)
         elif (not fresh_spawn and self._checkpoint is not None
               and not options.get("eval", False)):
             spawn_pos, spawn_quat = self._checkpoint
             spawn_desc = "checkpoint"
         else:
-            spawn_pos = self.driver.waypoints[self.key].pos
-            spawn_quat = _scene_to_add_vehicle(
-                self.driver.waypoints[self.key].rot)
-            spawn_desc = f"waypoint {self.key}"
+            spawn_pos, spawn_quat, spawn_desc = self._spawn_pose(nav)
         # plan the route before spawning, skip its leading segment (the game's
         # pathfinding can start by running back over ground the route already
         # covered, see _apply_route_skip), then re-orient the spawn to face the
@@ -335,83 +313,110 @@ class BeamNGTechEnv(BeamNGBaseEnv):
             return spawn_quat
         return _quat_from_dir_up(to_gate, (0.0, 0.0, 1.0))
 
-    def _ranked_goals(self, spawn_pos, keys):
-        """The candidate goals (every waypoint except the spawn) sorted by
-        road distance from the spawn, farthest first: a single Dijkstra on
-        the cached navigraph (core.roads.Navigraph.road_distances, the same
-        graph and one-way costs the game's pathfinding uses) gives the
-        shortest road distance to every node, and each candidate is scored by
-        the distance to its nearest node. Always planning toward a far
-        waypoint keeps the route long (a short route is unlikely) and removes
-        the "retry with a fresh random goal" churn. None when the navigraph
-        is unavailable (the caller falls back to random goals)."""
+    def _navigraph(self, refresh=False):
+        """The cached road network (core.roads.get_navigraph), or None when it
+        cannot be fetched: the spawn pins and the route ranking need it, and a
+        missing network only means the env falls back to the level's scenario
+        waypoints for spawning."""
         try:
-            nav = get_navigraph(self.beamng)
+            return get_navigraph(self.beamng, refresh=refresh)
         except Exception as exc:
-            _dbg(f"reset: goal ranking failed (no navigraph): {exc}")
+            _dbg(f"reset: navigraph fetch failed: {exc}")
             return None
-        if nav is None or nav._route_coords.shape[0] == 0:
-            return None
-        dist = nav.road_distances(spawn_pos, GAME_DIR_MULT)
-        scored = []
-        for k in keys:
-            pos = self.driver.waypoints[k].pos
-            d = float(dist[nav._nearest_node(pos)])
-            if d < float("inf"):
-                scored.append((-d, pos))
-        if not scored:
-            return None
-        # the shuffle before the sort makes equal-distance goals tie-break
-        # randomly instead of in waypoint insertion order
-        keys = list(keys)
-        self.np_random.shuffle(keys)
-        scored.sort(key=lambda t: t[0])
-        return [pos for _, pos in scored]
 
-    def _next_goal(self, keys, start, visited):
+    def _spawn_pose(self, nav):
+        """The pose an episode starts at: a pin dropped at random on the road
+        network (core.roads.Navigraph.route_pins), facing along the road it
+        lands on, as (position, add_vehicle quaternion, descriptor). When the
+        navigraph is unavailable or has no pins, the level's scenario waypoints
+        are the fallback - the only spawn positions the scenario itself offers.
+        """
+        if nav is not None:
+            pins = nav.route_pins()
+            if pins.shape[0]:
+                i = int(self.np_random.integers(pins.shape[0]))
+                pos = tuple(float(c) for c in pins[i])
+                quat = _quat_from_dir_up(tuple(nav._pin_dir[i]), (0.0, 0.0, 1.0))
+                self.key = f"pin {pos[0]:.0f},{pos[1]:.0f}"
+                return pos, quat, self.key
+        keys = list(self.driver.waypoints.keys())
+        if not keys:
+            raise _RoutePlanningFailed("no spawn pose: the navigraph has no "
+                                       "road segments and the scenario has no "
+                                       "waypoints")
+        self.key = keys[self.np_random.integers(len(keys))]
+        wp = self.driver.waypoints[self.key]
+        return (tuple(wp.pos), _scene_to_add_vehicle(wp.rot),
+                f"waypoint {self.key}")
+
+    def _ranked_pins(self, nav, start):
+        """The pins an episode's route can be planned to (core.roads.
+        Navigraph.route_pins) sorted by road distance from ``start``, farthest
+        first: a single Dijkstra on the cached navigraph (the same graph and
+        one-way costs the game's pathfinding uses) gives the shortest road
+        distance to every graph node, and each pin is scored by that distance
+        plus how far along its segment it sits. Planning toward a far pin keeps
+        the route long (a short route is unlikely) and removes the "retry with a
+        fresh random goal" churn. None when there is no navigraph, or no pin on
+        it is reachable from ``start``."""
+        if nav is None:
+            return None
+        dist = nav.pin_road_distances(start, GAME_DIR_MULT)
+        if dist.size == 0:
+            return None
+        # the shuffle before the sort makes equal-distance pins tie-break
+        # randomly instead of in segment order
+        order = np.arange(dist.shape[0])
+        self.np_random.shuffle(order)
+        order = order[np.argsort(-dist[order], kind="stable")]
+        pins = nav.route_pins()
+        ranked = [tuple(pins[i]) for i in order
+                  if float(dist[i]) < float("inf")]
+        return ranked or None
+
+    def _next_pin(self, nav, start, visited):
         """The goal of a route leg starting at ``start``: by default the farthest
-        candidate waypoint by road distance from ``start`` that the chain has not
-        used yet (see _ranked_goals), a random waypoint when the navigraph is
-        unavailable, and the farthest one again when every candidate has already
-        been used. Skipping the visited waypoints keeps a chained route from
-        turning straight back over the segment it just crossed.
+        pin by road distance from ``start`` that the chain has not used yet (see
+        _ranked_pins), and the farthest one again when every pin has already been
+        used. Skipping the visited pins keeps a chained route from turning
+        straight back over the segment it just crossed.
 
-        With ``route_random`` the goal is drawn from the unvisited candidates
-        with a weight that falls off with rank (1/rank of the distance order):
-        the farthest waypoint is still the most likely goal, so routes stay long,
-        but any candidate can win, so each episode's route is a different one.
-        A goal that turns out too short is chained with further legs by
-        _plan_route, so the route still reaches ROUTE_MIN_LENGTH."""
-        goals = self._ranked_goals(start, keys)
-        if goals:
-            pool = [pos for pos in goals
-                    if not any(float(np.linalg.norm(np.asarray(pos, float)
-                                                   - np.asarray(v, float))) <= 1.0
-                               for v in visited)]
-            if not pool:
-                return goals[0]
-            if self.route_random and len(pool) > 1:
-                weights = 1.0 / np.arange(1, len(pool) + 1, dtype=np.float64)
-                index = int(self.np_random.choice(len(pool),
-                                                 p=weights / weights.sum()))
-                return pool[index]
-            return pool[0]
-        return self.driver.waypoints[
-            keys[self.np_random.integers(len(keys))]].pos
+        With ``route_random`` the goal is drawn from the unvisited pins with a
+        weight that falls off with rank (1/rank of the distance order): the
+        farthest pin is still the most likely goal, so routes stay long, but any
+        pin can win, so each episode's route is a different one. A goal that
+        turns out too short is chained with further legs by _plan_route, so the
+        route still reaches ROUTE_MIN_LENGTH. None when the road network offers
+        no reachable pin at all."""
+        goals = self._ranked_pins(nav, start)
+        if not goals:
+            return None
+        pool = [pos for pos in goals
+                if not any(float(np.linalg.norm(np.asarray(pos, float)
+                                               - np.asarray(v, float))) <= 1.0
+                           for v in visited)]
+        if not pool:
+            return goals[0]
+        if self.route_random and len(pool) > 1:
+            weights = 1.0 / np.arange(1, len(pool) + 1, dtype=np.float64)
+            index = int(self.np_random.choice(len(pool),
+                                             p=weights / weights.sum()))
+            return pool[index]
+        return pool[0]
 
     def _plan_route(self, spawn_pos):
-        """Plan a route from the spawn point to a far other scenario waypoint,
-        deferring the pathfinding to the game (core.roads.plan_route_game
+        """Plan a route from the spawn pin across the road network to another
+        pin, deferring the pathfinding to the game (core.roads.plan_route_game
         runs the game's own map.getPointToPointPath, the same function the
         in-game route planner and navigation use, with the game's parameters)
         and hand the result to the rig, which serves the live centerline /
         waypoint / distance queries from it. Deferring to the game keeps the
         route identical to the in-game navigation (our own Dijkstra used a
         simpler cost model and node snapping, which could combine road
-        sections with different headings). The goal is the farthest candidate
-        waypoint by road distance (see _ranked_goals), or a rank-weighted random
-        one when the env was built with route_random, so the route is long
-        and the "too short" retries are rare. The route must also be long
+        sections with different headings). The goal is the farthest pin by road
+        distance (see _ranked_pins), or a rank-weighted random one when the env
+        was built with route_random, so the route is long and the "too short"
+        retries are rare. The route must also be long
         enough that a full episode (EPISODE_TIMEOUT at half the car's top
         speed) cannot traverse it: the car drives the tail after the start skip
         (see _apply_route_skip), so the length check applies to the tail. A leg
@@ -424,11 +429,10 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         fails, raise _RoutePlanningFailed so the reset re-runs once (the
         worst case) before giving up - the rig then has no route (no
         centerline, NaN distance), never a fallback centerline."""
-        keys = [k for k in self.driver.waypoints.keys() if k != self.key]
         best = None
         route = None
         start = spawn_pos
-        visited = []  # the goals the chain already ran through
+        visited = []  # the goal pins the chain already ran through
         goal = None
         failed = False
         for attempt in range(ROUTE_PLAN_ATTEMPTS):
@@ -442,7 +446,12 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                 refresh = attempt > 0 or self._nav_refresh_pending
                 self._nav_refresh_pending = False
                 nav = get_navigraph(self.beamng, refresh=refresh)
-                goal = self._next_goal(keys, start, visited)
+                goal = self._next_pin(nav, start, visited)
+                if goal is None:
+                    _dbg(f"reset: route planning attempt {attempt + 1} "
+                         "found no reachable pin")
+                    failed = True
+                    continue
                 leg = plan_route_game(self.beamng, nav, start, goal)
             except Exception as exc:
                 _dbg(f"reset: route planning attempt {attempt + 1} "
@@ -812,12 +821,9 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                              "continuing without a route")
                     else:
                         self._route_rereset_pending = True
-                        # make the re-run genuinely fresh: a new spawn
-                        # waypoint (waypoint-based spawns use it; resume and
-                        # checkpoint keep their own pose) and a refetched
+                        # make the re-run genuinely fresh: a new spawn pin
+                        # (picked by the reset's _spawn_pose) and a refetched
                         # navigraph (consumed by _plan_route's first attempt)
-                        self.key = random.choice(
-                            list(self.driver.waypoints.keys()))
                         self._nav_refresh_pending = True
                         _dbg("reset: route planning failed, re-running reset")
                         continue

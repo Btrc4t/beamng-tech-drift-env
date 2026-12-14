@@ -57,7 +57,8 @@ class EvalRoutingWrapper(gym.Wrapper):
     sub-env whose index matches acts - the rest return ``None``.
 
     The eval reset uses the env's special eval reset (``options={"eval":
-    True}`` - a fresh random waypoint rather than a checkpoint resume), which
+    True}`` - a fresh pin on the road network rather than a checkpoint resume),
+    which
     the stack-based detection (``reset_is_eval``) cannot reach across the
     network (it runs on the game's host, where ``evaluate_policy`` is not on
     the call stack).

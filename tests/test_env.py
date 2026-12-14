@@ -141,19 +141,20 @@ def test_ai_mode(ai_env, n_steps=200):
 def test_human_resume_pose(human_env):
     """Human mode: the pose where an episode ends (crash or termination) is
     saved and used as the route's start on the next reset, so the driver
-    resumes collecting from where they left off instead of a random
-    waypoint. The route start skip (ROUTE_SKIP_WAYPOINTS) then treats the
-    first N waypoints of that route as already passed: the car spawns at
-    the (N+1)th waypoint (the route's new start), not at the saved pose."""
+    resumes collecting from where they left off instead of being dropped on a
+    fresh pin of the road network. The route start skip (ROUTE_SKIP_WAYPOINTS)
+    then treats the first N waypoints of that route as already passed: the car
+    spawns at the (N+1)th waypoint (the route's new start), not at the saved
+    pose."""
     env = human_env.unwrapped
     env._resume_pose = None  # start from a clean slate
     obs, info = env.reset(seed=0)
-    # no saved end pose: the reset spawns at a random waypoint
+    # no saved end pose: the reset drops the car on a pin of the road network
     assert info["spawn"] != "resume"
 
     # save the current pose (as an episode end would), then reset: the route
-    # is planned from the saved pose (not a random waypoint, which is far
-    # away) and the car spawns at its (N+1)th waypoint (the route start skip)
+    # is planned from the saved pose (not a fresh pin, which is somewhere else)
+    # and the car spawns at its (N+1)th waypoint (the route start skip)
     env._save_resume_pose()
     saved_pos, _ = env._resume_pose
     obs, info = env.reset(seed=0)

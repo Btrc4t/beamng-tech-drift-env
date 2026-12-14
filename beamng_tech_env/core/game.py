@@ -137,7 +137,12 @@ class GameDriver:
 
     # -- scenario -----------------------------------------------------------
     def load_scenario(self, level, name):
-        """Make a scenario for ``level``, load it, and cache its waypoints."""
+        """Make a scenario for ``level``, load it, and cache its waypoints.
+
+        The waypoints are the level's own spawn spots: episodes no longer start
+        from them (they are dropped on pins of the road network), so the cache
+        stays only as the fallback for when the road network cannot be fetched.
+        """
         self.scenario = Scenario(level, name)
         self.scenario.make(self.beamng)
         self.beamng.scenario.load(self.scenario)

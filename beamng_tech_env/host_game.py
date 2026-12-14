@@ -81,7 +81,8 @@ def main():
     parser.add_argument("--idle-spawn-chance", type=float, default=None,
                         help="when an episode is cut because the car has been "
                              "idling, the chance it also gives up its respawn "
-                             "pose and starts the next one at a fresh waypoint "
+                             "pose and starts the next one on a fresh pin of the "
+                             "road network "
                              "(default 0.05; 0 always resumes where it stopped) "
                              "- the reward is computed here, on the host")
     args = parser.parse_args()

@@ -127,7 +127,7 @@ class BeamNGBaseEnv(gym.Env):
         # the vehicle this env tracks (spawned for drive, discovered for
         # replay); None until the first reset
         self.ego = None
-        # the spawn descriptor for the last reset (waypoint name / replay file)
+        # the spawn descriptor for the last reset (road pin / replay file)
         self.key = ""
 
         self.action_space = make_action_space()
@@ -141,7 +141,8 @@ class BeamNGBaseEnv(gym.Env):
         self._distance_cap = (None if self.distance_cap_kmh <= 0.0
                               else self.distance_cap_kmh / 3.6 * TICK_DT)
         # how often an episode cut by the reward floor gives up its respawn pose
-        # and so starts at a fresh waypoint (see _change_spawn_on_idle)
+        # and so starts on a fresh pin of the road network (see
+        # _change_spawn_on_idle)
         self.idle_spawn_chance = (IDLE_SPAWN_CHANGE_CHANCE if idle_spawn_chance is None
                                   else min(1.0, max(0.0, float(idle_spawn_chance))))
 
@@ -256,6 +257,9 @@ class BeamNGBaseEnv(gym.Env):
 
     @property
     def waypoints(self):
+        """The level's scenario waypoints. Episodes no longer start from them
+        (they are dropped on pins of the road network), so these remain only the
+        spawn fallback when the road network cannot be fetched."""
         return self.driver.waypoints
 
     @property
@@ -370,7 +374,8 @@ class BeamNGBaseEnv(gym.Env):
         self._dist_window_sum += self.current["distance"]
         # spawn verification: damage in the first steps after a spawn means
         # the saved spawn point is bad (the car hit something right after
-        # spawning), so invalidate it - the next reset picks a waypoint. A pose
+        # spawning), so invalidate it - the next reset drops the car on a fresh
+        # pin. A pose
         # off the route is invalidated the same way: respawning there would end
         # the next episode at its first step, since it is already off the route
         self._steps_since_reset += 1
@@ -387,8 +392,8 @@ class BeamNGBaseEnv(gym.Env):
         if (self.current["damage"] < CHECKPOINT_DAMAGE and not off_route
                 and not off_centerline):
             if pos[2] < 1.0:
-                # the car fell into the water: don't respawn here, reset the
-                # saved spawn to a waypoint (None makes reset pick one)
+                # the car fell into the water: don't respawn here, drop the
+                # saved spawn (None makes reset pick a fresh pin)
                 self._checkpoint = None
             else:
                 # save the pose as-is: the reset re-orients it to face along the
@@ -454,7 +459,7 @@ class BeamNGBaseEnv(gym.Env):
         worth putting the next episode back into - but only
         ``idle_spawn_chance`` of the time. False keeps the checkpoint, so the
         next reset respawns where the episode ended instead of teleporting to a
-        new waypoint.
+        new pin on the road network.
         """
         return random.random() < self.idle_spawn_chance
 
@@ -710,7 +715,7 @@ class BeamNGBaseEnv(gym.Env):
         self._score_total = 0.0
         self._t0 = self.ego.state["time"]
         info = self._get_info()
-        # the spawn descriptor (waypoint name for drive, replay file for replay)
+        # the spawn descriptor (where the car was dropped, replay file for replay)
         info["spawn"] = self.key
         # the route's world geometry (centerline / waypoints / gate_s) travels
         # with the reset info: a collector that cannot reach the rig (the

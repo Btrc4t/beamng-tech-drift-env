@@ -669,109 +669,134 @@ def test_differential_angle():
         env.close()
 
 
-def test_ranked_goals_uses_road_distance(monkeypatch):
-    """_ranked_goals ranks the candidate goals by road distance (the
-    navigraph), not straight-line distance: a goal that is close in a
-    straight line but far on the road ranks ahead of one that is far in a
-    straight line but close on the road, so _plan_route always tries a far
-    waypoint first."""
+def test_ranked_pins_use_road_distance():
+    """_ranked_pins ranks the pins by road distance (the navigraph), not
+    straight-line distance: the far end of a U is 100 m from the spawn in a
+    straight line but 300 m on the road, so it heads the ranking, and pins on a
+    segment the spawn cannot reach are not candidates at all."""
     from test_roads import _navigraph_data
 
     from beamng_tech_env.core.roads import Navigraph
     from beamng_tech_env.envs import beamng_tech as bt
 
-    # the road runs A(0,0) -> B(100,0) -> C(90,10): C is 90.5 m from the
-    # spawn in a straight line but 114 m on the road, so it ranks first
     nav = Navigraph(_navigraph_data([
         ((0, 0, 0), (100, 0, 0), 3.5, "A", "B"),
-        ((100, 0, 0), (90, 10, 0), 3.5, "B", "C")]))
+        ((100, 0, 0), (100, 100, 0), 3.5, "B", "C"),
+        ((100, 100, 0), (0, 100, 0), 3.5, "C", "D"),
+        # a segment that shares no node with the rest: unreachable
+        ((0, 20, 0), (0, 80, 0), 3.5, "E", "F")]))
     env = bt.BeamNGTechEnv()
     try:
-        env.driver.waypoints = {
-            "a": SimpleNamespace(pos=(0.0, 0.0, 0.0)),   # the spawn
-            "b": SimpleNamespace(pos=(100.0, 0.0, 0.0)),
-            "c": SimpleNamespace(pos=(90.0, 10.0, 0.0)),
-        }
-        monkeypatch.setattr(bt, "get_navigraph",
-                            lambda bng, refresh=False: nav)
-        goals = env._ranked_goals((0.0, 0.0, 0.0), ["b", "c"])
-        assert goals[0] == (90.0, 10.0, 0.0)
-        assert goals[1] == (100.0, 0.0, 0.0)
+        ranked = env._ranked_pins(nav, (0.0, 0.0, 0.0))
+        assert np.allclose(ranked[0], (0.0, 100.0, 0.0))
+        assert len(ranked) == 15   # 18 pins, the 3 off-graph ones dropped
+        assert not any(p[0] == 0.0 and 20.0 <= p[1] <= 80.0 for p in ranked)
     finally:
         env.close()
 
 
-def test_ranked_goals_none_without_navigraph(monkeypatch):
-    """_ranked_goals returns None when the navigraph is unavailable, so
-    _plan_route falls back to random goals."""
+def test_ranked_pins_none_without_navigraph():
+    """_ranked_pins has nothing to rank when the road network is unavailable,
+    so _plan_route has no pin to plan toward."""
     from beamng_tech_env.envs import beamng_tech as bt
 
     env = bt.BeamNGTechEnv()
     try:
-        env.driver.waypoints = {
-            "a": SimpleNamespace(pos=(0.0, 0.0, 0.0)),
-            "b": SimpleNamespace(pos=(100.0, 0.0, 0.0)),
-        }
-        monkeypatch.setattr(bt, "get_navigraph",
-                            lambda bng, refresh=False: None)
-        assert env._ranked_goals((0.0, 0.0, 0.0), ["b"]) is None
+        assert env._ranked_pins(None, (0.0, 0.0, 0.0)) is None
     finally:
         env.close()
 
 
 class _StubNav:
-    """A navigraph stand-in for the goal ranking: every waypoint is the same
-    distance away, so _ranked_goals returns the candidates in the order the
-    waypoints were inserted (b, c, d...)."""
+    """A road-network stand-in for route planning: ``count`` pins ``spacing``
+    metres apart along a straight road, their road distance from any start being
+    how far apart along it they sit."""
 
-    _route_coords = np.zeros((1, 3))
+    def __init__(self, count=3, spacing=500.0):
+        self._pins = np.array([(spacing * (i + 1), 0.0, 0.0)
+                               for i in range(count)])
+        self._pin_dir = np.tile([1.0, 0.0, 0.0], (count, 1))
 
-    def road_distances(self, start, dir_mult=1.0):
-        return np.zeros(1)
+    def route_pins(self):
+        return self._pins
 
-    def _nearest_node(self, pos):
-        return 0
+    def pin_road_distances(self, start, dir_mult=1.0):
+        return np.abs(self._pins[:, 0] - float(start[0]))
 
 
-def test_next_goal_draws_a_random_goal(monkeypatch):
-    """route_random picks the route goal from the ranked candidates instead of
-    always the farthest one: every candidate can win, so consecutive episodes
-    get different routes, while an env with route_random=False still plans to
-    the farthest."""
+def test_next_pin_draws_a_random_pin():
+    """route_random picks the route goal from the ranked pins instead of always
+    the farthest one: every pin can win, so consecutive episodes get different
+    routes, while an env with route_random=False still plans to the farthest.
+    A pin the chain already ran through is skipped either way."""
     from beamng_tech_env.envs import beamng_tech as bt
 
-    waypoints = {
-        "a": SimpleNamespace(pos=(0.0, 0.0, 0.0)),   # the spawn
-        "b": SimpleNamespace(pos=(3000.0, 0.0, 0.0)),
-        "c": SimpleNamespace(pos=(2000.0, 0.0, 0.0)),
-        "d": SimpleNamespace(pos=(1000.0, 0.0, 0.0)),
-    }
-    monkeypatch.setattr(bt, "get_navigraph",
-                        lambda bng, refresh=False: _StubNav())
+    nav = _StubNav()
 
     drawn = set()
     for seed in range(12):
         env = bt.BeamNGTechEnv(route_random=True)
         try:
-            env.driver.waypoints = waypoints
             env.np_random = np.random.default_rng(seed)
-            drawn.add(env._next_goal(["b", "c", "d"], (0.0, 0.0, 0.0), []))
+            drawn.add(env._next_pin(nav, (0.0, 0.0, 0.0), []))
         finally:
             env.close()
-    assert drawn != {(3000.0, 0.0, 0.0)}
+    assert drawn != {(1500.0, 0.0, 0.0)}
 
-    # the same env without route_random always takes the farthest candidate
+    # the same env without route_random always takes the farthest pin
     env = bt.BeamNGTechEnv(route_random=False)
     try:
-        env.driver.waypoints = waypoints
         env.np_random = np.random.default_rng(1)
-        assert env._next_goal(["b", "c", "d"], (0.0, 0.0, 0.0), []) == (
-            3000.0, 0.0, 0.0)
-        # a visited waypoint is still skipped, random or not
+        assert env._next_pin(nav, (0.0, 0.0, 0.0), []) == (1500.0, 0.0, 0.0)
+        # a visited pin is still skipped, random or not
         env.route_random = True
-        assert env._next_goal(["b", "c", "d"], (0.0, 0.0, 0.0),
-                              [(3000.0, 0.0, 0.0)]) in {
-            (2000.0, 0.0, 0.0), (1000.0, 0.0, 0.0)}
+        assert env._next_pin(nav, (0.0, 0.0, 0.0), [(1500.0, 0.0, 0.0)]) in {
+            (1000.0, 0.0, 0.0), (500.0, 0.0, 0.0)}
+    finally:
+        env.close()
+
+
+def test_spawn_pose_drops_a_pin_on_the_road():
+    """The episode spawn is a pin dropped on the road network, facing along the
+    road it landed on."""
+    from test_roads import _navigraph_data
+
+    from beamng_tech_env.core.roads import Navigraph
+    from beamng_tech_env.core.rpl import quat_to_axes
+    from beamng_tech_env.envs import beamng_tech as bt
+
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 4.0, "A", "B"),
+        ((100, 0, 0), (100, 100, 0), 4.0, "B", "C")]))
+    env = bt.BeamNGTechEnv()
+    try:
+        env.np_random = np.random.default_rng(3)
+        pos, quat, desc = env._spawn_pose(nav)
+        assert desc.startswith("pin ")
+        assert any(np.allclose(pos, p) for p in nav.route_pins())
+        fwd, _left, up = quat_to_axes(quat)
+        assert np.allclose(up, (0.0, 0.0, 1.0))
+        # the two segments run along +X and +Y, so the car faces one of them
+        assert any(np.allclose(fwd, d) for d in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)))
+    finally:
+        env.close()
+
+
+def test_spawn_pose_falls_back_to_scenario_waypoints():
+    """With no road network to drop a pin on, the spawn comes from the level's
+    scenario waypoints."""
+    from beamng_tech_env.envs import beamng_tech as bt
+
+    env = bt.BeamNGTechEnv()
+    try:
+        env.driver.waypoints = {
+            "a": SimpleNamespace(pos=(1.0, 2.0, 3.0), rot=(0.0, 0.0, 0.0, 1.0)),
+        }
+        env.np_random = np.random.default_rng(0)
+        pos, _quat, desc = env._spawn_pose(None)
+        assert pos == (1.0, 2.0, 3.0)
+        assert desc == "waypoint a"
+        assert env.key == "a"
     finally:
         env.close()
 
@@ -788,17 +813,10 @@ def test_plan_route_chains_short_legs(monkeypatch):
     env = bt.BeamNGTechEnv(route_random=False)
     try:
         env.np_random = np.random.default_rng(0)
-        env.driver.waypoints = {
-            "a": SimpleNamespace(pos=(0.0, 0.0, 0.0)),
-            "b": SimpleNamespace(pos=(1000.0, 0.0, 0.0)),
-            "c": SimpleNamespace(pos=(2000.0, 0.0, 0.0)),
-            "d": SimpleNamespace(pos=(3000.0, 0.0, 0.0)),
-        }
-        env.key = "a"
         calls = {"n": 0}
 
         def fake_plan(bng, nav, start, end):
-            calls["n"] += 1   # 1000 m straight legs
+            calls["n"] += 1   # straight legs, 10 points along them
             pts = [(start[0] + (end[0] - start[0]) * i / 10.0, 0.0, 0.0)
                    for i in range(11)]
             return Route.from_points(None, start, pts, end)
@@ -807,11 +825,11 @@ def test_plan_route_chains_short_legs(monkeypatch):
         monkeypatch.setattr(bt, "get_navigraph",
                             lambda bng, refresh=False: _StubNav())
         env._plan_route((0.0, 0.0, 0.0))
-        # 1000 m, then 2000 m: both too short, the third leg (searched from the
-        # previous goal) makes the chain long enough
-        assert calls["n"] == 3
-        assert env.rig.route.length == pytest.approx(3000.0)
-        assert env._route_goal == (3000.0, 0.0, 0.0)
+        # 1500 m, then 1000 m searched from the first goal: neither leg is long
+        # enough on its own, the chain is
+        assert calls["n"] == 2
+        assert env.rig.route.length == pytest.approx(2500.0)
+        assert env._route_goal == (500.0, 0.0, 0.0)
         assert env.rig.route.tail(ROUTE_SKIP_WAYPOINTS).length >= ROUTE_MIN_LENGTH
     finally:
         env.close()
@@ -825,15 +843,9 @@ def test_plan_route_keeps_chain_when_continuation_fails(monkeypatch):
     from beamng_tech_env.core.roads import Route
     from beamng_tech_env.envs import beamng_tech as bt
 
-    env = bt.BeamNGTechEnv()
+    env = bt.BeamNGTechEnv(route_random=False)
     try:
         env.np_random = np.random.default_rng(0)
-        env.driver.waypoints = {
-            "a": SimpleNamespace(pos=(0.0, 0.0, 0.0)),
-            "b": SimpleNamespace(pos=(1000.0, 0.0, 0.0)),
-            "c": SimpleNamespace(pos=(2000.0, 0.0, 0.0)),
-        }
-        env.key = "a"
         calls = {"n": 0}
 
         def fake_plan(bng, nav, start, end):
@@ -846,11 +858,11 @@ def test_plan_route_keeps_chain_when_continuation_fails(monkeypatch):
 
         monkeypatch.setattr(bt, "plan_route_game", fake_plan)
         monkeypatch.setattr(bt, "get_navigraph",
-                            lambda bng, refresh=False: _StubNav())
+                            lambda bng, refresh=False: _StubNav(3, 300.0))
         monkeypatch.setattr(bt.time, "sleep", lambda s: None)
         env._plan_route((0.0, 0.0, 0.0))
         assert calls["n"] == ROUTE_PLAN_ATTEMPTS
-        assert env.rig.route.length == pytest.approx(2000.0)
+        assert env.rig.route.length == pytest.approx(1500.0)
     finally:
         env.close()
 
@@ -864,11 +876,6 @@ def test_plan_route_no_path_raises(monkeypatch):
     env = bt.BeamNGTechEnv()
     try:
         env.np_random = np.random.default_rng(0)
-        env.driver.waypoints = {
-            "a": SimpleNamespace(pos=(0.0, 0.0, 0.0)),
-            "b": SimpleNamespace(pos=(1000.0, 0.0, 0.0)),
-        }
-        env.key = "a"
         monkeypatch.setattr(bt, "plan_route_game", lambda *a, **k: None)
         monkeypatch.setattr(bt, "get_navigraph",
                             lambda bng, refresh=False: None)
