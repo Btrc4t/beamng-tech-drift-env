@@ -1055,30 +1055,6 @@ class VehicleRig:
         except Exception:
             return None
 
-    def road_beams(self):
-        """The 20 road-edge beam distances for the current pose, normalized to
-        [0, 1] like the LiDAR beams: for each beam bearing, how far the road
-        surface the car is on (the union of the nearby navigraph ribbons, the
-        same ones :meth:`road_surface_outlines` draws) runs along that bearing
-        before it ends (core.roads.Navigraph.beam_edge_distances). ``range_m``
-        means the road runs on past the beam's range, 0.0 the car is already
-        off the surface. None when the rig has no vehicle, no navigraph or the
-        read fails."""
-        try:
-            if self.vehicle is None or self.beamng is None:
-                return None
-            if self._navigraph is None:
-                self._navigraph = get_navigraph(self.beamng)
-            if self._navigraph is None:
-                return None
-            state = self.vehicle.state
-            pos = np.asarray(state["pos"], float)
-            fwd, left = car_grid_axes(state, angle=self._bev_rotation_angle())
-            dists = self._navigraph.beam_edge_distances(
-                pos, fwd=fwd, left=left, sel=self._nearby_sel())
-            return (np.asarray(dists, float) / LIDAR_MAX_DIST).astype(np.float32)
-        except Exception:
-            return None
 
     def road_surface_outlines(self):
         """The edge outlines of the road surface that alters the BEV (the

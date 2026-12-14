@@ -39,7 +39,7 @@ from beamng_tech_env.core.constants import (
     STEERING_AXES,
     pedals_from_action,
 )
-from beamng_tech_env.wrappers import BEAM_ANGLES, BEAM_SOURCE_ROAD, BEAM_SOURCES, bev_to_beams
+from beamng_tech_env.wrappers import BEAM_ANGLES, bev_to_beams
 
 __all__ = ["DebugWindow", "DebugWindowWrapper", "make_layout"]
 
@@ -143,19 +143,6 @@ def _scalar(value):
     if value is None:
         return 0.0
     return float(np.asarray(value).reshape(-1)[0])
-
-
-def _beam_source(env):
-    """The beam source of an env's wrapper chain: the source of the
-    ``BeamsWrapper`` in it (``"lidar"`` for the plain beams), or `"lidar"`
-    when the chain has none - the window labels the rays it draws with it."""
-    wrapper = env
-    while wrapper is not None:
-        source = getattr(wrapper, "source", None)
-        if source in BEAM_SOURCES:
-            return source
-        wrapper = getattr(wrapper, "env", None)
-    return "lidar"
 
 
 def _draw_bev(cv2, frame, grid, dists, L, x0, outlines=None, centerline=None,
@@ -402,9 +389,7 @@ def _render_frame(cv2, p, traces, L):
                  else bev_to_beams(p["bev"]) * LIDAR_MAX_DIST)
         _draw_bev(cv2, frame, p["bev"], dists, L, 0, p.get("road_outlines"),
                   p.get("centerline"), p.get("waypoints"))
-        label = ("LiDAR BEV (road beams)"
-                 if p.get("beam_source") == BEAM_SOURCE_ROAD else "LiDAR BEV")
-        _label(cv2, frame, label, 0, L)
+        _label(cv2, frame, "LiDAR BEV", 0, L)
     _draw_panel(cv2, frame, p, traces, L)
     return frame
 
@@ -412,7 +397,7 @@ def _render_frame(cv2, p, traces, L):
 def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
                   centerline_dist=None, on_road=None, waypoints=None,
                   attack_angle=None, turn_windows=None, car_pos=None,
-                  next_wp_delta=None, beams=None, beam_source=None):
+                  next_wp_delta=None, beams=None):
     """The frame payload dict for one update (the display thread renders it).
     ``outlines``: the road surface edge outlines in BEV grid (row, col) units,
     as (outline, active) tuples (active = the road surface the car is closest
@@ -434,8 +419,7 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
     next route waypoint (see rig.next_waypoint_delta; a NaN vector when
     there is no route, None when the env has no rig). ``beams``: the 20 beam
     distances the observation already carries (see BeamsWrapper), so the window
-    draws the rays the policy actually sees; ``beam_source``: where they came
-    from (``"lidar"`` or ``"road"``, see BEAM_SOURCES)."""
+    draws the rays the policy actually sees."""
     if bev is None:
         bev = obs.get("bev")
     return {
@@ -465,7 +449,6 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
                           if next_wp_delta is not None else None),
         "beams": (np.asarray(beams, float)
                   if beams is not None else None),
-        "beam_source": beam_source,
         "speed": _scalar(obs.get("airspeed")) * AIRSPEED_MAX_KPH,
         "angle": _scalar(obs.get("drift_angle")) * 180.0,
         "rpm": _scalar(obs.get("rpm")),
@@ -501,7 +484,7 @@ class DebugWindow:
     def update(self, obs, action=None, reward=0.0, bev=None, outlines=None,
                centerline=None, centerline_dist=None, on_road=None,
                waypoints=None, attack_angle=None, turn_windows=None,
-               car_pos=None, next_wp_delta=None, beams=None, beam_source=None):
+               car_pos=None, next_wp_delta=None, beams=None):
         """Queue one frame for the display thread (non-blocking, drop-oldest).
 
         obs: the env's Dict observation (missing channels show as 0).
@@ -538,8 +521,7 @@ class DebugWindow:
         as coordinates, --- when there is no route or the env has no rig).
         beams: the 20 beam distances the observation already carries, in [0, 1]
         (the road-edge beams with --road-beams); the window draws those rays
-        instead of deriving LiDAR ones from the BEV. beam_source labels the
-        panel with where they came from.
+        instead of deriving LiDAR ones from the BEV.
         """
         if self._closed.is_set():
             return
@@ -547,7 +529,7 @@ class DebugWindow:
                        _payload_from(obs, action, reward, bev, outlines,
                                      centerline, centerline_dist, on_road,
                                      waypoints, attack_angle, turn_windows,
-                                     car_pos, next_wp_delta, beams, beam_source))
+                                     car_pos, next_wp_delta, beams))
 
     def close(self):
         """Stop the display thread and destroy the window (idempotent)."""
@@ -613,7 +595,6 @@ class DebugWindowWrapper(gym.Wrapper):
     def __init__(self, env, **window_kwargs):
         super().__init__(env)
         self.window = DebugWindow(**window_kwargs)
-        self._beam_source = _beam_source(env)
 
     def _beams(self, obs):
         """The beams the observation already carries, so the window draws the
@@ -692,7 +673,7 @@ class DebugWindowWrapper(gym.Wrapper):
                            on_road=on_road, waypoints=waypoints,
                            attack_angle=attack_angle, turn_windows=turn_windows,
                            car_pos=car_pos, next_wp_delta=next_wp_delta,
-                           beams=self._beams(obs), beam_source=self._beam_source)
+                           beams=self._beams(obs))
         return obs, info
 
     def step(self, action):
@@ -706,7 +687,7 @@ class DebugWindowWrapper(gym.Wrapper):
                            on_road=on_road, waypoints=waypoints,
                            attack_angle=attack_angle, turn_windows=turn_windows,
                            car_pos=car_pos, next_wp_delta=next_wp_delta,
-                           beams=self._beams(obs), beam_source=self._beam_source)
+                           beams=self._beams(obs))
         return obs, reward, terminated, truncated, info
 
     def close(self):
