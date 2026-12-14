@@ -6,16 +6,19 @@ environment instance, so it can be unit-tested without launching BeamNG.tech
 and reused by any environment that builds the same observation.
 """
 import inspect
+from functools import lru_cache
 
 import numpy as np
 
 from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
     BEV_CURB_LEVEL,
+    BEV_LEVELS,
     BEV_MAX_HEIGHT,
     BEV_N,
     BEV_N_RAW,
     BEV_ROAD_LEVEL,
+    BEV_ROUTE_LEVEL,
     BEV_Z_RANGE,
     CAR_LEN,
     CAR_MASK_LAG_MAX,
@@ -229,15 +232,16 @@ def lidar_bev(pc, state, drift, n=BEV_N_RAW, range_m=LIDAR_MAX_DIST, rot=None,
               gear=0, in_car_frame=False, rotation_angle=None, street_z=0.0):
     """Bird's eye view height grid: the car is in the center, the grid spans
     [-range_m, +range_m] around it, values are the highest LiDAR return per
-    cell measured from the local street level (``street_z``, the z of the road
-    surface under the car in the BEV frame) and clamped to [0, 1], so 0 is the
-    street level itself and 1 is ``BEV_Z_RANGE`` metres above it - the mapping
-    is linear onto the 0..255 observation, one step being ~1.2 cm. A return at
-    or below the street level reads 0, so the road surface the point-cloud pass
-    has dropped and everything under it are the same empty value, and whatever
-    stands above it - a curb, a wall, another car - sticks out. Returns higher
-    than BEV_MAX_HEIGHT (above the top of the range: tunnel/overpass ceilings)
-    are dropped so they don't read as obstacles. The grid is aligned with the
+    cell relative to the local street level (``street_z``, the z of the road
+    surface under the car in the BEV frame), clamped to [0, 1] and centred on
+    it: 0.5 is the street level itself, 1 is ``BEV_Z_RANGE`` metres above it and
+    0 the same distance below - the mapping is linear onto the 0..255
+    observation, one step being ~2.4 cm. The road surface the point-cloud pass
+    has dropped reads the street level, so whatever stands above it - a curb, a
+    wall, another car - is brighter, and anything the cloud sees below the
+    street (a ditch, the ground under a bridge) is darker. Returns higher than
+    BEV_MAX_HEIGHT (above the top of the range: tunnel/overpass ceilings) are
+    dropped so they don't read as obstacles. The grid is aligned with the
     travel direction (rotated by the drift angle, damped toward the car's
     heading below TRAVEL_ALIGN_MIN_KPH - see bev_rotation_angle). The car is
     not painted: its own body returns (the roof LiDAR catches the car, mostly
@@ -300,7 +304,7 @@ def lidar_bev(pc, state, drift, n=BEV_N_RAW, range_m=LIDAR_MAX_DIST, rot=None,
     iy = ((dy + range_m) * n / (2 * range_m)).astype(int)
     m = (ix >= 0) & (iy >= 0) & (ix < n) & (iy < n) & (z <= street_z + BEV_MAX_HEIGHT)
     cell = (n - 1 - iy[m]) * n + ix[m]
-    h = np.clip((z[m] - street_z) / BEV_Z_RANGE, 0.0, 1.0)
+    h = np.clip((z[m] - street_z + BEV_Z_RANGE) / (2 * BEV_Z_RANGE), 0.0, 1.0)
     # max height per cell in one O(N) pass via an unbuffered ufunc;
     # ~3-4x faster than argsort + unique + reduceat on a full point cloud
     out_flat = np.full(n * n, -np.inf, np.float32)
@@ -336,12 +340,39 @@ def downscale_bev(grid, n=BEV_N):
 def bev_to_obs(grid):
     """[0, 1] float BEV grid (NaN = no LiDAR return) -> the uint8 observation.
 
-    Empty cells become the street level (BEV_ROAD_LEVEL); a leading channel dim
-    is added so SB3's CombinedExtractor sees a 3-D image space and runs a CNN on
-    the BEV instead of flattening it.
+    Empty cells become the street level (BEV_ROAD_LEVEL, the middle of the
+    scale); a leading channel dim is added so SB3's CombinedExtractor sees a
+    3-D image space and runs a CNN on the BEV instead of flattening it.
     """
-    grid = np.nan_to_num(grid, nan=BEV_ROAD_LEVEL / 255.0)
-    return (np.clip(grid, 0.0, 1.0) * 255).round().astype(np.uint8)[None, ...]
+    grid = np.nan_to_num(grid, nan=BEV_ROAD_LEVEL / BEV_LEVELS)
+    return (np.clip(grid, 0.0, 1.0) * BEV_LEVELS).round().astype(np.uint8)[None, ...]
+
+
+def reanchor_bev(bev):
+    """Move a recorded BEV onto the current, street-centred height axis.
+
+    Recordings made before the height axis was centred on the street put the
+    road at 0 with the whole range above it, so every reading sits in the lower
+    half of the scale. Halving the readings and adding the street level puts
+    them where the current pipeline expects them (128 = the street, an obstacle
+    above it, ground below it), and a grid whose most common value is already
+    the street level is returned as it is, so re-anchoring a current BEV costs
+    nothing but the check. ``bev`` is a uint8 (1, n, n) BEV or a batch of them.
+    """
+    bev = np.asarray(bev)
+    grid = bev_grid(bev)
+    if grid.shape[-1] * grid.shape[-2] == 0:
+        return bev
+    cells = grid.shape[-1] * grid.shape[-2]
+    frames = grid.reshape(-1, cells)
+    # each frame is judged on its own, so a batch mixing old and new recordings
+    # only re-anchors the old ones
+    legacy = [np.bincount(frame, minlength=256).argmax() < BEV_ROAD_LEVEL
+              for frame in frames]
+    out = frames.copy()
+    out[legacy] = BEV_ROAD_LEVEL + frames[legacy] // 2
+    out = out.astype(np.uint8).reshape(grid.shape)
+    return out[..., None, :, :] if bev.ndim == 4 else out[None, ...]
 
 
 def correct_lidar_bev(bev, road):
@@ -354,8 +385,9 @@ def correct_lidar_bev(bev, road):
     another car - is kept, so curbs still stick out of the road. Off-road cells
     are untouched. ``bev`` is a uint8 LiDAR BEV ((1, n, n) or (n, n)); ``road``
     a road mask (1.0 = drivable, same grid convention as the LiDAR BEV) or None
-    (no correction, ``bev`` returned as-is). The beams are computed on the
-    result (wrappers.bev_to_beams).
+    (no correction, ``bev`` returned as-is). The route line is painted after
+    this (see :func:`draw_route_line`), so it is never flattened away, and the
+    beams are computed on the result (wrappers.bev_to_beams).
     """
     if road is None:
         return bev
@@ -363,8 +395,91 @@ def correct_lidar_bev(bev, road):
     road = np.asarray(road, float)
     if road.ndim == 3 and road.shape[0] == 1:
         road = road[0]
-    fill = (road > 0.5) & (bev < BEV_CURB_LEVEL)
+    fill = (road > 0.5) & (bev < BEV_ROAD_LEVEL + BEV_CURB_LEVEL)
     return np.where(fill, BEV_ROAD_LEVEL, bev).astype(bev.dtype, copy=False)
+
+
+# how far a cell's reading can sit from the nominal street level and still be
+# the road itself: a metre either side covers a sloping or banked street, while
+# a wall, a ceiling or the ground under a bridge sits outside it
+_LEVEL_WINDOW = int(1.0 * BEV_LEVELS / (2 * BEV_Z_RANGE))
+
+
+@lru_cache(maxsize=None)
+def _center_band(n):
+    """An (n, n) mask of the cells within 8 m ahead and 4 m to the side of the
+    car: the band whose returns give the street level, for a grid of size n."""
+    cell = 2.0 * LIDAR_MAX_DIST / n
+    left = -LIDAR_MAX_DIST + (np.arange(n) + 0.5) * cell
+    forward = LIDAR_MAX_DIST - (np.arange(n) + 0.5) * cell
+    return (np.abs(forward)[:, None] < 8.0) & (np.abs(left)[None, :] < 4.0)
+
+
+def bev_grid(bev):
+    """The BEV as a CPU numpy grid without its leading channel dim.
+
+    (1, n, n) -> (n, n), batched (..., 1, n, n) -> (..., n, n). The beam math is
+    a handful of arrays this small, so plain numpy is enough."""
+    return bev[..., 0, :, :] if (bev.ndim >= 3 and bev.shape[-3] == 1) else bev
+
+
+def road_levels(grid):
+    """Per-frame street level (one per BEV): the median of the road-like returns
+    in the central band around the car.
+
+    The street sits in the middle of the scale (BEV_ROAD_LEVEL), but a road that
+    banks or slopes under the car returns a little above or below it, so the
+    beams use the band's own median rather than the nominal level. A cell more
+    than a metre off that level is a wall, a ceiling or the ground under a
+    bridge rather than the street, and the painted route line (BEV_ROUTE_LEVEL)
+    marks road under the car, so both count as the street level here.
+    """
+    band = grid[..., _center_band(grid.shape[-1])]
+    band = np.where(band == BEV_ROUTE_LEVEL, BEV_ROAD_LEVEL, band)
+    road_like = np.abs(band - BEV_ROAD_LEVEL) <= _LEVEL_WINDOW
+    return np.median(np.where(road_like, band, BEV_ROAD_LEVEL), axis=-1)
+
+
+def draw_route_line(bev, line):
+    """Stamp the route's centerline onto the BEV at BEV_ROUTE_LEVEL (0).
+
+    ``line`` is a boolean (n, n) mask of the cells the centerline passes through
+    (roads.route_line_mask), or a matching batch of them. A cell of the line is
+    painted only where the BEV reads at or below the frame's street level: an
+    empty road, or a return at or under the street. A cell that reads above it is
+    something standing on the route - a curb, a wall, another car - and keeps its
+    LiDAR value, so the painted line never hides an obstacle the beams can see.
+    ``bev`` is a uint8 (1, n, n) BEV or a batch of them; the result has the same
+    shape.
+    """
+    bev = np.asarray(bev)
+    grid = bev_grid(bev)
+    mask = np.asarray(line, bool)
+    if mask.ndim == 2 and grid.ndim == 3:
+        mask = np.broadcast_to(mask, grid.shape)
+    painted = mask & (grid <= road_levels(grid)[..., None, None])
+    out = grid.copy()
+    out[painted] = BEV_ROUTE_LEVEL
+    return out[..., None, :, :] if bev.ndim == 4 else out[None, ...]
+
+
+def obstacle_cells(bev, n=BEV_N_RAW):
+    """The cells of a BEV that read at least BEV_CURB_HEIGHT above the street
+    level, as a boolean grid in the BEV's (row = forward, col = the car's left)
+    convention.
+
+    This is what a beam stops at: curbs, sidewalks, walls and anything else the
+    point cloud returns above the street. ``bev`` is the
+    0-255 observation grid, either the raw 256x256 one the cloud is binned into
+    or the 64x64 image the policy sees - a grid smaller than ``n`` is upscaled
+    cell by cell, so a coarse cell lights every fine cell it pooled. Batched
+    grids keep their leading axes."""
+    grid = bev_grid(np.asarray(bev))
+    raised = grid >= road_levels(grid)[..., None, None] + BEV_CURB_LEVEL
+    if n != grid.shape[-1]:
+        step = n // grid.shape[-1]
+        raised = np.repeat(np.repeat(raised, step, axis=-2), step, axis=-1)
+    return raised
 
 
 def reset_is_eval():

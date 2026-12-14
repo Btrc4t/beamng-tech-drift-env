@@ -37,6 +37,7 @@ from beamng_tech_env.core.obs import (
     car_body_box,
     derive_imu,
     downscale_bev,
+    draw_route_line,
     drift_from_state,
     lidar_bev,
     state_snapshot,
@@ -45,6 +46,7 @@ from beamng_tech_env.core.obs import (
 from beamng_tech_env.core.roads import (
     car_grid_axes,
     get_navigraph,
+    route_line_mask,
 )
 
 # The virtual steering wheel the rig installs on every car it attaches to in
@@ -116,7 +118,7 @@ class VehicleRig:
         # BEV of the last get_obs (read by callbacks)
         self._last_bev = None
         # the z of the street level (the road surface under the car) in the BEV
-        # frame, the zero of the BEV's height range (see obs.lidar_bev)
+        # frame, the middle of the BEV's height range (see obs.lidar_bev)
         self._street_z = 0.0
         # the full navigraph, fetched once and cached (core.roads.get_navigraph)
         self._navigraph = None
@@ -664,13 +666,42 @@ class VehicleRig:
         """The current route (core.roads.Route) or None (see set_route)."""
         return self._route
 
+    def _route_line(self, state, angle=None, n=BEV_N):
+        """The cells of the BEV the planned route's centerline passes through,
+        or None when there is no route.
+
+        Uses this step's grid rotation (``angle``, the same cached value the
+        LiDAR BEV is built with), so the painted line sits on the axes the
+        observation is drawn on (see roads.route_line_mask)."""
+        route = self._route
+        if route is None:
+            return None
+        centerline = route.centerline
+        if centerline is None or len(centerline) < 2:
+            return None
+        try:
+            if angle is None:
+                angle = self._bev_rotation_angle()
+            fwd, left = car_grid_axes(state, angle=angle)
+            return route_line_mask(centerline, np.asarray(state["pos"], float),
+                                   n=n, fwd=fwd, left=left)
+        except Exception:
+            return None
+
     def _route_centerline_grid(self, pos, fwd, left, n=BEV_N,
-                               range_m=LIDAR_MAX_DIST):
+                               range_m=LIDAR_MAX_DIST, connected=True):
         """The route centerline in BEV grid (row, col) units for the car at
         world position ``pos`` with car axes ``fwd`` / ``left`` (see
         car_grid_axes), and the distance from the car to it (metres): pure
         in-memory array math on the route's precomputed centerline. None
-        when there is no route."""
+        when there is no route.
+
+        With ``connected`` the polyline is only the stretch that lies inside the
+        panel and is joined, sample by sample, to the point nearest the car (the
+        same rule as roads.route_line_mask), so the debug window's centerline
+        matches the line painted on the BEV instead of tracing a return leg or a
+        parallel road that only happens to be within LiDAR range.
+        """
         route = self._route
         if route is None:
             return None
@@ -1114,9 +1145,18 @@ class VehicleRig:
         # is the pooling of that grid down to BEV_N (obs.downscale_bev): the
         # highest return in every block, so a thin wall covering only part
         # of a cell still reads as an obstacle
-        bev = bev_to_obs(downscale_bev(lidar_bev(
+        raw_bev = lidar_bev(
             pc, self.vehicle.state, drift, n=BEV_N_RAW, rot=rot,
-            rotation_angle=angle, in_car_frame=True, street_z=self._street_z)))
+            rotation_angle=angle, in_car_frame=True, street_z=self._street_z)
+        bev = bev_to_obs(downscale_bev(raw_bev))
+        # the planned route painted on the BEV: the centerline's cells read the
+        # route level wherever the road is clear, so the policy can see the line
+        # it is meant to follow in the image itself. A cell of the line reading
+        # above the street level - a curb, a wall, another car on the route -
+        # keeps its LiDAR value, so the line never hides an obstacle
+        line = self._route_line(self.vehicle.state, angle)
+        if line is not None:
+            bev = draw_route_line(bev, line)
         self._last_bev = bev
 
         obs = {

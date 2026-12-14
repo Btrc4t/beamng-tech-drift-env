@@ -34,6 +34,7 @@ from beamng_tech_env.core.roads import (
     roads_to_bev,
     roadsensor_polylines,
     roadsensor_to_bev,
+    route_line_mask,
 )
 
 
@@ -1715,3 +1716,71 @@ def test_rig_route_progress_on_route():
     # no route: NaN
     rig.set_route(None)
     assert np.isnan(rig.route_attack_angle())
+
+
+def test_rig_route_line_cells():
+    """The cells the rig stamps the route onto the BEV: one cell wide, following
+    the planned line, and nothing at all when there is no route."""
+    nav = Navigraph(_navigraph_data([((0, 0, 0), (100, 0, 0), 3.5, "A", "J")]))
+    route = _planned_route(nav, (10, 0, 0), (90, 0, 0))
+    from beamng_tech_env.core.rig import VehicleRig
+
+    class FakeVehicle:
+        state = {"pos": [0.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0],
+                 "dir": [1.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0]}
+
+    rig = VehicleRig()
+    rig.vehicle = FakeVehicle()
+    rig.set_route(route)
+    line = rig._route_line(FakeVehicle.state)
+    assert line.shape == (BEV_N, BEV_N) and line.dtype == np.bool_
+    # the route runs straight ahead of the car: one column, the rows the route
+    # reaches inside the BEV range, with no gap in it
+    assert line.any(axis=0).sum() == 1
+    rows = np.flatnonzero(line.any(axis=1))
+    assert rows.size > 1 and np.all(np.diff(rows) == 1)
+    rig.set_route(None)
+    assert rig._route_line(FakeVehicle.state) is None
+
+
+def test_route_line_mask_outside_the_bev_range():
+    # a route that never comes within the BEV range paints nothing
+    far = np.array([[200.0, 0.0, 0.0], [201.0, 0.0, 0.0]])
+    assert not route_line_mask(far, [0.0, 0.0, 0.0]).any()
+    assert not route_line_mask(np.empty((0, 3)), [0.0, 0.0, 0.0]).any()
+
+
+def _hairpin_line():
+    """A route that runs straight ahead, turns around past the BEV range and
+    comes back 6 m to the side: the two stretches sit close on the grid but are
+    joined only outside it."""
+    out = [(x, 0.0, 0.0) for x in range(-30, 61)]
+    back = [(x, 6.0, 0.0) for x in range(60, -21, -1)]
+    return np.array(out + back, float)
+
+
+def test_route_line_marks_only_the_connected_stretch():
+    """The leg the car is driving is painted; the return leg that happens to run
+    beside it within LiDAR range is not, because it is not the line the car is
+    following."""
+    pts = _hairpin_line()
+    mask = route_line_mask(pts, (0.0, 0.0, 0.0))
+    ahead = mask[:, 32]  # the column the car is driving along (y = 0)
+    side = mask[:, 27]   # the return leg, six metres to the side
+    assert ahead.any()
+    assert not side.any()
+    # the rows of the painted stretch are unbroken
+    rows = np.flatnonzero(ahead)
+    assert rows.size > 1 and np.all(np.diff(rows) == 1)
+
+    both = route_line_mask(pts, (0.0, 0.0, 0.0), connected=False)
+    assert both[:, 27].any()
+    assert both.sum() > mask.sum()
+
+
+def test_route_line_anchors_on_the_stretch_the_car_is_on():
+    """The same hairpin seen from the return leg paints that leg, not the one
+    the car has already left."""
+    mask = route_line_mask(_hairpin_line(), (0.0, 6.0, 0.0))
+    assert mask[:, 32].any()  # the leg the car sits on
+    assert not mask[:, 36].any()  # the outbound leg, six metres off it

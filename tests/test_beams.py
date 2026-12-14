@@ -12,11 +12,10 @@ from beamng_tech_env.core.constants import (
     LIDAR_MAX_DIST,
     N_BEAMS,
 )
-from beamng_tech_env.core.obs import correct_lidar_bev, downscale_bev
+from beamng_tech_env.core.obs import correct_lidar_bev, downscale_bev, road_levels
 from beamng_tech_env.wrappers import (
     BEAM_ANGLES,
     BeamsWrapper,
-    _road_levels,
     bev_to_beams,
     obs_to_beams,
 )
@@ -116,10 +115,22 @@ def test_banked_road_is_not_an_obstacle():
     # beams use is the band's median rather than the nominal road level, and
     # the curb has to clear that level by the curb margin
     row, col = _ahead(9.4)
-    curb = int(_road_levels(bev)[0]) + BEV_CURB_LEVEL + 1
+    curb = int(road_levels(bev)[0]) + BEV_CURB_LEVEL + 1
     bev[0, row, col - 1:col + 2] = curb
     assert bev_to_beams(bev)[AHEAD] < 1.0
     assert curb > BEV_CURB_LEVEL   # still a curb, not a wall
+
+
+def test_a_mid_scale_bev_reads_its_own_street_level():
+    """A recording made before the BEV was anchored at the car has the road at
+    mid-scale (128) instead of at 0, so nothing in its band sits below the road
+    cap: the street level is then taken from the band itself, and a curb still
+    shows up as an obstacle instead of the whole frame reading as one."""
+    bev = _bev(128)
+    assert road_levels(bev)[0] == 128
+    assert np.all(bev_to_beams(bev) == 1.0)          # a plain road: nothing raised
+    bev[0, *_ahead(10.0)] = 128 + BEV_CURB_LEVEL
+    assert bev_to_beams(bev)[AHEAD] < 1.0            # the curb 10 m ahead counts
 
 
 def test_batched_input():
@@ -180,23 +191,25 @@ def _road_mask():
 
 
 def test_correct_lidar_bev_fills_road_surface():
-    # road cells that read below the curb level (empty or a street-level
-    # leftover) become the street level
-    bev = _bev(BEV_CURB_LEVEL - 1)
+    # road cells that read below the curb level (a street-level leftover the
+    # point-cloud pass missed) become the street level
+    leftover = BEV_ROAD_LEVEL + BEV_CURB_LEVEL - 1
+    bev = _bev(leftover)
     out = correct_lidar_bev(bev, _road_mask())
     assert (out[0, MID - 10:MID, MID - 7:MID + 7] == BEV_ROAD_LEVEL).all()
     # off-road cells are untouched
-    assert out[0, 0, 0] == BEV_CURB_LEVEL - 1
-    assert out[0, -1, -1] == BEV_CURB_LEVEL - 1
+    assert out[0, 0, 0] == leftover
+    assert out[0, -1, -1] == leftover
 
 
 def test_correct_lidar_bev_keeps_curbs_and_walls():
     # a curb at the curb level survives the road correction, so it still
     # sticks out of the road
-    bev = _bev(BEV_CURB_LEVEL - 1)
-    bev[0, MID - 5, MID] = BEV_CURB_LEVEL
+    leftover = BEV_ROAD_LEVEL + BEV_CURB_LEVEL - 1
+    bev = _bev(leftover)
+    bev[0, MID - 5, MID] = BEV_ROAD_LEVEL + BEV_CURB_LEVEL
     out = correct_lidar_bev(bev, _road_mask())
-    assert out[0, MID - 5, MID] == BEV_CURB_LEVEL
+    assert out[0, MID - 5, MID] == BEV_ROAD_LEVEL + BEV_CURB_LEVEL
     # a tall obstacle too
     bev[0, MID - 5, MID] = 200
     out = correct_lidar_bev(bev, _road_mask())
@@ -204,7 +217,7 @@ def test_correct_lidar_bev_keeps_curbs_and_walls():
 
 
 def test_correct_lidar_bev_no_road_mask():
-    bev = _bev(BEV_CURB_LEVEL - 1)
+    bev = _bev(BEV_ROAD_LEVEL + BEV_CURB_LEVEL - 1)
     assert np.array_equal(correct_lidar_bev(bev, None), bev)
 
 
@@ -213,12 +226,12 @@ def test_beams_on_corrected_lidar():
     # a curb on the road stops the forward beam uncorrected...
     bev = _bev()
     row, col = _ahead(9.4)
-    bev[0, row, col - 1:col + 2] = BEV_CURB_LEVEL
+    bev[0, row, col - 1:col + 2] = BEV_ROAD_LEVEL + BEV_CURB_LEVEL
     assert bev_to_beams(bev)[AHEAD] < 1.0
     # ...and it survives the correction, so it still stops it
     assert bev_to_beams(correct_lidar_bev(bev, road))[AHEAD] < 1.0
     # street-level returns on the road are cleared by the correction: full range
-    bev = _bev(BEV_CURB_LEVEL - 1)
+    bev = _bev(BEV_ROAD_LEVEL + BEV_CURB_LEVEL - 1)
     assert np.all(bev_to_beams(correct_lidar_bev(bev, road)) == 1.0)
 
 

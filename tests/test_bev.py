@@ -1,10 +1,11 @@
 """Pure-math tests for the LiDAR bird's-eye view (``lidar_bev``).
 
 These tests do not launch BeamNG.drive; they feed a synthetic point cloud to
-``lidar_bev`` and check the height filtering: the height range starts at the
-street level (0) and runs BEV_Z_RANGE metres up, so the road surface reads the
-street level and a curb, a wall or a ceiling above the range are handled as the
-correction expects.
+``lidar_bev`` and check the height filtering: the height axis is centred on the
+street level and reaches BEV_Z_RANGE metres above and below it, so the road
+surface reads the middle of the scale, a curb, a wall or a ceiling above it are
+handled as the correction expects, and the route centerline is painted on the
+grid (obs.draw_route_line) wherever the road is clear.
 """
 import numpy as np
 import pytest
@@ -12,10 +13,12 @@ import pytest
 from beamng_tech_env.core.constants import (
     BEV_CURB_HEIGHT,
     BEV_CURB_LEVEL,
+    BEV_LEVELS,
     BEV_MAX_HEIGHT,
     BEV_N,
     BEV_N_RAW,
     BEV_ROAD_LEVEL,
+    BEV_ROUTE_LEVEL,
     BEV_Z_RANGE,
     CAR_LEN,
     CAR_MASK_LAG_MAX,
@@ -30,7 +33,10 @@ from beamng_tech_env.core.obs import (
     bev_to_obs,
     car_body_box,
     downscale_bev,
+    draw_route_line,
     lidar_bev,
+    reanchor_bev,
+    road_levels,
 )
 
 N = BEV_N
@@ -83,23 +89,25 @@ def test_ceiling_above_the_range_does_not_override_road():
 
 
 def test_height_is_measured_from_the_street_level():
-    # the zero of the range is the street level, not the car: the car sits ~0.5 m
-    # above the road, so a point below the car is still a positive height when it
-    # is above the street level
+    # the middle of the range is the street level, not the car: the car sits
+    # ~0.5 m above the road, so a point below the car is still above the street
     obs = bev_to_obs(downscale_bev(lidar_bev(np.array([[10.0, 0.0, -0.3]], np.float32),
                                            STATE, DRIFT, street_z=-0.5)))[0]
     r, c = obs_rc(10.0, 0.0)
-    assert obs[r, c] == round(0.2 * 255 / BEV_Z_RANGE)   # a 20 cm curb
-    # everything at or below the street level reads the street level
-    assert render([[10.0, 0.0, -1.0]])[obs_rc(10.0, 0.0)] == BEV_ROAD_LEVEL
+    # a 20 cm curb: the street level plus 20 cm at ~2.4 cm per step
+    assert obs[r, c] == BEV_ROAD_LEVEL + round(0.2 * BEV_LEVELS / (2 * BEV_Z_RANGE))
+    # a return 1 m below the street reads below it: the scale has room for it
+    assert render([[10.0, 0.0, -1.0]])[obs_rc(10.0, 0.0)] < BEV_ROAD_LEVEL
+    # a return far below the range bottoms out at the street level and below
+    assert render([[10.0, 0.0, -BEV_Z_RANGE - 1.0]])[obs_rc(10.0, 0.0)] == 0
 
 
 def test_curb_sticks_out_of_the_street():
-    # with a 3 m range one uint8 step is ~1.2 cm, so a curb stands a handful of
-    # steps above the empty road instead of being clipped to it
+    # the height axis spans 2 * BEV_Z_RANGE metres over 255 steps, so a curb
+    # stands a handful of steps above the street rather than being clipped to it
     obs = render([[10.0, 0.0, BEV_CURB_HEIGHT]])
     r, c = obs_rc(10.0, 0.0)
-    assert obs[r, c] >= BEV_CURB_LEVEL > BEV_ROAD_LEVEL
+    assert obs[r, c] >= BEV_ROAD_LEVEL + BEV_CURB_LEVEL > BEV_ROAD_LEVEL
 
 
 def test_low_obstacle_is_kept():
@@ -643,3 +651,79 @@ def test_downscale_batches_and_leaves_an_obs_sized_grid_alone():
 def test_downscale_rejects_a_grid_that_does_not_divide():
     with pytest.raises(ValueError):
         downscale_bev(np.zeros((BEV_N + 1, BEV_N + 1)))
+
+
+# -- draw_route_line (the route centerline painted on the BEV) -----------
+
+
+def _line(row_from=20, row_to=40, col=32):
+    """A one-cell-wide line running down the grid, as route_line_mask returns."""
+    line = np.zeros((BEV_N, BEV_N), bool)
+    line[row_from:row_to, col] = True
+    return line
+
+
+def test_the_route_line_is_painted_on_clear_road():
+    out = draw_route_line(np.full((1, BEV_N, BEV_N), BEV_ROAD_LEVEL, np.uint8), _line())
+    assert out.shape == (1, BEV_N, BEV_N)
+    assert (out[0, 20:40, 32] == BEV_ROUTE_LEVEL).all()
+    assert out[0, 20, 31] == BEV_ROAD_LEVEL   # off the line, untouched
+
+
+def test_the_route_line_keeps_a_cell_above_the_street_level():
+    # something standing on the route (a curb, a wall, another car) wins over
+    # the painted line: only a cell at or below the street level is stamped
+    bev = np.full((1, BEV_N, BEV_N), BEV_ROAD_LEVEL, np.uint8)
+    bev[0, 30, 32] = BEV_ROAD_LEVEL + BEV_CURB_LEVEL
+    out = draw_route_line(bev, _line())
+    assert out[0, 30, 32] == BEV_ROAD_LEVEL + BEV_CURB_LEVEL
+    assert out[0, 29, 32] == BEV_ROUTE_LEVEL
+
+
+def test_the_route_line_covers_a_cell_below_the_street_level():
+    # ground under the road reads below the level, so the line still shows there
+    bev = np.full((1, BEV_N, BEV_N), 60, np.uint8)
+    out = draw_route_line(bev, _line())
+    assert out[0, 30, 32] == BEV_ROUTE_LEVEL
+    assert out[0, 30, 31] == 60
+
+
+def test_the_route_line_is_never_read_as_an_obstacle():
+    from beamng_tech_env.core.obs import obstacle_cells
+    from beamng_tech_env.wrappers import bev_to_beams
+
+    bev = draw_route_line(np.full((1, BEV_N, BEV_N), BEV_ROAD_LEVEL, np.uint8), _line())
+    assert not obstacle_cells(bev, BEV_N).any()
+    assert np.all(bev_to_beams(bev) == 1.0)
+    # the street level the beams use is still the road, not the painted line
+    assert road_levels(bev)[0] == BEV_ROAD_LEVEL
+
+
+def test_reanchor_puts_a_legacy_bev_on_the_current_scale():
+    """Recordings made before the height axis was centred on the street put the
+    road at 0 with the whole range above it; re-anchoring halves the readings and
+    adds the street level, so a curb stays a curb. A grid already on the current
+    scale is returned untouched."""
+    legacy = np.full((1, BEV_N, BEV_N), 0, np.uint8)
+    legacy[0, 20, 32] = 13                       # a 15 cm curb on the old scale
+    out = reanchor_bev(legacy)
+    assert out[0, 0, 0] == BEV_ROAD_LEVEL
+    assert out[0, 20, 32] == BEV_ROAD_LEVEL + BEV_CURB_LEVEL
+
+    current = np.full((1, BEV_N, BEV_N), BEV_ROAD_LEVEL, np.uint8)
+    current[0, 20, 32] = 200
+    assert np.array_equal(reanchor_bev(current), current)
+    # batched, and a frame that is all below the street still re-anchors once
+    batch = np.stack([legacy, current])
+    assert reanchor_bev(batch).shape == batch.shape
+    assert reanchor_bev(batch)[1, 0, 0, 0] == BEV_ROAD_LEVEL
+
+
+def test_the_route_line_batches_with_the_beams():
+    bev = np.stack([np.full((1, BEV_N, BEV_N), BEV_ROAD_LEVEL, np.uint8)] * 3)
+    out = draw_route_line(bev, _line())
+    assert out.shape == (3, 1, BEV_N, BEV_N)
+    assert (out[:, 0, 20:40, 32] == BEV_ROUTE_LEVEL).all()
+    # a per-frame mask works as well as a shared one
+    out = draw_route_line(bev, np.stack([_line()] * 3))
+    assert (out[:, 0, 20:40, 32] == BEV_ROUTE_LEVEL).all()

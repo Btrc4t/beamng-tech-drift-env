@@ -326,21 +326,28 @@ CAR_Z_LO, CAR_Z_HI = 1.0, 1.8  # (m) body-height band: returns here are dropped
 # behind the car.
 CAR_MASK_LAG_S = 0.05  # (s)
 CAR_MASK_LAG_MAX = 2.5  # (m) cap on the extra rear reach of the body box
-# the BEV's height axis: 0 is the local street level (the road surface under
-# the car), the range runs BEV_Z_RANGE metres up from it and maps linearly onto
-# the uint8 observation, so one step is BEV_Z_RANGE / 255 = ~1.2 cm. The street
-# level itself reads 0 (the road surface is dropped from the point cloud), so
-# everything that stands above it - a curb, a wall base, another car - is a
-# positive reading.
-BEV_Z_RANGE = 3.0  # (m) the vertical span of the BEV, measured from the street
+# the BEV's height axis is centred on the local street level (the road surface
+# under the car): the street sits in the middle of the uint8 scale, so a reading
+# above it is something standing over the road (a curb, a wall base, another
+# car) and a reading below it is something under it - the scale has room for
+# both. The axis reaches BEV_Z_RANGE metres either side of the street and maps
+# linearly onto the 0..255 observation, so one step is ~2.4 cm. The road surface
+# itself is dropped from the point cloud, so an empty road cell reads the street
+# level and everything standing on it reads higher.
+BEV_Z_RANGE = 3.0  # (m) how far the height axis reaches above and below the street
+BEV_LEVELS = 255  # the uint8 span of the observation
 BEV_MAX_HEIGHT = BEV_Z_RANGE  # (m) drop LiDAR returns above the top of the range
-BEV_ROAD_LEVEL = 0  # uint8: the street level, the value of a road cell
+BEV_ROAD_LEVEL = (BEV_LEVELS + 1) // 2  # uint8: 128, the street level, a road cell
+# the route centerline painted on the BEV (see obs.draw_route_line): the bottom
+# of the scale, one value below any reading the street can ever produce, so the
+# line stays readable as the route wherever the road is clear
+BEV_ROUTE_LEVEL = 0  # uint8
 # a return this far above the street level is a real obstacle rather than a
 # road-surface leftover: a curb (10-20 cm), a wall's base, a tree branch. The
 # road correction flattens road cells below it and keeps everything at or above
 # it, so curbs still stick out of the road.
 BEV_CURB_HEIGHT = 0.15  # (m)
-BEV_CURB_LEVEL = round(BEV_CURB_HEIGHT * 255 / BEV_Z_RANGE)  # uint8
+BEV_CURB_LEVEL = round(BEV_CURB_HEIGHT * BEV_LEVELS / (2 * BEV_Z_RANGE))  # counts above the street
 # the BEV grid is aligned with the travel direction only above this speed
 # and while the car moves forward: below it (or in reverse) the travel
 # direction is unreliable (a crawl, a stop), so the rotation angle is forced

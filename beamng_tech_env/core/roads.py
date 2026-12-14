@@ -245,6 +245,85 @@ def _rasterize_centerline(mids, hws, pos, n, range_m, fwd, left):
     return ok.astype(float)
 
 
+def _connected_line_run(pts, pos, inside):
+    """The stretch of the polyline, in polyline order, that lies inside the grid
+    and is joined to the sample nearest ``pos``.
+
+    ``pts`` is the dense centerline and ``inside`` marks the samples falling
+    within the BEV window. A route that comes back into range further along - a
+    hairpin, a parallel road, an overpass - is separated from the anchor by
+    samples outside the window, so those samples are cut off here rather than
+    painting cells the car is not driving along.
+    """
+    dist = np.linalg.norm(pts - pos, axis=1)
+    anchor = int(np.argmin(np.where(inside, dist, np.inf)))
+    run = np.zeros(len(pts), bool)
+    run[anchor] = True
+    for step in (1, -1):
+        i = anchor + step
+        while 0 <= i < len(pts) and inside[i]:
+            run[i] = True
+            i += step
+    return run
+
+
+def route_line_mask(pts, pos, n=BEV_N, range_m=LIDAR_MAX_DIST, fwd=None,
+                    left=None, connected=True):
+    """The BEV cells a route centerline passes through, as a boolean (n, n) grid.
+
+    ``pts`` is the route's dense (N, 3) world centerline. Each sample lands in
+    the cell that contains it, so the line is one cell wide and follows the
+    route's own geometry; the dense sampling (a point every metre, see
+    :attr:`Route.centerline`) is finer than the cell size, so consecutive cells
+    touch and the drawn line has no gaps. All False when there is no route or
+    none of it is within ``range_m`` of ``pos``.
+
+    With ``connected`` (the default) only the stretch the car is on is marked:
+    the samples inside the window that are joined, sample by sample, to the
+    sample nearest ``pos``. Parts of the route that happen to sit beside the car
+    but are not the line being driven - the return leg of a hairpin, a road
+    running parallel a few cells away - stay unpainted, so the BEV never shows a
+    second line the beams cannot reach. ``connected=False`` marks every centerline
+    sample inside the window instead.
+
+    Same grid convention as :meth:`Navigraph.to_bev` (row 0 = forward, col 0 =
+    the car's left), so the line lands on the axes the LiDAR BEV is built on.
+    """
+    pts = np.asarray(pts, float)
+    pos = np.asarray(pos, float)
+    if pts.shape[0] == 0:
+        return np.zeros((n, n), bool)
+    fwd = _WORLD_FWD if fwd is None else np.asarray(fwd, float)
+    left = _WORLD_LEFT if left is None else np.asarray(left, float)
+    cell = 2.0 * range_m / n
+    d = pts - pos
+    row = (range_m - d @ fwd) / cell
+    col = (range_m - d @ left) / cell
+    inside = (row >= 0) & (row < n) & (col >= 0) & (col < n)
+    if not inside.any():
+        return np.zeros((n, n), bool)
+    if connected:
+        inside = _connected_line_run(pts, pos, inside)
+    mask = np.zeros((n, n), bool)
+    mask[row[inside].astype(np.int64), col[inside].astype(np.int64)] = True
+    return mask
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 def roads_to_bev(roads, pos, n=BEV_N, range_m=LIDAR_MAX_DIST,
                  fwd=None, left=None):
     """Rasterize the nearby roads onto an (n, n) grid centered on the car.
