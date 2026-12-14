@@ -20,6 +20,7 @@ from beamng_tech_env.core.constants import (
     gear_to_action,
 )
 from beamng_tech_env.debug import (
+    _CENTERLINE_COLOR,
     _TRACE_SPECS,
     PANEL_MIN_W,
     TRACE_LEN,
@@ -346,6 +347,27 @@ def test_render_frame_road_outlines():
     # and nothing is drawn outside the BEV panel
     assert not (np.abs(frame[:, L.panel_x0:].astype(int) - target)
                 .max(axis=2) <= 60).any()
+
+
+def test_centerline_stays_inside_the_bev_panel():
+    """A road whose centerline runs past the LiDAR range is clipped to the BEV
+    panel: it must not be stroked across the telemetry panel next to it."""
+    L = make_layout(960)
+    bev = np.full((1, BEV_N, BEV_N), 128, np.uint8)
+    # a horizontal line at grid row 32 that runs far off the right of the grid
+    poly = np.array([[32.0, 8.0], [32.0, 400.0]])
+    frame = _render_frame(cv2, _payload(bev=bev, centerline=poly),
+                          make_traces(), L)
+    target = np.array(_CENTERLINE_COLOR)
+    # the strip between the two panels is empty background: an unclipped
+    # centerline would be stroked straight through it into the telemetry panel
+    gap = frame[:, L.bev_px:L.panel_x0]
+    assert not (np.abs(gap.astype(int) - target).max(axis=2) <= 60).any()
+    # inside the panel the line is still there
+    scale = L.bev_px / BEV_N
+    band = frame[int(32 * scale) - 2:int(32 * scale) + 3,
+                 int(8 * scale):L.bev_px]
+    assert (np.abs(band.astype(int) - target).max(axis=2) <= 60).sum() > 20
 
 
 def test_payload_from_outlines():

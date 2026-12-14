@@ -162,12 +162,17 @@ def _draw_bev(cv2, frame, grid, dists, L, x0, outlines=None, centerline=None,
         grid = grid[0]
     if grid.dtype != np.uint8:
         grid = (np.clip(grid, 0.0, 1.0) * 255.0).astype(np.uint8)
-    img = cv2.resize(grid, (L.bev_px, L.bev_px), interpolation=cv2.INTER_NEAREST)
-    frame[:L.bev_px, x0:x0 + L.bev_px] = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    # the overlays are stroked onto the panel image rather than the window
+    # frame: a route or road that runs past the LiDAR range has grid points
+    # outside the panel, and drawing them straight onto the frame would paint
+    # over the telemetry panel next to it
+    img = cv2.cvtColor(cv2.resize(grid, (L.bev_px, L.bev_px),
+                                  interpolation=cv2.INTER_NEAREST),
+                       cv2.COLOR_GRAY2BGR)
     scale = L.bev_px / BEV_N
     if outlines:
         # grid (row, col) units -> panel pixels (row 0 = top = forward,
-        # col 0 = left = the panel's x0)
+        # col 0 = left = the panel's left edge)
         for item in outlines:
             poly, active = (item if isinstance(item, (tuple, list))
                             else (item, True))
@@ -175,36 +180,37 @@ def _draw_bev(cv2, frame, grid, dists, L, x0, outlines=None, centerline=None,
             pts = np.asarray(poly, float)
             if pts.shape[0] < 2:
                 continue
-            xy = np.stack([x0 + pts[:, 1] * scale, pts[:, 0] * scale], axis=1)
-            cv2.polylines(frame, [xy.astype(np.int32).reshape(-1, 1, 2)], False,
+            xy = np.stack([pts[:, 1] * scale, pts[:, 0] * scale], axis=1)
+            cv2.polylines(img, [xy.astype(np.int32).reshape(-1, 1, 2)], False,
                           color, 1, cv2.LINE_AA)
     if centerline is not None:
         pts = np.asarray(centerline, float)
         if pts.shape[0] >= 2:
-            xy = np.stack([x0 + pts[:, 1] * scale, pts[:, 0] * scale], axis=1)
-            cv2.polylines(frame, [xy.astype(np.int32).reshape(-1, 1, 2)], False,
+            xy = np.stack([pts[:, 1] * scale, pts[:, 0] * scale], axis=1)
+            cv2.polylines(img, [xy.astype(np.int32).reshape(-1, 1, 2)], False,
                           _CENTERLINE_COLOR, 2, cv2.LINE_AA)
     if waypoints is not None:
         pts = np.asarray(waypoints["points"], float)
         if pts.shape[0]:
             state = np.asarray(waypoints["state"], int)
-            xy = np.stack([x0 + pts[:, 1] * scale, pts[:, 0] * scale], axis=1)
+            xy = np.stack([pts[:, 1] * scale, pts[:, 0] * scale], axis=1)
             for (x, y), st in zip(xy, state):
                 color = (_GATE_PASSED_COLOR if st > 0
                          else _GATE_REVERSED_COLOR if st < 0
                          else _WAYPOINT_COLOR)
                 # the arrow points in the car's pointing direction (up in
                 # the BEV: row 0 = forward = the car's -y local axis)
-                cv2.arrowedLine(frame, (int(x), int(y)),
+                cv2.arrowedLine(img, (int(x), int(y)),
                                 (int(x), int(y - 10.0)),
                                 color, 1, cv2.LINE_AA, tipLength=0.6)
-    cx, cy = x0 + L.center[0], L.center[1]
+    cx, cy = L.center[0], L.center[1]
     for ux, uy, dist in zip(L.beam_ux, L.beam_uy, dists):
         ex, ey = int(cx + ux * dist), int(cy + uy * dist)
         t = min(1.0, max(0.0, dist / LIDAR_MAX_DIST))
         color = (0, int(255 * t), int(255 * (1.0 - t)))
-        cv2.line(frame, (cx, cy), (ex, ey), color, 1)
-        cv2.circle(frame, (ex, ey), 2, color, -1)
+        cv2.line(img, (cx, cy), (ex, ey), color, 1)
+        cv2.circle(img, (ex, ey), 2, color, -1)
+    frame[:L.bev_px, x0:x0 + L.bev_px] = img
 
 
 def _label(cv2, frame, text, x0, L):

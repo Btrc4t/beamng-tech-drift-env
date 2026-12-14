@@ -715,8 +715,20 @@ class VehicleRig:
         cell = 2.0 * range_m / n
         row = (range_m - d @ fwd) / cell
         col = (range_m - d @ left) / cell
-        return np.stack([row, col], axis=1), \
-            float(np.linalg.norm(d, axis=1).min())
+        pts = np.stack([row, col], axis=1)
+        if connected:
+            inside = (row >= 0) & (row < n) & (col >= 0) & (col < n)
+            if inside.any():
+                dist = np.linalg.norm(d, axis=1)
+                anchor = int(np.argmin(np.where(inside, dist, np.inf)))
+                lo = anchor
+                while lo > 0 and inside[lo - 1]:
+                    lo -= 1
+                hi = anchor
+                while hi + 1 < len(pts) and inside[hi + 1]:
+                    hi += 1
+                pts = pts[lo:hi + 1]
+        return (pts, route.centerline_distance(pos))
 
     def route_waypoints(self, n=BEV_N, range_m=LIDAR_MAX_DIST):
         """The route waypoints (gates) in BEV grid (row, col) units for the

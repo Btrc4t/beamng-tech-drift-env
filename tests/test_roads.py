@@ -1553,6 +1553,9 @@ def test_rig_route_centerline_and_waypoints():
     # / beamng needed); the car at (55, 0, 0) sits on the line
     centerline, dist = rig.road_centerline()
     assert centerline.shape[1] == 2
+    # only the stretch inside the panel is handed to the debug window, so the
+    # overlay never runs off the BEV into the telemetry panel
+    assert centerline.min() >= -1.0 and centerline.max() <= BEV_N + 1.0
     assert dist == pytest.approx(0.0, abs=0.05)
     assert rig.road_centerline_dist() == pytest.approx(0.0, abs=0.05)
     # the route waypoints (gates) in BEV grid units for the debug window:
