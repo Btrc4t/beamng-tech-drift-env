@@ -61,8 +61,10 @@ axis sets the direction and the difference between the two sets how far, so the
 wheel lands at `(max - min)` times the car's wheel lock towards the winning side
 and an equal pair leaves it centred; the whole range from full left to full right
 is reachable in one step. There is no separate throttle pedal: the gear value
-that selects a gear is also how much the car accelerates, so a gear can never be
-engaged with the throttle shut. Only the pedal that wins is applied. The
+that selects a gear also carries the throttle, with its engaged band from
+`GEAR_ENGAGE` (0.2) up to 1.0 stretched over the whole 0-1 pedal range, so a
+gear can be held with the throttle shut at the bottom of that band. Only the
+pedal that wins is applied. The
 observation is a `Dict` with one key per sensor
 channel: `rpm`, `imu_acc`, `imu_angvel`, `drift_angle`, `airspeed`, `is_shifting`,
 `gear`, `ffb` (force feedback), `steering` (the wheel position, normalised by that

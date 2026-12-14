@@ -64,9 +64,10 @@ def make_action_space():
     wheel centred. The gears are one [0, 1] value per allowed gear (reverse,
     1st-4th); the gear with the max value is selected, and all zeros means
     neutral (see constants.action_to_gear). That same gear value is the throttle
-    when it reaches GEAR_ENGAGE; below it the gear is still requested but its
-    throttle is shut. There is no separate throttle pedal (see
-    constants.pedals_from_action). The brake and the parking brake are their own
+    once it reaches GEAR_ENGAGE, with the band [GEAR_ENGAGE, 1.0] spanning the
+    whole throttle range (see constants.gear_value_to_throttle); below it the gear
+    is still requested but its throttle is shut. There is no separate throttle
+    pedal (see constants.pedals_from_action). The brake and the parking brake are their own
     pedals, and the env applies only the pedal that wins: the gear's throttle only
     gets through if it beats the brake, and the parking brake only if the throttle
     does not overpower it. Shared by the live env and the remote client

@@ -501,11 +501,14 @@ MAX_GEAR = 6
 # The gears the action can select: reverse and 1st-4th (neutral, 5th and 6th
 # are removed from the action space).
 ALLOWED_GEARS = [-1, 1, 2, 3, 4]
-# A gear value at or above this carries throttle. Below it the gear request can
-# still keep the gearbox engaged, but its throttle is shut, leaving room for the
-# parking brake. A requested gear needs a tiny non-zero value so it can be told
-# apart from neutral.
-GEAR_ENGAGE = 0.3
+# A gear value at or above this is in the engaged band, which carries throttle:
+# [GEAR_ENGAGE, 1.0] is the whole throttle range, stretched linearly onto
+# 0.0..1.0 (see gear_value_to_throttle), so a gear can be held with the throttle
+# shut at GEAR_ENGAGE itself and reach full throttle at 1.0. Below it the gear
+# request can still keep the gearbox engaged, but its throttle is shut, leaving
+# room for the parking brake. A requested gear needs a tiny non-zero value so it
+# can be told apart from neutral.
+GEAR_ENGAGE = 0.2
 GEAR_MIN = 1e-3  # smallest gear request that is still a requested gear
 # Airspeed-based gear masking (see gear_mask): the agent can't select a gear
 # that is physically invalid at the current airspeed. Reverse is masked above
@@ -524,8 +527,8 @@ def action_to_gear(gear_actions):
     absolute gear.
 
     The gear with the max value is selected if it is above GEAR_MIN; all zeros
-    means neutral (gear 0). A gear at or above GEAR_ENGAGE carries throttle, but
-    a lower unique gear request still selects that gear with the throttle shut.
+    means neutral (gear 0). A gear in the engaged band carries throttle, but a
+    lower unique gear request still selects that gear with the throttle shut.
 
     An exact tie selects nothing (neutral): SB3 clips continuous actions to the
     action bounds, so a saturated policy ties several gears at 1.0 and argmax's
@@ -541,19 +544,45 @@ def action_to_gear(gear_actions):
     return ALLOWED_GEARS[int(selected[0])]
 
 
+def gear_value_to_throttle(gear_value):
+    """The throttle a gear channel value carries.
+
+    The engaged band [GEAR_ENGAGE, 1.0] is stretched onto the whole throttle
+    range: GEAR_ENGAGE means no throttle, 1.0 means full throttle, and anything
+    between is proportional. Below GEAR_ENGAGE the gear is still requested but
+    its throttle is shut.
+    """
+    value = float(np.clip(gear_value, 0.0, 1.0))
+    if value < GEAR_ENGAGE:
+        return 0.0
+    throttle = (value - GEAR_ENGAGE) / (1.0 - GEAR_ENGAGE)
+    # the bottom of the band is no throttle; float32 actions land a hair above
+    # it, and that hair is not a pedal request
+    return 0.0 if throttle < GEAR_MIN else throttle
+
+
+def throttle_to_gear_value(throttle):
+    """The inverse of gear_value_to_throttle: put a throttle request 0..1 into
+    the gear channel's engaged band, so no throttle lands on GEAR_ENGAGE and
+    full throttle lands on 1.0.
+    """
+    return GEAR_ENGAGE + float(np.clip(throttle, 0.0, 1.0)) * (1.0 - GEAR_ENGAGE)
+
+
 def gear_to_action(gear, throttle=1.0):
     """Map an absolute gear to the action's gear vector (one [0, 1] value per
     allowed gear). The closest allowed gear carries the throttle (see
     pedals_from_action), the rest 0.0; neutral (gear 0) is all zeros. Encodes a
     selected or recorded gear (human mode, offline data) into the action space.
 
-    A gear requested with no throttle is kept just above zero, so the gear stays
-    selected even when its throttle is below GEAR_ENGAGE.
+    The throttle lands on the engaged band, so a gear requested with no throttle
+    sits at GEAR_ENGAGE: the gear is still selected, and its throttle decodes to
+    none.
     """
     vec = np.zeros(len(ALLOWED_GEARS), dtype=np.float32)
     if gear != 0:
         idx = min(range(len(ALLOWED_GEARS)), key=lambda i: abs(ALLOWED_GEARS[i] - gear))
-        vec[idx] = min(1.0, max(GEAR_MIN, float(throttle)))
+        vec[idx] = throttle_to_gear_value(throttle)
     return vec
 
 
@@ -562,19 +591,19 @@ def pedals_from_action(action):
 
     The action is [steering axes, brake, parking brake, one value per allowed
     gear]: there is no throttle pedal. The gear channel is the throttle request:
-    the selected gear's value accelerates the car only when it reaches
-    GEAR_ENGAGE. Below that threshold the gear can still be requested, but its
-    throttle is shut. The parking brake competes with that throttle: it is
-    released when the throttle is at least as strong, and otherwise it stays on
-    and keeps the throttle shut. The brake pedal still shuts the throttle when it
-    is at least as strong as it.
+    its engaged band [GEAR_ENGAGE, 1.0] spans the whole throttle range (see
+    gear_value_to_throttle), so the throttle is shut below GEAR_ENGAGE and
+    reaches 1.0 only at a fully pushed gear. The parking brake competes with that
+    throttle: it is released when the throttle is at least as strong, and
+    otherwise it stays on and keeps the throttle shut. The brake pedal still shuts
+    the throttle when it is at least as strong as it.
     """
     a = np.asarray(action, float)
     brake = float(np.clip(a[STEERING_AXES], 0.0, 1.0))
     parkingbrake = float(np.clip(a[STEERING_AXES + 1], 0.0, 1.0))
     gear_actions = np.clip(a[STEERING_AXES + 2:], 0.0, 1.0)
     best = float(gear_actions.max())
-    throttle = best if best >= GEAR_ENGAGE else 0.0
+    throttle = gear_value_to_throttle(best)
 
     if parkingbrake > throttle:
         throttle = 0.0

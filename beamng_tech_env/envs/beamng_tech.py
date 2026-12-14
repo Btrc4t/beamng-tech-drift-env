@@ -884,10 +884,10 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         wheel_deg = steering_position_from_action(action[:STEERING_AXES], lock)
         steering = wheel_deg / lock
         # There is no throttle pedal: the gear channel carries the throttle
-        # request (see constants.pedals_from_action). A gear at or above
-        # GEAR_ENGAGE accelerates by its value; a lower gear request stays
-        # engaged but has its throttle shut, and the parking brake can take over
-        # when it is stronger than the throttle.
+        # request (see constants.pedals_from_action). Its engaged band
+        # [GEAR_ENGAGE, 1.0] spans the whole throttle range; a lower gear request
+        # stays engaged but has its throttle shut, and the parking brake can take
+        # over when it is stronger than the throttle.
         throttle, brake, parkingbrake = pedals_from_action(action)
         # Absolute gear: the gear vector is one [0, 1] value per allowed gear
         # (reverse and 1st-4th); the max picks the gear, no gear above GEAR_MIN
