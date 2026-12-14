@@ -67,9 +67,15 @@ observation is a `Dict` with one key per sensor
 channel: `rpm`, `imu_acc`, `imu_angvel`, `drift_angle`, `airspeed`, `is_shifting`,
 `gear`, `ffb` (force feedback), `steering` (the wheel position, normalised by that
 car's wheel lock), and `bev` (the LiDAR bird's-eye view: a 64x64 `uint8`
-height map whose zero is the street level under the car and whose top is 3 m
-above it, mapped linearly onto 0-255 (one step being ~1.2 cm, so a curb stands
-a few steps out of the road).
+height map centred on the street level under the car - 128 is the road surface,
+255 is 3 m above it and 0 is 3 m below, mapped linearly onto 0-255 (one step
+being ~2.4 cm, so a curb stands a few steps out of the road). The planned route's
+centerline is painted on that grid at 0 wherever the road is clear: a cell of
+the line that reads above the street level - a curb, a wall, another car - keeps
+its LiDAR value, so the line never hides an obstacle). Only the stretch of the
+route the car is on is painted: another part of the same route that comes back
+into LiDAR range (a hairpin, a road the route returns onto) is not the line
+being driven and stays unpainted.
 
 A second env id, `beamng_tech_env/BeamNGReplay-v0.39`, replays a recorded
 `.rpl` file through the same observation pipeline (again for data collection).
