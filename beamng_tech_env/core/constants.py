@@ -197,6 +197,18 @@ ROUTE_STITCH_MAX = 2.0  # (m of polyline segment)
 # measured against the wrong stretch of it (see Route.progress_on_route's
 # near_s)
 ROUTE_PROGRESS_TRACK_WINDOW = 50.0  # (m of arc)
+# a route that runs back over ground it already drove puts two stretches at the
+# same place, and the perpendicular from the car meets both at the same distance:
+# the one it is on is the stretch its direction of travel runs along (see
+# Route.progress_on_route's travel). Below this speed (m/s, about 1 kph) the car
+# has no direction worth judging by, so the check is skipped
+ROUTE_PROGRESS_TRAVEL_MIN_SPEED = 0.3  # (m/s)
+# a car standing where a route runs back over ground it already drove has the
+# perpendicular to the route meet two stretches at the same distance. Feet within
+# this many metres of the nearest one are the same place, and the stretch the car
+# is on is then the one nearest its previous progress (and, when those tie, the
+# one its direction of travel runs along) - see Route.progress_on_route
+ROUTE_PROGRESS_TIE_DIST = 1.0  # (m)
 # the most legs a regenerated route may be joined from: past it the recording is
 # rejected rather than given a route the driving does not follow. Drift
 # recordings wander enough that the game's plans need a fair number of legs

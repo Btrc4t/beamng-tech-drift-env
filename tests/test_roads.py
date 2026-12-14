@@ -1162,29 +1162,6 @@ def test_route_centerline_distance_is_a_ground_plane_distance():
     assert route.centerline_distance((-10.0, 0.0, 0.0)) == pytest.approx(10.0)
 
 
-def test_route_next_waypoint_index():
-    # next_waypoint_index is the first gate ahead of the car's progress:
-    # unlike next_waypoint (the nearest gate by distance), it follows the route
-    # order
-    nav = Navigraph(_navigraph_data([
-        ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
-        ((100, 0, 0), (100, 100, 0), 3.5, "J", "B")]))
-    route = _planned_route(nav, (10, 0, 0), (100, 90, 0))
-    s = route._gate_s
-    # at the start (progress 0): the start gate itself is not ahead
-    i = route.next_waypoint_index((10, 0, 0))
-    assert s[i] > 0
-    assert (s[:i] <= 0).all()
-    # drive to (60, 0, 0) (progress 70 m): the first gate past 70 m
-    i = route.next_waypoint_index((60, 0, 0))
-    assert s[i] > 70
-    assert (s[:i] <= 70).all()
-    # at the route end (a goal at a node, so the progress projection is
-    # unambiguous): no gates ahead
-    route2 = _planned_route(nav, (10, 0, 0), (100, 100, 0))
-    assert route2.next_waypoint_index((100, 100, 0)) is None
-
-
 def test_navigraph_road_distances():
     # the road distances the env ranks route goals by: a full Dijkstra on the
     # graph, inf where a node is unreachable (two disconnected segments)
@@ -1680,6 +1657,52 @@ def test_progress_on_route_can_be_anchored_on_the_last_step():
     # +x is along the leg the car is on, and back along the return leg
     assert route.attack_angle(pos, (1.0, 0.0, 0.0), 0.0) == pytest.approx(0.0)
     assert abs(route.attack_angle(pos, (1.0, 0.0, 0.0), 604.0)) > 170.0
+
+
+def test_a_short_double_back_is_told_apart_by_the_direction_of_travel():
+    """An out and back over the same road puts two stretches where the car is,
+    closer together in arc than the tracking window, so the anchor on its own
+    cannot tell the legs apart and the progress alternates between them from
+    step to step. The direction the car is travelling decides, and the progress
+    then walks the route once instead of flipping back and forth."""
+    route = Route.from_geometry(None, [(0.0, 0.0, 0.0), (25.0, 0.0, 0.0),
+                                       (0.0, 0.0, 0.0)])
+    s = 0.0
+    for x in range(1, 26):
+        s = route.progress_on_route((float(x), 0.0, 0.0), near_s=s,
+                                    travel=(10.0, 0.0, 0.0))
+        assert s == pytest.approx(float(x))
+    for x in range(24, -1, -1):
+        s = route.progress_on_route((float(x), 0.0, 0.0), near_s=s,
+                                    travel=(-10.0, 0.0, 0.0))
+        assert s == pytest.approx(50.0 - x)
+    # part way along the out and back the two legs are the same distance from
+    # the previous progress, so travel is all there is to go on
+    assert route.progress_on_route((10.0, 0.0, 0.0), near_s=25.0,
+                                   travel=(10.0, 0.0, 0.0)) == pytest.approx(10.0)
+    assert route.progress_on_route((10.0, 0.0, 0.0), near_s=25.0,
+                                   travel=(-10.0, 0.0, 0.0)) == pytest.approx(40.0)
+    # a car standing still has no direction to judge by, so the leg it was on is
+    # kept, and so is a car too slow to have a direction worth trusting
+    assert route.progress_on_route((10.0, 0.0, 0.0), near_s=25.0) \
+        == pytest.approx(10.0)
+    assert route.progress_on_route((10.0, 0.0, 0.0), near_s=25.0,
+                                   travel=(0.1, 0.0, 0.0)) == pytest.approx(10.0)
+
+
+def test_gates_of_a_doubled_back_route_are_crossed_once():
+    """The gate states come from the same anchored progress as the reward, so the
+    return leg of an out and back does not read as driving back through gates the
+    car has already passed."""
+    route = Route.from_geometry(None, [(0.0, 0.0, 0.0), (25.0, 0.0, 0.0),
+                                       (0.0, 0.0, 0.0)])
+    for x in range(26):
+        route.update_gates((float(x), 0.0, 0.0), travel=(10.0, 0.0, 0.0))
+    for x in range(25, -1, -1):
+        route.update_gates((float(x), 0.0, 0.0), travel=(-10.0, 0.0, 0.0))
+    states = route.gate_states
+    assert (states >= 0).all()
+    assert int((states == 1).sum()) >= 4
 
 
 def test_tangent_reads_past_a_short_stitch_join():

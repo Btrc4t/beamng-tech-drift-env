@@ -753,7 +753,8 @@ class VehicleRig:
             route = self._route
             if route is None:
                 return None
-            route.update_gates(pos)
+            route.update_gates(pos, np.asarray(state.get("vel", [0, 0, 0]),
+                                             float))
             waypoints = route.waypoints
             if waypoints is None:
                 return None
@@ -879,13 +880,17 @@ class VehicleRig:
         route at all: route_progress (the nearest route point) saturates at the
         route's ends and never says the car has left it. ``near_s`` is the
         progress from the previous step, which keeps the car on the stretch of
-        route it is driving instead of a near-by stretch further along."""
+        route it is driving instead of a near-by stretch further along. The
+        car's own velocity is passed too: where a route runs back over ground it
+        has already driven, two stretches sit at the same place and the direction
+        of travel is what tells them apart."""
         try:
             if self.vehicle is not None and self._route is not None:
                 state = self.vehicle.state
                 pos = np.asarray(state["pos"], float)
                 return float(self._route.progress_on_route(
-                    pos, max_dist, near_s=near_s))
+                    pos, max_dist, near_s=near_s,
+                    travel=np.asarray(state.get("vel", [0, 0, 0]), float)))
         except Exception:
             pass
         return float("nan")

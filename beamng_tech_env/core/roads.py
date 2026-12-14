@@ -69,7 +69,9 @@ from beamng_tech_env.core.constants import (
     ROUTE_ORIENT_DIST,
     ROUTE_PROGRESS_END_MARGIN,
     ROUTE_PROGRESS_MAX_DIST,
+    ROUTE_PROGRESS_TIE_DIST,
     ROUTE_PROGRESS_TRACK_WINDOW,
+    ROUTE_PROGRESS_TRAVEL_MIN_SPEED,
     ROUTE_STITCH_MAX,
     TURN_AHEAD_M,
     WAYPOINT_DEBUG_MAX_DIST,
@@ -1618,6 +1620,7 @@ class Route:
         self._progress_route_pos = None
         self._progress_route_val = float("nan")
         self._progress_route_near = None
+        self._progress_route_travel = None
         return self
 
     def _init_from_points(self, nav, start, pts, end):
@@ -1660,6 +1663,7 @@ class Route:
         self._progress_route_pos = None
         self._progress_route_val = float("nan")
         self._progress_route_near = None
+        self._progress_route_travel = None
 
     def _resample(self, spacing, extra=()):
         """Points on the route polyline at arc-lengths 0, spacing,
@@ -1736,7 +1740,8 @@ class Route:
 
 
     def progress_on_route(self, pos, max_dist=ROUTE_PROGRESS_MAX_DIST,
-                          end_margin=ROUTE_PROGRESS_END_MARGIN, near_s=None):
+                          end_margin=ROUTE_PROGRESS_END_MARGIN, near_s=None,
+                          travel=None):
         """Where the car is along the route, measured on the line through
         ``pos`` perpendicular to the route polyline.
 
@@ -1768,15 +1773,31 @@ class Route:
         progress along - and the attack angle against - the wrong stretch. When
         nothing in the window qualifies the search is the global one, so a car
         that really jumps (a corner cut, a respawn) is still placed correctly.
+
+        ``travel`` is the car's velocity. A route that runs back over ground it
+        already drove (the pathfinding starting behind the car, a leg of a
+        chained route coming back onto the same road) puts two stretches at the
+        same place, and the perpendicular meets both at the same distance: the
+        window above cannot separate them when they are within a window's arc of
+        each other, and the nearest-by search then alternates between them from
+        step to step. Of the stretches within ROUTE_PROGRESS_TIE_DIST metres of
+        the nearest, the one the car's direction of travel runs along is taken as
+        its own, and where travel cannot tell them apart (the car is standing
+        still, or heading along none of them) the one whose arc length is closest
+        to the previous progress wins. Where two stretches lie exactly on top of
+        each other, a car backing up along one reads as driving the other: the
+        geometry has no way to tell them apart.
         """
         pos = np.asarray(pos, float)
         pts = self._pts
         if pts.shape[0] < 2:
             return float("nan")
         near = None if near_s is None else float(near_s)
+        travel = None if travel is None else np.asarray(travel, float)
         if self._progress_route_pos is not None \
                 and np.array_equal(pos, self._progress_route_pos) \
-                and self._progress_route_near == near:
+                and self._progress_route_near == near \
+                and np.array_equal(travel, self._progress_route_travel):
             return self._progress_route_val
         d = pts[1:] - pts[:-1]
         dd = (d * d).sum(axis=1)
@@ -1804,7 +1825,27 @@ class Route:
             if candidates.any():
                 on_segment = candidates
         if on_segment.any():
-            i = int(np.argmin(np.where(on_segment, dist, np.inf)))
+            best = float(np.min(dist[on_segment]))
+            # the stretches the perpendicular meets at about the same distance.
+            # A route that runs back over ground it already drove puts two of
+            # them where the car is, and the plain nearest one then alternates
+            # between them from step to step. The stretch the car is on is the
+            # one its direction of travel runs along, and when travel is not
+            # enough to tell them apart, the one nearest its previous progress
+            pool = on_segment & (dist <= best + ROUTE_PROGRESS_TIE_DIST)
+            if travel is not None:
+                speed = float(np.linalg.norm(travel))
+                if speed > ROUTE_PROGRESS_TRAVEL_MIN_SPEED:
+                    heading = (d * (travel / speed)).sum(axis=1) > 0.0
+                    if (pool & heading).any():
+                        pool = pool & heading
+            if near is not None:
+                arc = (self._cum[:-1]
+                       + np.clip(t, 0.0, 1.0) * (self._cum[1:] - self._cum[:-1]))
+                gap = np.abs(arc - near)
+                i = int(np.argmin(np.where(pool, gap, np.inf)))
+            else:
+                i = int(np.argmin(np.where(pool, dist, np.inf)))
             # the extended ends land outside the route, so the arc length is the
             # segment's own: overshooting an end counts as being on the route,
             # not as extra progress along it
@@ -1823,6 +1864,7 @@ class Route:
                 s = float(self._cum[i])
         self._progress_route_pos = pos
         self._progress_route_near = near
+        self._progress_route_travel = travel
         self._progress_route_val = s
         return s
 
@@ -1933,13 +1975,19 @@ class Route:
             return self.tangent(pts[0], target)
         return d / n
 
-    def update_gates(self, pos):
+    def update_gates(self, pos, travel=None):
         """Update the gate states (gate_states) from the car's world position
         ``pos``: a gate turns green (1) when the car's progress along the
         route (progress) passes it toward the goal, red (-1) when it passes
         it the other way; the last crossing wins. The first call only
-        records the progress (nothing is marked)."""
-        s = self.progress(pos)
+        records the progress (nothing is marked). The progress is the anchored
+        one (progress_on_route with the last progress as the anchor, and the
+        car's direction of travel ``travel`` when given), so a route that runs
+        back over ground the car has already driven marks the gates of the
+        stretch it is on rather than the other one."""
+        s = self.progress_on_route(pos, near_s=self._last_s, travel=travel)
+        if not np.isfinite(s):
+            s = self.progress(pos)
         if self._last_s is not None:
             if s > self._last_s:
                 crossed = (self._gate_s > self._last_s) & (self._gate_s <= s)
@@ -2009,19 +2057,6 @@ class Route:
         i = int(np.argmin(d))
         return {"index": i, "waypoint": wps[i].tolist(),
                 "distance": float(d[i])}
-
-    def next_waypoint_index(self, pos):
-        """The 0-based index of the first waypoint (gate) ahead of the car's
-        route progress (progress): the first gate whose arc length is past
-        the car's position along the route. None when the route has no
-        waypoints or the car is at/past the route end (no gates ahead).
-        Unlike next_waypoint (the nearest gate by distance), this is the
-        gate the car reaches next while following the route."""
-        s = self.progress(pos)
-        ahead = np.nonzero(self._gate_s > s)[0]
-        if ahead.shape[0] == 0:
-            return None
-        return int(ahead[0])
 
     def attack_angle(self, pos, fwd, s=None):
         """The attack angle (degrees, signed) on the route centerline at the
