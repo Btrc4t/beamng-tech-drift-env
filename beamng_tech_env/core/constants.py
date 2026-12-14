@@ -406,12 +406,11 @@ ON_ROAD_TOL = 1.0  # (m)
 # so the determination defaults to True without the strict edge check (see
 # VehicleRig.on_road, fast_track).
 ON_ROAD_FAST_TRACK_DIST = 7.0  # (m)
-# road-surface merge: each surface's half-width is grown by this margin when
-# the road BEV is built, so two surfaces less than 2*margin apart merge into
-# one (the lane dividers fill in) and wider gaps stay open. A dilation, not a
-# closing: the outer edge grows by the margin too (negligible for the BEV
-# fill).
-ROAD_MERGE_MARGIN = 0.25  # (m); merges surfaces < 0.5 m apart
+# road-surface merge: each ribbon's half-width is grown by this margin before
+# it is rasterized, so two ribbons less than 2*margin apart join into one
+# surface (the lane dividers fill in) and wider gaps stay open. A dilation,
+# not a closing: the outer edge grows by the margin too.
+ROAD_MERGE_MARGIN = 0.3  # (m); merges surfaces within 0.6 m of each other
 
 DRIFT_CARS_6SPEED = [
     {"model": "bx", "part_config": "pro_drift_M"},

@@ -63,6 +63,10 @@ from beamng_tech_env.core.constants import (
 )
 from beamng_tech_env.core.obs import bev_rotation_angle, drift_from_state
 
+# the grid axes a caller that gives no heading gets: the world X and Y axes
+_WORLD_FWD = np.array([1.0, 0.0, 0.0])
+_WORLD_LEFT = np.array([0.0, 1.0, 0.0])
+
 
 def car_grid_axes(state, gear=0, drift=None, angle=None):
     """The world vectors for the road BEV's grid axes (fwd = grid "up",
@@ -255,8 +259,8 @@ def roads_to_bev(roads, pos, n=BEV_N, range_m=LIDAR_MAX_DIST,
     nearby road's centerline, else 0.0.
     """
     pos = np.asarray(pos, float)
-    fwd = np.ones(3) if fwd is None else np.asarray(fwd, float)
-    left = np.array([0.0, 1.0, 0.0]) if left is None else np.asarray(left, float)
+    fwd = _WORLD_FWD if fwd is None else np.asarray(fwd, float)
+    left = _WORLD_LEFT if left is None else np.asarray(left, float)
     fwd = fwd / np.linalg.norm(fwd)
     left = left / np.linalg.norm(left)
     if not roads or all(r["middle"].shape[0] == 0 for r in roads):
@@ -382,8 +386,8 @@ def roadsensor_to_bev(reading, pos, n=BEV_N, range_m=LIDAR_MAX_DIST,
     covered.
     """
     pos = np.asarray(pos, float)
-    fwd = np.ones(3) if fwd is None else np.asarray(fwd, float)
-    left = np.array([0.0, 1.0, 0.0]) if left is None else np.asarray(left, float)
+    fwd = _WORLD_FWD if fwd is None else np.asarray(fwd, float)
+    left = _WORLD_LEFT if left is None else np.asarray(left, float)
     fwd = fwd / np.linalg.norm(fwd)
     left = left / np.linalg.norm(left)
 
@@ -671,15 +675,21 @@ class Navigraph:
         return near & zok
 
     def to_bev(self, pos, n=BEV_N, range_m=LIDAR_MAX_DIST, fwd=None, left=None,
-               z_tol=ROAD_BEV_Z_TOL, merge_margin=0.0, sel=None):
+               z_tol=ROAD_BEV_Z_TOL, merge_margin=0.0, sel=None, node_tol=0.5):
         """Rasterize the navigraph segments near the car onto an (n, n) grid.
 
         Same grid convention as ``roads_to_bev`` (row 0 = forward, col 0 = the
         car's left). The nearby segments (see :meth:`nearby` - within the
         horizontal limit *and* ``z_tol`` of the car's height, so overpasses
-        and roads under bridges are excluded) are sampled into a dense
-        centerline with a linearly-varying half-width and rasterized (a cell
-        is drivable within the local half-width).
+        and roads under bridges are excluded) are rasterized exactly: a cell
+        is drivable when its center lies inside one of the nearby ribbons -
+        between the segment's ends along its axis and no further from that axis
+        than the local half-width (see :meth:`road_surface_grid`).
+
+        Segments jointed at a node are mitred along their axes first (see
+        :meth:`_joint_extensions`), so the wedge their square caps leave at an
+        angled joint is painted and a road reads as one surface through the
+        joint rather than as separate ribbons with gaps at the nodes.
 
         ``merge_margin`` (metres) grows each surface's half-width before
         rasterizing, so surfaces less than ``2 * merge_margin`` apart merge
@@ -688,22 +698,112 @@ class Navigraph:
 
         ``sel`` is a precomputed nearby-segment mask (see :meth:`nearby`, the
         same ``range_m`` / ``z_tol`` as here): the per-step callers share one
-        mask across their queries instead of recomputing it."""
+        mask across their queries instead of recomputing it. Returns a float
+        (n, n) grid, 1.0 for a drivable cell and 0.0 for a cell that is not
+        road; the boolean form is :meth:`road_surface_grid`."""
+        return self.road_surface_grid(pos, fwd, left, n, range_m, z_tol,
+                                     node_tol, merge_margin, sel).astype(float)
+
+    def road_surface_grid(self, pos, fwd=None, left=None, n=BEV_N,
+                         range_m=LIDAR_MAX_DIST, z_tol=ROAD_BEV_Z_TOL,
+                         node_tol=0.5, merge_margin=0.0, sel=None):
+        """The road surface near ``pos``, rasterized onto the BEV grid.
+
+        The same nearby segments as :meth:`to_bev`, mitred at their joints (see
+        :meth:`_joint_extensions`): a cell is road when its center lies inside
+        one of the nearby ribbons - between the segment's ends along its axis
+        and no further from that axis than the local half-width. Returns an
+        (n, n) boolean array in the BEV's (row, col) convention (row 0 =
+        forward, col 0 = the car's left), all False when no segment is nearby.
+
+        ``cell = 2 * range_m / n`` metres is the resolution the raster is built
+        at, and :meth:`surface_outlines` draws these ribbons. Each ribbon is
+        tested only against the cells its bounding box covers, so the cost
+        follows the road area rather than the number of cells times the number
+        of ribbons."""
         pos = np.asarray(pos, float)
-        fwd = np.ones(3) if fwd is None else np.asarray(fwd, float)
-        left = np.array([0.0, 1.0, 0.0]) if left is None else np.asarray(left, float)
+        fwd = _WORLD_FWD if fwd is None else np.asarray(fwd, float)
+        left = _WORLD_LEFT if left is None else np.asarray(left, float)
         fwd = fwd / np.linalg.norm(fwd)
         left = left / np.linalg.norm(left)
         if sel is None:
             sel = self.nearby(pos, range_m, z_tol)
-        if not sel.any():
-            return np.zeros((n, n), float)
-        spacing = range_m / n   # ~one cell between samples
+        a, b, ha, hb = self._surface_ribbons(sel, node_tol, merge_margin)
+        if a.shape[0] == 0:
+            return np.zeros((n, n), bool)
+        cell = 2.0 * range_m / n
+        fwd2, left2 = fwd[:2], left[:2]
+        det = fwd2[0] * left2[1] - fwd2[1] * left2[0]
+        if abs(det) < 1e-12:
+            return np.zeros((n, n), bool)   # the car's axes project to a line
+        # the forward and left projection of every cell center
+        axis = range_m - cell * (np.arange(n) + 0.5)
+        grid = np.zeros((n, n), bool)
+        for i in range(a.shape[0]):
+            ax, ay = a[i]
+            bx, by = b[i]
+            dx, dy = bx - ax, by - ay
+            length = max(float(np.hypot(dx, dy)), 1e-9)
+            ux, uy = dx / length, dy / length            # the ribbon's axis
+            nx, ny = -uy, ux                            # ... and its left normal
+            hia, hib = ha[i], hb[i]
+            px0, py0 = pos[0], pos[1]
+            # the ribbon's four corners, projected onto the grid axes: the
+            # half-width at each end, so the box really contains a tapered ribbon
+            corners = ((ax + nx * hia, ay + ny * hia),
+                       (ax - nx * hia, ay - ny * hia),
+                       (bx + nx * hib, by + ny * hib),
+                       (bx - nx * hib, by - ny * hib))
+            fa = [((cx - px0) * fwd2[0] + (cy - py0) * fwd2[1])
+                  for cx, cy in corners]
+            fb = [((cx - px0) * left2[0] + (cy - py0) * left2[1])
+                  for cx, cy in corners]
+            rows = np.floor((range_m - np.array(fa)) / cell)
+            cols = np.floor((range_m - np.array(fb)) / cell)
+            r0, r1 = max(int(rows.min()), 0), min(int(rows.max()) + 1, n)
+            c0, c1 = max(int(cols.min()), 0), min(int(cols.max()) + 1, n)
+            if r0 >= r1 or c0 >= c1:
+                continue
+            # the cell center is the point whose forward/left projections are
+            # (fa, fb): the two grid axes are the car's axes flattened onto the
+            # ground, so on a pitched car that point is not fa * fwd + fb * left
+            fa_c = axis[r0:r1][:, None]
+            fb_c = axis[c0:c1][None, :]
+            rx = pos[0] + (left2[1] * fa_c - fwd2[1] * fb_c) / det - ax
+            ry = pos[1] + (fwd2[0] * fb_c - left2[0] * fa_c) / det - ay
+            t = (rx * ux + ry * uy) / length
+            off = np.abs(rx * nx + ry * ny)
+            grid[r0:r1, c0:c1] |= ((t >= 0.0) & (t <= 1.0)
+                                   & (off <= hia + (hib - hia) * t))
+        return grid
+
+    def _surface_ribbons(self, sel, node_tol, merge_margin):
+        """The nearby segments as ribbons, mitred at their joints.
+
+        Returns ``(a, b, ha, hb)`` - the 2-D endpoints and half-widths of every
+        ribbon in the ``sel`` mask - with each end that touches another
+        segment's end pushed along its own axis by the amount
+        :meth:`_joint_extensions` computes, so the wedge an angled joint leaves
+        between the two square caps is covered. ``merge_margin`` (m) is added
+        to every half-width first. Empty arrays when no segment is nearby."""
+        if sel is None or not sel.any():
+            return (np.zeros((0, 2), float), np.zeros((0, 2), float),
+                    np.zeros(0, float), np.zeros(0, float))
+        idx = np.flatnonzero(sel)
         a, b, ha, hb = self._arrays()
-        mids, hws = _sample_segments(a[sel], b[sel], ha[sel], hb[sel], spacing)
-        if merge_margin:
-            hws = hws + merge_margin
-        return _rasterize_centerline(mids, hws, pos, n, range_m, fwd, left)
+        a = np.asarray(a[idx], float)[:, :2]
+        b = np.asarray(b[idx], float)[:, :2]
+        ha = np.asarray(ha[idx], float) + merge_margin
+        hb = np.asarray(hb[idx], float) + merge_margin
+        ext_a, ext_b = self._joint_extensions(a, b, ha, hb, node_tol)
+        ab = b - a
+        length = np.maximum(np.linalg.norm(ab, axis=1), 1e-9)
+        along = ab / length[:, None]
+        taper = (hb - ha) / length                    # half-width per metre
+        return (a - ext_a[:, None] * along, b + ext_b[:, None] * along,
+                ha - ext_a * taper, hb + ext_b * taper)
+
+
 
     def to_bev_height(self, pos, n=BEV_N, range_m=LIDAR_MAX_DIST, fwd=None,
                       left=None, span_m=20.0, z_tol=None):
@@ -726,8 +826,8 @@ class Navigraph:
         encoding span would clamp to 0/255 anyway, so it is dropped.
         """
         pos = np.asarray(pos, float)
-        fwd = np.ones(3) if fwd is None else np.asarray(fwd, float)
-        left = np.array([0.0, 1.0, 0.0]) if left is None else np.asarray(left, float)
+        fwd = _WORLD_FWD if fwd is None else np.asarray(fwd, float)
+        left = _WORLD_LEFT if left is None else np.asarray(left, float)
         fwd = fwd / np.linalg.norm(fwd)
         left = left / np.linalg.norm(left)
         if z_tol is None:
@@ -984,7 +1084,9 @@ class Navigraph:
         drawn along the panel edge); ``active`` is True when the edge belongs
         to the road surface the car is closest to (see
         :meth:`_closest_surface_mask`) and False for the other nearby
-        surfaces. Empty when no segment is nearby (nothing alters the BEV)."""
+        surfaces. Segments jointed at a node are mitred along their axes (see
+        :meth:`_joint_extensions`), so the drawn outline is continuous through
+        a joint. Empty when no segment is nearby (nothing alters the BEV)."""
         pos_c = np.asarray(pos, float)
         fwd_c = (np.asarray(fwd, float) if fwd is not None
                  else np.ones(3))
@@ -1002,6 +1104,10 @@ class Navigraph:
         cell = 2.0 * range_m / n
         spacing = range_m / n   # ~one cell between samples, as in to_bev
         a_all, b_all, ha_all, hb_all = (x for x in self._arrays())
+        ext_a, ext_b = self._joint_extensions(a_all[idx][:, :2], b_all[idx][:, :2],
+                                             np.asarray(ha_all[idx], float),
+                                             np.asarray(hb_all[idx], float),
+                                             node_tol)
         outlines = []
         for j, i in enumerate(idx_c):
             i = int(i)
@@ -1010,8 +1116,9 @@ class Navigraph:
             seglen = float(np.linalg.norm(d))
             if seglen < 1e-9:
                 continue
-            k = max(2, int(np.ceil(seglen / spacing)) + 1)
-            t = np.linspace(0.0, 1.0, k)
+            span = seglen + ext_a[j] + ext_b[j]
+            k = max(2, int(np.ceil(span / spacing)) + 1)
+            t = np.linspace(-ext_a[j] / seglen, 1.0 + ext_b[j] / seglen, k)
             mids = a[:2] + t[:, None] * (b[:2] - a[:2])
             hw = ha_all[i] + t * (hb_all[i] - ha_all[i])
             d2 = d[:2] / seglen
@@ -1024,21 +1131,70 @@ class Navigraph:
                                  bool(active_c[j])))
         return outlines
 
-    def _closest_surface_mask(self, pos, idx, node_tol=0.5):
-        """A boolean mask (one per segment in ``idx``) that is True for the
-        segments of the road surface the car (``pos``) is closest to.
+    @staticmethod
+    def _joint_extensions(aa, bb, ha, hb, node_tol):
+        """How far each ribbon ``(aa, bb, ha, hb)`` reaches past each of its
+        ends where it is jointed to another ribbon at the same node.
 
-        The nearby segments are grouped into road surfaces: two segments are
-        on the same surface when they share an endpoint (within ``node_tol`` -
-        a navigraph node), and membership is transitive (a road is a chain of
-        segments through its nodes). The closest surface is the one with the
-        segment nearest the car (the min point-to-segment distance). On a
-        single road every segment is on the closest surface (all True); with
-        several nearby roads (a parallel road, an intersection) only the road
-        the car is on is True."""
+        Two ribbons that meet at a navigraph node are capped square to their
+        own axes, so where they meet at an angle the union misses a thin wedge
+        at the joint: a beam running along the road then stops at the end of
+        the first ribbon instead of continuing into the next. Extending a
+        ribbon past a jointed end by the neighbour's half-width times the sine
+        of the joint angle covers that wedge - the missed area is bounded by
+        the two caps and the two lateral edges, and every point of it is at
+        most that far past one of the caps along its ribbon's axis. A node whose
+        two ends are not exactly at the same point leaves a strip between the
+        caps the mitring alone does not reach, so an end also reaches as far as
+        the other end of the joint lies along its axis. Ends that touch no
+        other end (a dead end) get no extension.
+
+        Returns ``(ext_a, ext_b)`` in metres, one per ribbon.
+        """
+        n = len(aa)
+        axis = bb - aa
+        length = np.maximum(np.linalg.norm(axis, axis=1), 1e-9)
+        along = axis / length[:, None]
+        ends = np.stack((aa, bb), axis=1)      # ends[s, 0] = a end, ends[s, 1] = b end
+        hws = np.stack((ha, hb), axis=1)
+        ext = np.zeros((n, 2), float)
+        flat = ends.reshape(-1, 2)
+        d2 = ((flat[:, None, :] - flat[None, :, :]) ** 2).sum(axis=2)
+        for i, j in zip(*np.nonzero(np.triu(d2 <= node_tol * node_tol, 1))):
+            si, ei = divmod(i, 2)
+            sj, ej = divmod(j, 2)
+            # the two ends of a joint need not land on the same point, and the
+            # strip between their caps is covered by neither ribbon, so each
+            # one reaches toward the other end along its own axis
+            for s, e, (os, oe) in ((si, ei, (sj, ej)), (sj, ej, (si, ei))):
+                outward = along[s] if e else -along[s]
+                ext[s, e] = max(ext[s, e],
+                                float((ends[os, oe] - ends[s, e]) @ outward))
+            sine = abs(float(along[si, 0] * along[sj, 1]
+                             - along[si, 1] * along[sj, 0]))
+            if sine > 1e-12:
+                ext[si, ei] = max(ext[si, ei], hws[sj, ej] * sine)
+                ext[sj, ej] = max(ext[sj, ej], hws[si, ei] * sine)
+        # a tapering ribbon pinches to zero width the further past its end one
+        # goes, so keep the extension inside the ribbon
+        pinch = np.maximum(np.abs(ha - hb), 1e-9)
+        ext[:, 0] = np.minimum(ext[:, 0], ha * length / pinch)
+        ext[:, 1] = np.minimum(ext[:, 1], hb * length / pinch)
+        return ext[:, 0], ext[:, 1]
+
+
+
+
+    def _surface_components(self, idx, node_tol=0.5):
+        """Group the segments in ``idx`` into road surfaces: two segments are on
+        the same surface when they share an endpoint (within ``node_tol`` - a
+        navigraph node) and membership is transitive, so a road is a chain of
+        segments through its nodes. Returns a label per entry of ``idx`` (idx[k]
+        carries component comp[k]): one label per road, and separate labels for
+        a parallel street or a road that crosses without sharing a node."""
         n = len(idx)
         if n == 0:
-            return np.zeros(0, bool)
+            return np.zeros(0, int)
         # the union-find is a Python loop with per-step scalar syncs, which is
         # far faster on the CPU: move the (small) segment endpoints to numpy
         a, b, _, _ = self._arrays()
@@ -1068,10 +1224,26 @@ class Navigraph:
             ra, rb = find(2 * s), find(2 * s + 1)
             if ra != rb:
                 parent[ra] = rb
-        comp = np.array([find(2 * s) for s in range(n)])
-        dists = _point_seg_dist_2d(pos[:2], a2, b2)
-        mask = comp == comp[int(np.argmin(dists))]
-        return mask
+        return np.array([find(2 * s) for s in range(n)])
+
+    def _closest_surface_mask(self, pos, idx, node_tol=0.5):
+        """A boolean mask (one per segment in ``idx``) that is True for the
+        segments of the road surface the car (``pos``) is closest to.
+
+        The nearby segments are grouped into road surfaces (see
+        :meth:`_surface_components`). The closest surface is the one with the
+        segment nearest the car (the min point-to-segment distance). On a
+        single road every segment is on the closest surface (all True); with
+        several nearby roads (a parallel road, an intersection) only the road
+        the car is on is True."""
+        comp = self._surface_components(idx, node_tol)
+        if comp.size == 0:
+            return np.zeros(0, bool)
+        a, b, _, _ = self._arrays()
+        dists = _point_seg_dist_2d(np.asarray(pos, float)[:2],
+                                   a[idx][:, :2], b[idx][:, :2])
+        return comp == comp[int(np.argmin(dists))]
+
 
     def _nearest_node(self, pos):
         """The index of the graph node nearest world position ``pos`` (3D

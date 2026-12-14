@@ -377,6 +377,8 @@ def _navigraph_data(segments, normals=None):
     graph, coords, widths = {}, {}, {}
     for i, seg in enumerate(segments):
         a, b, hw = seg[0], seg[1], seg[2]
+        # a half-width can be given per end, for a road that tapers
+        ha, hb = hw if isinstance(hw, (tuple, list)) else (hw, hw)
         if len(seg) >= 5:
             na, nb = seg[3], seg[4]
         else:
@@ -384,15 +386,15 @@ def _navigraph_data(segments, normals=None):
         one_way = bool(seg[5]) if len(seg) >= 6 else False
         coords[na] = list(a)
         coords[nb] = list(b)
-        widths[na] = hw
-        widths[nb] = hw
+        widths[na] = ha
+        widths[nb] = hb
         e = {"eId": i, "inNode": na, "outNode": nb,
-             "len": float(np.linalg.norm(np.asarray(b, float)
-                                         - np.asarray(a, float))),
-             "oneWay": one_way,
-             "inPos": {"x": a[0], "y": a[1], "z": a[2]},
-             "outPos": {"x": b[0], "y": b[1], "z": b[2]},
-             "inRadius": hw, "outRadius": hw}
+            "len": float(np.linalg.norm(np.asarray(b, float)
+                                        - np.asarray(a, float))),
+            "oneWay": one_way,
+            "inPos": {"x": a[0], "y": a[1], "z": a[2]},
+            "outPos": {"x": b[0], "y": b[1], "z": b[2]},
+            "inRadius": ha, "outRadius": hb}
         graph.setdefault(na, {})[nb] = e
         graph.setdefault(nb, {})[na] = e
     data = {"graph": graph, "coords": coords, "widths": widths}
