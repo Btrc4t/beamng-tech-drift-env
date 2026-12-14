@@ -56,6 +56,9 @@ class BeamNGReplayEnv(BeamNGBaseEnv):
                  distance_cap_kmh=None):
         super().__init__(render_mode=render_mode, human_mode=False,
                         distance_cap_kmh=distance_cap_kmh)
+        # the car here is driven by the recorded .rpl, not by a policy, so the
+        # episode is not held to the centerline corridor (see agent_driven)
+        self.is_replay = True
         # game-relative path of the .rpl to play by default (e.g.
         # "replays/drift_....rpl"); reset() can override it per-episode with
         # options={"replay": path}

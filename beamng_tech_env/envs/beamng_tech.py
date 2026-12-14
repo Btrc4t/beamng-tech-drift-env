@@ -993,6 +993,10 @@ class BeamNGTechEnv(BeamNGBaseEnv):
             info["failure_reason"] = failure_reason
         if off_route:
             info["off_route"] = True
+        if self._off_centerline():
+            # the agent is outside the centerline corridor: the step's reward is
+            # already faded to 0 and this step ends the episode
+            info["off_centerline"] = True
         if low_reward:
             info["low_reward"] = True
         if self.free_driving:

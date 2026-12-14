@@ -25,6 +25,7 @@ from gymnasium import spaces
 from beamng_tech_env.core.constants import (
     ALLOWED_GEARS,
     BEV_N,
+    CENTERLINE_CORRIDOR,
     CHECKPOINT_DAMAGE,
     DAMAGE_LIMIT,
     DEFAULT_STEERING_WHEEL_LOCK,
@@ -112,6 +113,9 @@ class BeamNGBaseEnv(gym.Env):
         # AI (synthetic) mode: the game's built-in AI drives the car instead
         # of a human or an agent (see the drive env's _setup_ai_mode)
         self.ai_mode = ai_mode
+        # True for the replay env, where the car is driven by a recorded .rpl
+        # rather than by the policy being trained (see agent_driven)
+        self.is_replay = False
         # steering wheel lock (deg) of the current car, used to turn a wheel
         # angle (electrics.steering) into the normalised value tcom Control
         # expects; the rig reads it from the game when it attaches
@@ -150,6 +154,7 @@ class BeamNGBaseEnv(gym.Env):
             damage=0.0,
             distance=0.0,
             centerline_dist=float("nan"),
+            ideal_speed=float("nan"),
             route_progress=float("nan"),
             attack_angle=float("nan"),
             on_road=None,
@@ -163,6 +168,7 @@ class BeamNGBaseEnv(gym.Env):
             damage=0.0,
             distance=0.0,
             centerline_dist=float("nan"),
+            ideal_speed=float("nan"),
             route_progress=float("nan"),
             attack_angle=float("nan"),
             on_road=None,
@@ -231,6 +237,13 @@ class BeamNGBaseEnv(gym.Env):
         real time, and the applied action is read back from the electrics
         sensor each step."""
         return self.human_mode or self.ai_mode
+
+    @property
+    def agent_driven(self):
+        """True when the policy under training is the one driving: neither a
+        human, the game's AI, nor a recorded replay. Only such episodes are held
+        to the centerline corridor (see _off_centerline)."""
+        return not self.free_driving and not self.is_replay
 
     @property
     def beamng(self):
@@ -336,6 +349,12 @@ class BeamNGBaseEnv(gym.Env):
         # - measured against the stretch of route the car is on
         self.current["attack_angle"] = self.rig.route_attack_angle(
             s=None if math.isnan(progress) else progress)
+        # the speed the route asks for at this pose (core.roads.Route.ideal_speed):
+        # the cornering speed of the tightest bend within a lookahead that grows
+        # with speed, so the step can be paid for matching it (see compute_reward).
+        # NaN when there is no route, which means there is no speed to match
+        self.current["ideal_speed"] = self.rig.ideal_speed(
+            self.current["speed"], None if math.isnan(progress) else progress)
         # on-road determination: the fast-track reuses the centerline distance
         # just computed for the reward (within ON_ROAD_FAST_TRACK_DIST of the
         # centerline -> on road, no strict edge check); otherwise the strict
@@ -354,13 +373,18 @@ class BeamNGBaseEnv(gym.Env):
         # off the route is invalidated the same way: respawning there would end
         # the next episode at its first step, since it is already off the route
         self._steps_since_reset += 1
+        # a pose outside the centerline corridor is no good to respawn into
+        # either: the next episode would end at its first step for the same
+        # reason this one did
         off_route = self._off_route()
+        off_centerline = self._off_centerline()
         if ((self._steps_since_reset <= SPAWN_DAMAGE_STEPS
-                and self.current["damage"] > 0.0) or off_route):
+                and self.current["damage"] > 0.0) or off_route or off_centerline):
             self._checkpoint = None
             self._resume_pose = None
         # checkpoint: remember the last undamaged pose so reset can respawn there
-        if self.current["damage"] < CHECKPOINT_DAMAGE and not off_route:
+        if (self.current["damage"] < CHECKPOINT_DAMAGE and not off_route
+                and not off_centerline):
             if pos[2] < 1.0:
                 # the car fell into the water: don't respawn here, reset the
                 # saved spawn to a waypoint (None makes reset pick one)
@@ -385,6 +409,9 @@ class BeamNGBaseEnv(gym.Env):
             return True, f"damage={overall:.3f}"
         if tire_flat:
             return True, f"tire flat (lowpressure={tire_flat})"
+        if self._off_centerline():
+            return True, (f"off the route centerline "
+                          f"({self.current['centerline_dist']:.1f} m)")
         return False, ""
 
     def _off_route(self):
@@ -393,6 +420,20 @@ class BeamNGBaseEnv(gym.Env):
         ``Route.progress_on_route``), so this step has no route progress to
         credit and the episode is truncated there."""
         return self.rig.route is not None and math.isnan(self.current["route_progress"])
+
+    def _off_centerline(self):
+        """True when an agent-driven car has drifted outside the centerline
+        corridor (CENTERLINE_CORRIDOR metres from the route's centerline): it is
+        no longer driving along the route it was given, so the episode ends there
+        and the reward fades to nothing on the way out (see
+        ``reward.corridor_factor``). Human and built-in-AI runs are not held to
+        it - a recording that swings wide of the planned route is still a usable
+        recording - and a car with no route, or with no navigraph to measure the
+        distance against, cannot be off a line that does not exist."""
+        if not self.agent_driven or self.rig.route is None:
+            return False
+        dist = self.current["centerline_dist"]
+        return not math.isnan(dist) and dist > CENTERLINE_CORRIDOR
 
     def _low_reward(self) -> bool:
         """True when the mean reward per step over the whole rolling window is
@@ -462,7 +503,10 @@ class BeamNGBaseEnv(gym.Env):
             reversing=self.current["reversing"],
             attack_delta=attack_delta,
             off_route=off_route,
-            distance_cap=self._distance_cap)
+            distance_cap=self._distance_cap,
+            centerline_dist=self.current["centerline_dist"],
+            airspeed=self.current["speed"],
+            ideal_speed=self.current["ideal_speed"])
         # spawn grace: the route progress jitters as the game settles the car
         # into the spawn pose, so the first steps can read negative without the
         # car having done anything wrong. Flooring them keeps an episode from

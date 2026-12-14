@@ -796,7 +796,8 @@ class VehicleRig:
         route is set (core.roads.Route). NaN when there is no route (or the
         vehicle state is unavailable) - there is no fallback to a
         road-surface centerline. Used by the on-road determination (fast
-        track) and the debug window."""
+        track), the centerline corridor the agent is held to and the debug
+        window."""
         try:
             if self.vehicle is not None and self._route is not None:
                 state = self.vehicle.state

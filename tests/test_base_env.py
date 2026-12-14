@@ -14,12 +14,17 @@ from beamng_tech_env.core.constants import (
     ALIGN_REWARD_MAX_DELTA,
     ALIGN_REWARD_RATE,
     BEV_N,
+    CENTERLINE_CORRIDOR,
     CHECKPOINT_DAMAGE,
     DAMAGE_HIT_DELTA,
+    DRIFT_REWARD_MAX,
     IDEAL_SPEED_MAX_KPH,
     OFFROAD_REWARD_MULT,
     SPAWN_DAMAGE_STEPS,
+    SPEED_REWARD_MAX,
+    SPEED_TOLERANCE,
     TURN_AHEAD_M,
+    WAYPOINT_RATE,
 )
 from beamng_tech_env.envs.base import BeamNGBaseEnv
 
@@ -1002,6 +1007,200 @@ def test_compute_reward_off_route():
         total, comps = step(float("nan"), float("nan"), 200.0, 0.0)
         assert comps["off_route"] is False
         assert total > 0.0
+    finally:
+        env.close()
+
+
+def test_centerline_corridor_fades_the_reward():
+    """The drift, distance and alignment terms are scaled by how far inside the
+    centerline corridor the car sits: the full reward on the centerline, half of
+    it at half the corridor, nothing at its edge. The damage penalty is not
+    faded - a crash costs the same wherever it happens - and a step with no
+    measured distance (no route) is not faded at all."""
+    from beamng_tech_env.core.reward import compute_reward, corridor_factor
+
+    half = math.cos(math.pi / 4)
+    assert corridor_factor(0.0) == 1.0
+    assert corridor_factor(CENTERLINE_CORRIDOR / 2) == pytest.approx(half)
+    assert corridor_factor(CENTERLINE_CORRIDOR) == pytest.approx(0.0)
+    assert corridor_factor(50.0) == 0.0
+    assert corridor_factor(None) == 1.0
+    assert corridor_factor(float("nan")) == 1.0
+
+    _, comps = compute_reward(5.0, 200.0, 0.0, wp_delta=0.5,
+                              centerline_dist=CENTERLINE_CORRIDOR / 2)
+    assert comps["centerline_dist"] == pytest.approx(CENTERLINE_CORRIDOR / 2)
+    assert comps["corridor_factor"] == pytest.approx(half)
+    assert comps["drift_reward"] == pytest.approx(DRIFT_REWARD_MAX * half)
+    assert comps["distance_reward"] == pytest.approx(WAYPOINT_RATE * 0.5 * half)
+    # out of the corridor: nothing but the damage penalty is left
+    total, comps = compute_reward(5.0, 200.0, 100.0,
+                                  centerline_dist=CENTERLINE_CORRIDOR + 2.0)
+    assert comps["drift_reward"] == 0.0
+    assert total == pytest.approx(-0.5)
+    # no centerline measured (no route): the reward is not faded
+    total, comps = compute_reward(5.0, 200.0, 0.0)
+    assert comps["corridor_factor"] == 1.0
+    assert total == pytest.approx(DRIFT_REWARD_MAX)
+
+
+def test_speed_matching_pays_for_the_route_speed():
+    """The step is paid for holding the speed the route asks for where the car
+    is, not for going as fast as possible: the full speed reward when the two
+    agree, falling linearly - the same way over or under it - to nothing at
+    SPEED_TOLERANCE of the ideal. A step with no route (or a reversing car) has
+    no speed to match and earns nothing for speed, while the drift term keeps
+    paying whatever the car is doing."""
+    from beamng_tech_env.core.reward import compute_reward, speed_factor
+
+    ideal = 60.0
+    assert speed_factor(ideal, ideal) == 1.0
+    assert speed_factor(ideal * (1.0 + SPEED_TOLERANCE), ideal) == 0.0
+    assert speed_factor(0.0, ideal) == 0.0
+    assert speed_factor(ideal * 0.75, ideal) == pytest.approx(0.5)
+    # over and under the ideal are punished the same amount
+    assert speed_factor(ideal * 1.25, ideal) == pytest.approx(0.5)
+    assert speed_factor(ideal * 1.1, ideal) == pytest.approx(
+        speed_factor(ideal * 0.9, ideal))
+    # nothing to match: no route, or a route too short to read
+    assert speed_factor(50.0, None) == 0.0
+    assert speed_factor(50.0, float("nan")) == 0.0
+    assert speed_factor(50.0, 0.0) == 0.0
+
+    # on the ideal speed: the speed reward is added on top of the drift and the
+    # route progress, and the total is the sum of the terms
+    total, comps = compute_reward(5.0, 200.0, 0.0, wp_delta=0.5,
+                                  airspeed=ideal, ideal_speed=ideal)
+    assert comps["speed_reward"] == SPEED_REWARD_MAX
+    assert total == pytest.approx(DRIFT_REWARD_MAX + WAYPOINT_RATE * 0.5
+                                  + SPEED_REWARD_MAX)
+
+    # flooring it through a corner: the drift and the progress still pay, but
+    # the step earns nothing for its speed, so the step is worth less than the
+    # same driving at the speed the route asked for
+    total, comps = compute_reward(5.0, 200.0, 0.0, wp_delta=0.5,
+                                  airspeed=ideal, ideal_speed=ideal)
+    fast_total, comps = compute_reward(5.0, 200.0, 0.0, wp_delta=0.5,
+                                       airspeed=ideal * 2.0, ideal_speed=ideal)
+    assert comps["speed_reward"] == 0.0
+    assert fast_total == pytest.approx(total - SPEED_REWARD_MAX)
+
+    # a car crawling on a straight gets no speed reward either
+    _, comps = compute_reward(5.0, 200.0, 0.0, airspeed=0.0,
+                             ideal_speed=IDEAL_SPEED_MAX_KPH)
+    assert comps["speed_reward"] == 0.0
+
+    # no route: no ideal speed, so no speed reward
+    _, comps = compute_reward(5.0, 200.0, 0.0)
+    assert comps["ideal_speed_kph"] == 0.0
+    assert comps["speed_reward"] == 0.0
+
+    # off the route, the speed term goes with the rest of them
+    _, comps = compute_reward(5.0, 200.0, 0.0, airspeed=ideal,
+                             ideal_speed=ideal, off_route=True)
+    assert comps["speed_reward"] == 0.0
+
+    # backing up is not driving the route, so the route's speed says nothing
+    _, comps = compute_reward(5.0, 200.0, 0.0, airspeed=ideal,
+                             ideal_speed=ideal, reversing=True)
+    assert comps["speed_reward"] == 0.0
+
+    # the speed reward is faded by the corridor like the other route terms
+    _, comps = compute_reward(5.0, 0.0, 0.0, airspeed=ideal, ideal_speed=ideal,
+                             centerline_dist=CENTERLINE_CORRIDOR / 2)
+    assert comps["speed_reward"] == pytest.approx(SPEED_REWARD_MAX
+                                                  * comps["corridor_factor"])
+
+
+def test_ideal_speed_reaches_the_reward_from_the_route():
+    """The env reads the route's ideal speed at the car's pose (the cornering
+    speed of the tightest bend within a lookahead that grows with speed) and
+    hands it to the reward, so a car sitting in a tight bend is asked to go
+    slower than one on the straight leading into it."""
+    from beamng_tech_env.core.constants import CORNER_LAT_ACCEL
+    from beamng_tech_env.core.roads import Route
+
+    radius = 20.0
+    th = math.radians(90.0)
+    t = np.linspace(0.0, th, 101)
+    line = np.vstack([
+        np.array([(x, 0.0, 5.0) for x in range(151)], float),
+        np.column_stack([150.0 + radius * np.sin(t),
+                         radius * (1.0 - np.cos(t)), np.zeros(101)])
+        + (0.0, 0.0, 5.0),
+    ])
+    env = BeamNGBaseEnv()
+    try:
+        env.rig.set_route(Route.from_geometry(None, line))
+
+        def at(x, y, speed_kph):
+            env.ego = _fake_ego(pos=(x, y, 5.0))
+            env.rig.vehicle = env.ego
+            env.ego.state["vel"] = [speed_kph / 3.6, 0.0, 0.0]
+            env._update_reward_state()
+            return env.current["ideal_speed"]
+
+        straight = at(40.0, 0.0, 60.0)
+        assert straight == IDEAL_SPEED_MAX_KPH
+        # mid-corner: the arc's own radius, read as the cornering speed
+        ideal = math.sqrt(CORNER_LAT_ACCEL * radius) * 3.6
+        corner = at(150.0 + radius * math.sin(th / 2),
+                    radius * (1.0 - math.cos(th / 2)), 60.0)
+        assert corner == pytest.approx(ideal)
+        assert corner < straight
+
+        # driving that speed exactly pays the whole speed term, while the
+        # straight's own ideal is worth nothing in the bend
+        at(150.0 + radius * math.sin(th / 2),
+           radius * (1.0 - math.cos(th / 2)), ideal)
+        _, comps = env._compute_reward()
+        assert comps["ideal_speed_kph"] == pytest.approx(ideal)
+        assert comps["speed_reward"] == pytest.approx(SPEED_REWARD_MAX)
+
+        # a faster car reads further ahead, so the same spot on the straight
+        # already asks it to slow for the bend
+        assert at(110.0, 0.0, 120.0) < at(110.0, 0.0, 20.0)
+    finally:
+        env.close()
+
+
+def test_off_centerline_ends_an_agent_episode():
+    """An agent-driven car outside the centerline corridor ends the episode as a
+    failure and gives up its respawn pose, so the next one does not start twice
+    the corridor width off the line it is meant to drive. A human or built-in-AI
+    run is not held to it: a recording that swings wide of the planned route is
+    still a recording."""
+    from beamng_tech_env.core.roads import Route
+
+    env = BeamNGBaseEnv()
+    try:
+        env.rig.set_route(Route.from_geometry(
+            None, [(0.0, 0.0, 5.0), (100.0, 0.0, 5.0)]))
+
+        def at(y):
+            env.ego = _fake_ego(pos=(50.0, y, 5.0))
+            env.rig.vehicle = env.ego
+            env._update_reward_state()
+            return env.current["centerline_dist"]
+
+        assert at(2.0) == pytest.approx(2.0)
+        assert env._off_centerline() is False
+        assert env._check_failure() == (False, "")
+        assert env._checkpoint is not None
+
+        # the corridor edge itself is still inside
+        assert at(CENTERLINE_CORRIDOR) == pytest.approx(CENTERLINE_CORRIDOR)
+        assert env._off_centerline() is False
+
+        assert at(CENTERLINE_CORRIDOR + 2.0) == pytest.approx(CENTERLINE_CORRIDOR + 2.0)
+        assert env._off_centerline() is True
+        failed, reason = env._check_failure()
+        assert failed and "centerline" in reason
+        assert env._checkpoint is None
+
+        env.human_mode = True
+        assert env._off_centerline() is False
+        assert env._check_failure() == (False, "")
     finally:
         env.close()
 

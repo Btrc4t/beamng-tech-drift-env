@@ -156,6 +156,17 @@ ROUTE_PROGRESS_MAX_DIST = ROUTE_DIVERGENCE_MAX
 # the route, not off it; without this, the perpendicular would miss the end
 # segments and cut the episode at the first step
 ROUTE_PROGRESS_END_MARGIN = 5.0
+# the centerline corridor an agent-driven episode is held inside: the reward
+# fades to 0 across this many metres from the route's centerline (see
+# reward.compute_reward's corridor factor - full reward on the centerline, half
+# at half the corridor, nothing at its edge), and an agent that strays further
+# than it ends the episode as a failure, the same way a crash does. It is
+# tighter than ROUTE_PROGRESS_MAX_DIST on purpose: the route corridor decides
+# whether the car is on the route at all, this one says whether it is still
+# driving along it. Human and built-in-AI recording runs are not held to it - a
+# drift recording that swings wide of the planned route is still a usable
+# recording, so they keep the wider ROUTE_PROGRESS_MAX_DIST
+CENTERLINE_CORRIDOR = 10.0  # (m)
 # how much of the route's centerline decides which way the spawned car faces
 # (see BeamNGTechEnv._orient_to_route and Route.start_direction). The first
 # waypoint is the spawn itself, and the next one can be a graph node within a
