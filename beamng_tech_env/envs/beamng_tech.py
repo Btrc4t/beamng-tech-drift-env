@@ -1046,6 +1046,7 @@ class BeamNGTechEnv(BeamNGBaseEnv):
             # car this tick: read the applied action back from the electrics
             # sensor (fresh after the tick)
             info["applied_action"] = self._read_human_action()
+            info["applied_pedals"] = self._read_pedals()
         self._last_info = info
         self.driver.reset_hang_count()
 

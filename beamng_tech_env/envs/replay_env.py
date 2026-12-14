@@ -347,6 +347,7 @@ class BeamNGReplayEnv(BeamNGBaseEnv):
         # read the recorded action back from the electrics sensor (fresh after
         # the tick), matching the drive env's human-mode applied_action
         info["applied_action"] = self._read_human_action()
+        info["applied_pedals"] = self._read_pedals()
         self._last_info = info
         self.driver.reset_hang_count()
 

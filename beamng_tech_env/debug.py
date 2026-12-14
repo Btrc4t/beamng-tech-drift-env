@@ -36,6 +36,7 @@ from beamng_tech_env.core.constants import (
     BEV_N,
     LIDAR_MAX_DIST,
     MAX_GEAR,
+    SPEED_TOLERANCE,
     STEERING_AXES,
     pedals_from_action,
 )
@@ -128,14 +129,6 @@ def _map_window(cv2, title):
         cv2.setWindowProperty(title, cv2.WND_PROP_TOPMOST, 1)
     except Exception:  # noqa: BLE001 - the window is a best-effort extra
         pass
-
-
-def _pos_text(pos):
-    """A world coordinate triple (x, y, z) as a telemetry panel line value,
-    or --- when None or not finite."""
-    if pos is None or not all(np.isfinite(v) for v in pos):
-        return "       ---"
-    return f"({pos[0]:5.1f}, {pos[1]:5.1f}, {pos[2]:5.1f})"
 
 
 def _scalar(value):
@@ -272,17 +265,23 @@ def _draw_panel(cv2, frame, p, traces, L):
     atk_color = ((0, 255, 0) if atk is not None and abs(atk) < 45.0
                  else (0, 0, 255) if atk is not None and abs(atk) > 135.0
                  else (255, 255, 255))
-    tw = p.get("turn_windows")
-    if tw is None:
-        tw_text = "   ---   ---   ---"
+    turn = p.get("turn_ahead")
+    # how sharply the road bends over the stretch of route just ahead of the
+    # car (see rig.route_turn_ahead); --- when there is no route
+    turn_text = f"{turn:+6.1f} deg" if turn is not None else "   ---"
+    target = p.get("ideal_speed")
+    if target is None:
+        tg_text, tg_color = "   ---", (255, 255, 255)
     else:
-        # the three route turn windows (1-2, 3-5 and 5-10 upcoming
-        # waypoints, see rig.route_turn_windows), NaN when there is no
-        # route (or fewer than two upcoming waypoints)
-        tw_text = " ".join(f"{w:6.1f}" if np.isfinite(w) else "   ---"
-                           for w in tw)
+        # the speed the route asks for: green when the car is inside the reward's
+        # tolerance of it, amber when it is over or under
+        tg_text = f"{target:6.1f} kph"
+        tg_color = ((0, 255, 0)
+                    if abs(p["speed"] - target) <= target * SPEED_TOLERANCE
+                    else (255, 200, 0))
     lines = (
         (f"SPEED   {p['speed']:6.1f} kph", (255, 255, 255)),
+        (f"TARGET  {tg_text:>9s}", tg_color),
         (f"ANGLE   {p['angle']:6.1f} deg", (255, 255, 255)),
         (f"RPM     {p['rpm']:6.2f}", (255, 255, 255)),
         (f"GEAR    {gear:6d}", gear_color),
@@ -293,9 +292,7 @@ def _draw_panel(cv2, frame, p, traces, L):
         (f"CENTER  {cl_text:>7s}", _CENTERLINE_COLOR),
         (f"ONROAD  {or_text:>4s}", or_color),
         (f"ATTACK  {atk_text:>8s}", atk_color),
-        (f"TURNS   {tw_text:>20s}", (255, 255, 255)),
-        (f"CAR     {_pos_text(p.get('car_pos')):>21s}", (255, 255, 255)),
-        (f"NEXT    {_pos_text(p.get('next_wp_delta')):>21s}", (255, 255, 255)),
+        (f"TURN    {turn_text:>9s}", (255, 255, 255)),
     )
     y = px(24)
     for text, color in lines:
@@ -307,17 +304,26 @@ def _draw_panel(cv2, frame, p, traces, L):
     # semi-circle steering gauge showing the wheel position the car actually
     # has, on the right of the text list (the traces fill the space below)
     a = p["action"]
-    if a is not None:
-        a = np.asarray(a, dtype=np.float64)
-        if a.size >= STEERING_AXES + 2 + len(ALLOWED_GEARS):
-            # the gear channel is the throttle, so the bars show the pedals that
-            # survive the exclusive-pedal rule instead of the raw action values
-            throttle, brake, parkingbrake = pedals_from_action(a)
-        else:
-            # an older recording: [steering, throttle/brake, parkingbrake, ...]
-            pedal = float(a[STEERING_AXES]) if a.size > STEERING_AXES else 0.0
-            throttle, brake = max(0.0, pedal), max(0.0, -pedal)
-            parkingbrake = max(0.0, float(a[STEERING_AXES + 1])) if a.size > STEERING_AXES + 1 else 0.0
+    pedals = p.get("pedals")
+    if a is not None or pedals is not None:
+        if pedals is not None:
+            # what the driver - a person or the built-in AI - actually applied
+            # this tick, read straight off the electrics sensor
+            throttle, brake, parkingbrake = (
+                float(np.clip(v, 0.0, 1.0)) for v in pedals[:3])
+        elif a is not None:
+            a = np.asarray(a, dtype=np.float64)
+            if a.size >= STEERING_AXES + 2 + len(ALLOWED_GEARS):
+                # the gear channel is the throttle, so the bars show the pedals
+                # that survive the exclusive-pedal rule, not the raw values
+                throttle, brake, parkingbrake = pedals_from_action(a)
+            else:
+                # an older recording: [steering, throttle/brake, parkingbrake]
+                pedal = (float(a[STEERING_AXES]) if a.size > STEERING_AXES
+                         else 0.0)
+                throttle, brake = max(0.0, pedal), max(0.0, -pedal)
+                parkingbrake = (max(0.0, float(a[STEERING_AXES + 1]))
+                                if a.size > STEERING_AXES + 1 else 0.0)
         ax0 = x0 + px(132)  # right of the text list
         bar_top = px(24)
         bar_h = px(80)
@@ -345,7 +351,7 @@ def _draw_panel(cv2, frame, p, traces, L):
         _draw_steering(cv2, frame, float(p["steering"]), cx, cy, r, s)
 
     # telemetry traces: fill the remaining space below the text list / actions
-    # (the text list's last line, NEXT, has its baseline at px(312), so the
+    # (the text list's last line, TURN, has its baseline at px(312), so the
     # traces start below it to avoid overlapping the text)
     trace_top = px(328)
     trace_bottom = L.height - px(16)
@@ -402,8 +408,8 @@ def _render_frame(cv2, p, traces, L):
 
 def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
                   centerline_dist=None, on_road=None, waypoints=None,
-                  attack_angle=None, turn_windows=None, car_pos=None,
-                  next_wp_delta=None, beams=None):
+                  attack_angle=None, turn_ahead=None, beams=None, pedals=None,
+                  ideal_speed=None):
     """The frame payload dict for one update (the display thread renders it).
     ``outlines``: the road surface edge outlines in BEV grid (row, col) units,
     as (outline, active) tuples (active = the road surface the car is closest
@@ -416,16 +422,16 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
     "points" / "state" (see route_waypoints; None when there is no
     route). ``attack_angle``: the attack angle on the route centerline in
     degrees (see rig.route_attack_angle; None when there is no
-    route). ``turn_windows``: the route turn windows in degrees, as a (3,)
-    list of the raw (unwrapped) signed sums (see
-    rig.route_turn_windows(normalize=False); shown non-normalized in the
-    telemetry panel; None when the env has no rig). ``car_pos``: the car's
-    world position (x, y, z) (see rig.car_position; None when
-    unavailable). ``next_wp_delta``: the delta (x, y, z) from the car to the
-    next route waypoint (see rig.next_waypoint_delta; a NaN vector when
-    there is no route, None when the env has no rig). ``beams``: the 20 beam
+    route). ``turn_ahead``: how sharply the route bends over the stretch of
+    centerline just ahead of the car, in signed degrees (see
+    rig.route_turn_ahead; shown in the telemetry panel; None when the env has
+    no rig). ``beams``: the 20 beam
     distances the observation already carries (see BeamsWrapper), so the window
-    draws the rays the policy actually sees."""
+    draws the rays the policy actually sees. ``pedals``: the (throttle, brake,
+    parking brake) the car really received this tick, read straight off the
+    electrics sensor (see BeamNGBaseEnv._read_pedals); when present the pedal
+    bars use it, because the action's gear channel only expresses throttle over
+    its engaged band and the pedal rule can shut it."""
     if bev is None:
         bev = obs.get("bev")
     return {
@@ -447,12 +453,9 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
         "attack_angle": (float(attack_angle)
                          if attack_angle is not None
                          and np.isfinite(attack_angle) else None),
-        "turn_windows": ([float(w) for w in turn_windows]
-                         if turn_windows is not None else None),
-        "car_pos": ([float(v) for v in car_pos]
-                    if car_pos is not None else None),
-        "next_wp_delta": ([float(v) for v in next_wp_delta]
-                          if next_wp_delta is not None else None),
+        "turn_ahead": (float(turn_ahead)
+                       if turn_ahead is not None and np.isfinite(turn_ahead)
+                       else None),
         "beams": (np.asarray(beams, float)
                   if beams is not None else None),
         "speed": _scalar(obs.get("airspeed")) * AIRSPEED_MAX_KPH,
@@ -463,8 +466,12 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
         "ffb": _scalar(obs.get("ffb")),
         "steering": _scalar(obs.get("steering")),
         "reward": float(reward),
+        "ideal_speed": (float(ideal_speed)
+                        if ideal_speed is not None and np.isfinite(ideal_speed)
+                        else None),
         "action": (np.asarray(action, dtype=np.float32).copy()
                    if action is not None else None),
+        "pedals": ([float(v) for v in pedals] if pedals is not None else None),
     }
 
 
@@ -489,8 +496,8 @@ class DebugWindow:
 
     def update(self, obs, action=None, reward=0.0, bev=None, outlines=None,
                centerline=None, centerline_dist=None, on_road=None,
-               waypoints=None, attack_angle=None, turn_windows=None,
-               car_pos=None, next_wp_delta=None, beams=None):
+               waypoints=None, attack_angle=None, turn_ahead=None,
+               beams=None, pedals=None, ideal_speed=None):
         """Queue one frame for the display thread (non-blocking, drop-oldest).
 
         obs: the env's Dict observation (missing channels show as 0).
@@ -516,26 +523,26 @@ class DebugWindow:
         attack_angle: the attack angle on the route centerline in degrees
         (see rig.route_attack_angle; shown in the telemetry panel, green when
         aligned, red when facing back; None when there is no route).
-        turn_windows: the route turn windows in degrees, as a (3,) list of
-        the raw (unwrapped) signed sums (see
-        rig.route_turn_windows(normalize=False); shown non-normalized in the
-        telemetry panel, --- per window when the env has no rig).
-        car_pos: the car's world position (x, y, z) (see rig.car_position;
-        shown in the telemetry panel; None when unavailable).
-        next_wp_delta: the delta (x, y, z) from the car to the next route
-        waypoint (see rig.next_waypoint_delta; shown in the telemetry panel
-        as coordinates, --- when there is no route or the env has no rig).
-        beams: the 20 beam distances the observation already carries, in [0, 1]
-        (the road-edge beams with --road-beams); the window draws those rays
-        instead of deriving LiDAR ones from the BEV.
+        turn_ahead: how sharply the route bends over the stretch of centerline
+        just ahead of the car, in signed degrees (see rig.route_turn_ahead;
+        shown in the telemetry panel; --- when the env has no rig or no route).
+        beams: the 20 beam distances the observation already carries, in [0, 1];
+        the window draws those rays instead of deriving LiDAR ones from the BEV.
+        pedals: the (throttle, brake, parking brake) the car really received, read
+        off the electrics sensor; when given the bars use it rather than decoding
+        the action, whose gear channel only carries throttle over its engaged
+        band.
+        ideal_speed: the speed the route asks for at the car's pose, in kph (see
+        core.roads.Route.ideal_speed; shown in the telemetry panel as TARGET, the
+        speed the reward's speed term is paying for; None when there is no route).
         """
         if self._closed.is_set():
             return
         enqueue_latest(self._queue,
                        _payload_from(obs, action, reward, bev, outlines,
                                      centerline, centerline_dist, on_road,
-                                     waypoints, attack_angle, turn_windows,
-                                     car_pos, next_wp_delta, beams))
+                                     waypoints, attack_angle, turn_ahead,
+                                     beams, pedals, ideal_speed))
 
     def close(self):
         """Stop the display thread and destroy the window (idempotent)."""
@@ -609,14 +616,13 @@ class DebugWindowWrapper(gym.Wrapper):
 
     def _extras(self, obs):
         """The BEV, road surface outlines, merged road centerline, route
-        waypoints, attack angle, on-road flag, route turn windows, the car's
-        world position, and the delta to the next waypoint for the window:
-        from the observation when it carries the BEV, else from the raw
-        env's rig (the obs went through BeamsWrapper; the rig keeps the last
-        BEV it rendered and derives the outlines/centerline/waypoints/attack
-        angle/on-road flag/turn windows/position/delta from its cached
-        navigraph, route and vehicle state). All extras are None when the
-        env has no rig (e.g. a replay-free dummy env)."""
+        waypoints, attack angle, on-road flag and the turn of the stretch of
+        route ahead of the car for the window: from the observation when it
+        carries the BEV, else from the raw env's rig (the obs went through
+        BeamsWrapper; the rig keeps the last BEV it rendered and derives the
+        outlines/centerline/waypoints/attack angle/on-road flag/turn from its
+        cached navigraph, route and vehicle state). All extras are None when
+        the env has no rig (e.g. a replay-free dummy env)."""
         bev = obs.get("bev")
         outlines = None
         centerline = None
@@ -624,9 +630,7 @@ class DebugWindowWrapper(gym.Wrapper):
         on_road = None
         waypoints = None
         attack_angle = None
-        turn_windows = None
-        car_pos = None
-        next_wp_delta = None
+        turn_ahead = None
         rig = getattr(self.env.unwrapped, "rig", None)
         if rig is not None:
             if bev is None:
@@ -649,21 +653,12 @@ class DebugWindowWrapper(gym.Wrapper):
                 # reuse the centerline distance just computed above (the
                 # fast-track needs it; NaN/None falls back to computing it)
                 on_road = fn(centerline_dist=centerline_dist)
-            fn = getattr(rig, "route_turn_windows", None)
+            fn = getattr(rig, "route_turn_ahead", None)
             if fn is not None:
-                # the raw (unwrapped) sums: the panel shows them
-                # non-normalized
-                turn_windows = fn(normalize=False)
-            fn = getattr(rig, "car_position", None)
-            if fn is not None:
-                # the raw world position: the panel shows metres
-                car_pos = fn(normalize=False)
-            fn = getattr(rig, "next_waypoint_delta", None)
-            if fn is not None:
-                # the raw world-coordinate delta: the panel shows metres
-                next_wp_delta = fn(normalize=False)
+                # the raw degrees: the panel shows them unsigned-normalized
+                turn_ahead = fn()
         return (bev, outlines, centerline, centerline_dist, on_road,
-                waypoints, attack_angle, turn_windows, car_pos, next_wp_delta)
+                waypoints, attack_angle, turn_ahead)
 
     def reset(self, seed=None, options=None):
         # bring the window back if it was closed (e.g. Esc) - a hosted env is
@@ -671,28 +666,32 @@ class DebugWindowWrapper(gym.Wrapper):
         self.window.reopen()
         obs, info = super().reset(seed=seed, options=options)
         bev, outlines, centerline, centerline_dist, on_road, waypoints, \
-            attack_angle, turn_windows, car_pos, next_wp_delta = \
-            self._extras(obs)
+            attack_angle, turn_ahead = self._extras(obs)
         self.window.update(obs, bev=bev, outlines=outlines,
                            centerline=centerline, centerline_dist=centerline_dist,
                            on_road=on_road, waypoints=waypoints,
-                           attack_angle=attack_angle, turn_windows=turn_windows,
-                           car_pos=car_pos, next_wp_delta=next_wp_delta,
+                           attack_angle=attack_angle, turn_ahead=turn_ahead,
                            beams=self._beams(obs))
         return obs, info
 
     def step(self, action):
         obs, reward, terminated, truncated, info = super().step(action)
         bev, outlines, centerline, centerline_dist, on_road, waypoints, \
-            attack_angle, turn_windows, car_pos, next_wp_delta = \
-            self._extras(obs)
-        self.window.update(obs, action=action, reward=reward,
+            attack_angle, turn_ahead = self._extras(obs)
+        # in human and AI mode the env sends no control at all: the action
+        # handed to step() is a placeholder, and what the car actually received
+        # is read back off the electrics sensor, so the pedal bars show that
+        applied = info.get("applied_action")
+        self.window.update(obs, action=(applied if applied is not None
+                                        else action), reward=reward,
                            bev=bev, outlines=outlines,
                            centerline=centerline, centerline_dist=centerline_dist,
                            on_road=on_road, waypoints=waypoints,
-                           attack_angle=attack_angle, turn_windows=turn_windows,
-                           car_pos=car_pos, next_wp_delta=next_wp_delta,
-                           beams=self._beams(obs))
+                           attack_angle=attack_angle, turn_ahead=turn_ahead,
+                           beams=self._beams(obs),
+                           pedals=info.get("applied_pedals"),
+                           ideal_speed=(info.get("reward_components") or {}).get(
+                               "ideal_speed_kph"))
         return obs, reward, terminated, truncated, info
 
     def close(self):

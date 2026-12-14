@@ -543,6 +543,26 @@ class BeamNGBaseEnv(gym.Env):
         return float(np.clip(wheel_position_deg(value), -self._steering_wheel_lock,
                              self._steering_wheel_lock))
 
+    def _read_pedals(self):
+        """The pedals the car actually received this tick: ``(throttle, brake,
+        parking brake)``, each 0..1, straight from the electrics sensor.
+
+        The ``*_input`` fields are the driver's pedal positions; the applied
+        values carry a non-zero baseline (``brake`` idles at ~0.3), so they are
+        not what a driver asked for. In human and AI mode nothing is sent to the
+        game, so this is the only record of how the car was driven - and it is
+        finer than the action vector, which has no throttle pedal: the gear
+        channel carries the throttle, only over its engaged band (see
+        constants.gear_value_to_throttle), so a raw pedal is a finer reading than
+        the action can express.
+        """
+        e = self.ego.sensors["electrics"]
+        return np.array([
+            float(np.clip(e.get("throttle_input", 0.0), 0.0, 1.0)),
+            float(np.clip(e.get("brake_input", 0.0), 0.0, 1.0)),
+            float(np.clip(e.get("parkingbrake_input", 0.0), 0.0, 1.0)),
+        ], dtype=np.float32)
+
     def _read_human_action(self):
         """Reconstruct the applied action from the electrics sensor.
 
@@ -557,14 +577,13 @@ class BeamNGBaseEnv(gym.Env):
         (see constants.pedals_from_action). The gear is one [0, 1] value per
         allowed gear, encoding the absolute gear the driver selected via
         ``gear_to_action`` (the nearest allowed gear) with the recorded throttle
-        as its value.
+        mapped onto the gear channel's engaged band, so reading the action back
+        recovers the throttle the driver actually used.
         """
         e = self.ego.sensors["electrics"]
         steering = steering_action_from_position(self._read_wheel_deg(),
                                                 self._steering_wheel_lock)
-        throttle = float(e.get("throttle_input", 0.0))
-        brake = float(e.get("brake_input", 0.0))
-        parkingbrake = float(e.get("parkingbrake_input", 0.0))
+        throttle, brake, parkingbrake = self._read_pedals()
         gear = int(round(float(e.get("gear", 0))))
         return np.concatenate([
             steering,

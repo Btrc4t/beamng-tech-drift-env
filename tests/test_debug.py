@@ -197,32 +197,31 @@ def test_payload_from_on_road():
 
 
 def test_payload_from_route_extras():
-    # the route turn windows, the car position and the delta to the next
-    # waypoint pass through the payload (lists of floats, or None)
+    # the attack angle and the turn of the stretch of route ahead of the car
+    # pass through the payload as floats (or None)
     p = _payload_from(_obs(bev=None), None, 0.0, None,
-                      turn_windows=[1.0, 2.0, 3.0], car_pos=[1.0, 2.0, 3.0],
-                      next_wp_delta=[4.0, 5.0, 6.0])
-    assert p["turn_windows"] == [1.0, 2.0, 3.0]
-    assert p["car_pos"] == [1.0, 2.0, 3.0]
-    assert p["next_wp_delta"] == [4.0, 5.0, 6.0]
+                      attack_angle=12.5, turn_ahead=28.6)
+    assert p["attack_angle"] == 12.5
+    assert p["turn_ahead"] == 28.6
+    p = _payload_from(_obs(bev=None), None, 0.0, None,
+                      attack_angle=float("nan"), turn_ahead=float("nan"))
+    assert p["attack_angle"] is None
+    assert p["turn_ahead"] is None
     p = _payload_from(_obs(bev=None), None, 0.0, None)
-    assert p["turn_windows"] is None
-    assert p["car_pos"] is None
-    assert p["next_wp_delta"] is None
+    assert p["attack_angle"] is None
+    assert p["turn_ahead"] is None
 
 
 def test_render_frame_route_extras():
-    # the route turn windows, the car position and the delta to the next
-    # waypoint render in the telemetry panel (values and --- placeholders)
+    # the attack angle and the turn ahead render in the telemetry panel (values
+    # and --- placeholders)
     L = make_layout(960)
     bev = np.full((BEV_N, BEV_N), 128, np.uint8)
-    for tw, car, nxt in (
-            ([90.0, 0.0, 0.0], [1.0, 2.0, 3.0], [11.0, 12.0, 13.0]),
-            ([float("nan")] * 3, None, [float("nan")] * 3),
-            (None, None, None)):
+    for attack, turn in ((12.5, 28.6), (float("nan"), float("nan")),
+                         (None, None)):
         frame = _render_frame(cv2,
-                              _payload(bev=bev, turn_windows=tw, car_pos=car,
-                                       next_wp_delta=nxt),
+                              _payload(bev=bev, attack_angle=attack,
+                                       turn_ahead=turn),
                               make_traces(), L)
         assert frame.shape == (L.height, L.width, 3)
 
@@ -370,6 +369,69 @@ def test_centerline_stays_inside_the_bev_panel():
     assert (np.abs(band.astype(int) - target).max(axis=2) <= 60).sum() > 20
 
 
+def test_wrapper_shows_the_applied_action():
+    """In AI/human mode the env sends no control, so the action handed to
+    step() is a placeholder: the window's pedal bars show what the car actually
+    received, read back from the game."""
+    applied = np.concatenate([_steering_axes(0.0, 0.25), [0.4, 0.0],
+                              gear_to_action(2, 0.05)]).astype(np.float32)
+    pedals = np.array([0.05, 0.4, 0.0], np.float32)
+
+    class _AiEnv(_FakeEnv):
+        def step(self, action):
+            return self._obs(), 0.1, False, False, {
+                "applied_action": applied,
+                "applied_pedals": pedals,
+            }
+
+    env = DebugWindowWrapper(_AiEnv())
+    seen = []
+    try:
+        env.window.update = lambda *args, **kwargs: seen.append(kwargs)
+        env.reset()
+        env.step(np.zeros(env.action_space.shape, np.float32))
+        assert seen[-1]["action"] is applied
+        assert seen[-1]["pedals"] is pedals
+    finally:
+        env.close()
+
+
+def test_wrapper_falls_back_to_the_commanded_action():
+    """An env that reports no read-back (a policy driving the car) keeps the
+    action it was sent."""
+    env = DebugWindowWrapper(_FakeEnv())
+    seen = []
+    try:
+        env.window.update = lambda *args, **kwargs: seen.append(kwargs)
+        env.reset()
+        action = np.ones(env.action_space.shape, np.float32)
+        env.step(action)
+        assert seen[-1]["action"] is action
+        assert seen[-1]["pedals"] is None
+    finally:
+        env.close()
+
+
+def test_pedal_bars_use_the_read_back_pedals():
+    """The throttle bar fills with the throttle the car really got, including one
+    below GEAR_ENGAGE, which the action's gear channel reads as none."""
+    L = make_layout(960)
+    bev = np.full((1, BEV_N, BEV_N), 128, np.uint8)
+    idle = np.zeros(STEERING_AXES + 2 + len(ALLOWED_GEARS), np.float32)
+    idle[STEERING_AXES + 2] = 0.05
+    thr_color = np.array((0, 165, 255))
+
+    def throttle_bar(frame):
+        return int((frame == thr_color).all(axis=2).sum())
+
+    decoded = _render_frame(cv2, _payload(bev=bev, action=idle),
+                            make_traces(), L)
+    with_pedals = _payload(bev=bev, action=idle, pedals=[0.05, 0.0, 0.0])
+    read_back = _render_frame(cv2, with_pedals, make_traces(), L)
+    assert throttle_bar(decoded) == 0
+    assert throttle_bar(read_back) > 20
+
+
 def test_payload_from_outlines():
     bev = np.full((1, BEV_N, BEV_N), 128, np.uint8)
     # (outline, active) tuples; a bare outline array is treated as active
@@ -407,16 +469,8 @@ def test_wrapper_extras_use_rig():
         def on_road(self, fast_track=True, centerline_dist=None):
             return True
 
-        def route_turn_windows(self, normalize=True):
-            return [90.0, 0.0, 0.0]
-
-        def car_position(self, normalize=True):
-            # the wrapper asks for the raw world position (normalize=False)
-            return [1.0, 2.0, 3.0] if not normalize else [0.1, 0.2, 0.3]
-
-        def next_waypoint_delta(self, normalize=True):
-            return [11.0, 12.0, 13.0] if not normalize else \
-                [0.11, 0.12, 0.13]
+        def route_turn_ahead(self, span=None, s=None):
+            return 28.6
 
     env = _FakeEnv()
     env.rig = _Rig()
@@ -426,7 +480,7 @@ def test_wrapper_extras_use_rig():
         # flag come from the rig
         obs = {k: v for k, v in env._obs().items() if k != "bev"}
         bev, outlines, centerline, cl_dist, on_road, waypoints, atk, \
-            turn_windows, car_pos, next_wp_delta = wrapped._extras(obs)
+            turn_ahead = wrapped._extras(obs)
         assert bev is env.rig._last_bev
         assert outlines is not None and len(outlines) == 1
         assert outlines[0][1] is True
@@ -437,12 +491,10 @@ def test_wrapper_extras_use_rig():
         assert waypoints["points"].shape == (2, 2)
         assert waypoints["state"].shape == (2,)
         assert atk == 12.5
-        assert turn_windows == [90.0, 0.0, 0.0]
-        assert car_pos == [1.0, 2.0, 3.0]
-        assert next_wp_delta == [11.0, 12.0, 13.0]
+        assert turn_ahead == 28.6
         # an obs that carries the BEV: the BEV from the obs, the rest from the rig
         bev2, outlines2, centerline2, cl_dist2, on_road2, waypoints2, atk2, \
-            turn_windows2, car_pos2, next_wp_delta2 = wrapped._extras(env._obs())
+            turn_ahead2 = wrapped._extras(env._obs())
         assert bev2 is not None
         assert len(outlines2) == len(outlines)
         np.testing.assert_allclose(outlines2[0][0], outlines[0][0])
@@ -455,8 +507,6 @@ def test_wrapper_extras_use_rig():
         np.testing.assert_array_equal(waypoints2["state"],
                                       waypoints["state"])
         assert atk2 == atk
-        assert turn_windows2 == turn_windows
-        assert car_pos2 == car_pos
-        assert next_wp_delta2 == next_wp_delta
+        assert turn_ahead2 == turn_ahead
     finally:
         wrapped.close()
