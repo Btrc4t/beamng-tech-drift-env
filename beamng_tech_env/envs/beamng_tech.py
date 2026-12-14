@@ -20,6 +20,7 @@ from beamngpy import Vehicle
 from beamngpy.logging import BNGDisconnectedError, BNGError, BNGValueError
 
 from beamng_tech_env.core.constants import (
+    AI_ARCADE_CHECK_STEPS,
     AI_SPAWN_EXCLUDE,
     DEFAULT_LEVEL,
     DEFAULT_STEERING_WHEEL_LOCK,
@@ -276,6 +277,9 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         if self.human_mode:
             self._setup_human_mode()
         elif self.ai_mode:
+            # settle the car (real time, arcade gearbox) with the AI still off:
+            # setting its mode starts it driving at once, so the handover is a
+            # separate call at the end of the reset (see _start_ai)
             self._setup_ai_mode()
         else:
             # tcom vehicles spawn in neutral with the handbrake on; release it
@@ -284,6 +288,8 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         time.sleep(1)
         if not self.free_driving:
             self.driver.pause()
+        if self.ai_mode:
+            self._start_ai()
 
     def _release_parking_brake(self, ticks=2, attempts=3):
         """Hand the car over with the handbrake off.
@@ -666,54 +672,84 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         _dbg(f"reset: human mode ready (steering wheel lock="
              f"{self._steering_wheel_lock:g} deg, physics at real time)")
 
-    def _setup_ai_mode(self):
-        """AI (synthetic) mode: hand the car to the game's built-in AI driver.
+    def _gearbox_behavior(self):
+        """The spawned car's gearbox behaviour as the game reports it ("arcade",
+        "realistic", ...)."""
+        return self.ego.queue_lua_command(
+            "return controller.mainController and "
+            "controller.mainController.gearboxBehavior or 'none'",
+            response=True)
 
-        Sets the AI mode on the spawned vehicle (beamngpy's ``Vehicle.ai``)
-        and switches the gearbox to arcade (the AI shifts for itself), then
-        runs the physics at real time, exactly like human mode. No tcom
-        Control is sent at all (a Control can reset the arcade gearbox, and
-        the AI sends its own inputs once it starts driving), so step() reads
-        the applied action back from the electrics sensor and the collector
-        records it as the episode's actions. In ``route`` mode (the default)
-        the AI is handed the env's planned route to drive (_setup_ai_route);
-        the other modes (random/span/traffic) make it wander the network.
+    def _keep_arcade_gearbox(self):
+        """Put the car back on the arcade gearbox if the game switched it off,
+        and report whether it is on arcade now.
+
+        The built-in AI needs it: with a manual gearbox it never shifts, so an
+        AI-driven car stays parked where it spawned. It comes off arcade twice -
+        when the vehicle's lua controller finishes initializing after spawn, and
+        again a second or two after the AI takes over - so AI mode re-applies it
+        at reset and every AI_ARCADE_CHECK_STEPS steps afterwards.
         """
-        ai = self.ego.ai
-        if self._ai_mode_name == "route":
-            self._setup_ai_route(ai)
-        else:
-            ai.set_mode(self._ai_mode_name)
-        if self._ai_speed is not None:
-            ai.set_speed(self._ai_speed)
-        ai.set_aggression(self._ai_aggression)
-        # the AI shifts for itself: arcade gearbox (the rig attached in
-        # realistic_manual, which is for a human or agent shifting). The
-        # vehicle's lua controller initializes after spawn and re-applies its
-        # default gearbox behavior, so a shift-mode set right after spawn is
-        # reverted (notebook 01 hit this); wait for the init to settle, then
-        # set arcade and verify it stuck
-        behavior = None
-        for _ in range(10):
-            time.sleep(0.5)
-            self.ego.set_shift_mode("arcade")
-            behavior = self.ego.queue_lua_command(
-                "return controller.mainController and "
-                "controller.mainController.gearboxBehavior or 'none'",
-                response=True)
-            if behavior == "arcade":
-                break
-        _dbg(f"reset: arcade gearbox {'set' if behavior == 'arcade' else 'NOT set (reverted?)'}")
+        if self._gearbox_behavior() == "arcade":
+            return True
+        self.ego.set_shift_mode("arcade")
+        return self._gearbox_behavior() == "arcade"
+
+    def _setup_ai_mode(self):
+        """AI (synthetic) mode: get the spawned car ready for the game's built-in AI.
+
+        Switches the gearbox to arcade (the AI shifts for itself) and runs the
+        physics at real time, exactly like human mode, but leaves the AI off:
+        setting its mode starts it driving at once, so the handover is a separate
+        call at the very end of the reset (see :meth:`_start_ai`) and the
+        episode's first observation is taken with the car still at the spawn. No
+        tcom Control is sent at all (a Control can reset the arcade gearbox, and
+        the AI sends its own inputs once it starts driving), so step() reads the
+        applied action back from the electrics sensor and the collector records it
+        as the episode's actions. In ``route`` mode (the default) the AI is handed
+        the env's planned route to drive (_setup_ai_route); the other modes
+        (random/span/traffic) make it wander the network.
+        """
+        # Run the physics at real time (1x) - see GameDriver.set_realtime
+        self.driver.set_realtime()
+        # the AI shifts for itself: arcade gearbox (the rig attached it in
+        # realistic_manual, which is for a human or agent shifting)
+        self._keep_arcade_gearbox()
         # No tcom Control at all in AI mode: a Control request can reset the
         # arcade gearbox (a gear request in arcade behavior switches it back
         # to realistic). The AI sends its own inputs (including releasing the
         # parking brake a fresh spawn engages) once it starts driving.
-        # Run the physics at real time (1x) - see GameDriver.set_realtime
-        self.driver.set_realtime()
-        _dbg(f"reset: AI mode ready (mode={self._ai_mode_name}, "
-             f"speed={self._ai_speed}, aggression={self._ai_aggression}, "
-             f"physics at real time)")
+        # arcade has to be re-applied while the physics actually runs, since
+        # that is when the game's own gearbox default comes back; it only counts
+        # as set if it survives a second read a beat later (notebook 01 hit the
+        # post-spawn revert). The AI switching the gearbox back to manual a
+        # second or two after it takes over is caught by step()'s arcade check
+        arcade = False
+        for _ in range(6):
+            arcade = self._keep_arcade_gearbox()
+            time.sleep(0.4)
+            if arcade and self._gearbox_behavior() == "arcade":
+                break
+        _dbg(f"reset: arcade gearbox {'set' if arcade else 'NOT set (reverted?)'}")
 
+    def _start_ai(self):
+        """Hand the car to the game's built-in AI, as the last thing a reset does.
+
+        Setting the AI mode (or handing it the route line) makes it start driving
+        immediately, since the game is already running freely in AI mode, so this
+        has to come after every other part of the reset: handed over early, the
+        car is already rolling by the time the episode begins.
+        """
+        ai = self.ego.ai
+        if self._ai_speed is not None:
+            ai.set_speed(self._ai_speed)
+        ai.set_aggression(self._ai_aggression)
+        if self._ai_mode_name == "route":
+            self._setup_ai_route(ai)
+        else:
+            ai.set_mode(self._ai_mode_name)
+        _dbg(f"reset: AI handed over (mode={self._ai_mode_name}, "
+             f"speed={self._ai_speed}, aggression={self._ai_aggression})")
     def _setup_ai_route(self, ai):
         """AI route mode: drive the route the env planned (the rig's route,
         set by _plan_route / _apply_route_skip - its centerline starts at
@@ -935,6 +971,12 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         if send_gear:
             self._last_sent_gear = gear
             self._last_sent_time = self.ego.state["time"]
+
+        if self.ai_mode and self._steps_since_reset % AI_ARCADE_CHECK_STEPS == 0:
+            # the AI driver switches the gearbox back to realistic manual once it
+            # settles, and with a manual gearbox it never shifts, so the car just
+            # sits at the spawn: keep re-applying arcade (see _keep_arcade_gearbox)
+            self._keep_arcade_gearbox()
 
         try:
             self._call_with_timeout(

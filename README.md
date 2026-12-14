@@ -49,7 +49,11 @@ The constructor takes:
 - `human_mode` - a person drives (wheel/pedals/keyboard); the env sends no
   control and reads the applied action back from the game
 - `ai_mode` - the game's built-in AI drives the car (for data collection;
-  `ai_speed` and `ai_aggression` tune it)
+  `ai_speed` and `ai_aggression` tune it). The car is put on the arcade
+  gearbox, which the built-in AI needs in order to shift at all, and it is
+  re-applied whenever the game switches it back. The AI is handed the car at
+  the end of the reset, since setting its mode starts it driving at once, so
+  an episode always begins at the spawn with the car parked
 - `host`, `tcom_port` - where the game's tcom server listens
   (default: `localhost`, the package's `TCOM_PORT`)
 - `launch` - launch the game if it is not running (default: true)

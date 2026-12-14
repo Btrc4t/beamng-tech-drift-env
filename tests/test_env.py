@@ -11,6 +11,7 @@ from gymnasium.utils.env_checker import check_env
 
 import beamng_tech_env  # noqa: F401  (registers the env id)
 from beamng_tech_env.core.constants import (
+    AIRSPEED_MAX_KPH,
     BEV_N,
     ROUTE_SKIP_WAYPOINTS,
     STEERING_AXES,
@@ -107,6 +108,14 @@ def test_ai_mode(ai_env, n_steps=200):
     obs, info = ai_env.reset(seed=0)
     validate_obs(ai_env, obs)
 
+    # the AI is handed the car at the end of the reset, so the episode starts
+    # parked: a car already rolling at the first observation means the AI took
+    # over while the reset was still setting the car up
+    assert obs["airspeed"] < 0.02, (
+        f"the AI started driving before the reset finished "
+        f"({obs['airspeed'] * AIRSPEED_MAX_KPH:.1f} kph at the spawn)"
+    )
+
     start = np.asarray(ai_env.unwrapped.ego.state["pos"], float)
     max_applied = 0.0
     for _ in range(n_steps):
@@ -119,6 +128,10 @@ def test_ai_mode(ai_env, n_steps=200):
             break
     end = np.asarray(ai_env.unwrapped.ego.state["pos"], float)
     distance = float(np.linalg.norm(end - start))
+    # the built-in AI cannot shift a manual gearbox, so the env has to keep the
+    # car on arcade for the AI to drive at all
+    behavior = ai_env.unwrapped._gearbox_behavior()
+    assert behavior == "arcade", f"the gearbox reverted to {behavior}"
     # the env sent no tcom Control, so a moving car proves the built-in AI
     # took over (and a non-zero applied action that it actually drove)
     assert distance > 5.0, f"the AI did not drive the car (moved {distance:.1f} m)"

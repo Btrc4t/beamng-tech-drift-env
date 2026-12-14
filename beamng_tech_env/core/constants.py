@@ -486,6 +486,11 @@ FIXED_CAR = DRIFT_CARS_6SPEED[4]
 # drive dirt tracks, so waypoints with these name prefixes are excluded from
 # AI spawns (the AI would sit still, unable to route from a dirt track)
 AI_SPAWN_EXCLUDE = ("dirttrack",)
+# how often (in steps, one step = 50 ms) AI mode re-checks the gearbox: the
+# built-in AI driver puts the gearbox back to realistic manual a second or two
+# after it takes over, and with a manual gearbox it never shifts, so the car
+# just sits where it spawned. Arcade has to be re-applied while the episode runs
+AI_ARCADE_CHECK_STEPS = 20  # (steps)
 
 # Gearbox: the action's gear is one [0, 1] value per allowed gear (see
 # action_to_gear / gear_to_action); the gear with the max value is selected,
