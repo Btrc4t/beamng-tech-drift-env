@@ -388,8 +388,8 @@ def _render_frame(cv2, p, traces, L):
     frame = np.zeros((L.height, L.width, 3), np.uint8)
     if p["bev"] is not None:
         # beam overlay: one ray per beam. The rays are the ones the policy is
-        # handed when the observation carries them (the road-edge beams with
-        # --road-beams), otherwise the LiDAR BEV's own
+        # handed when the observation carries them (--beams), otherwise the
+        # LiDAR BEV's own
         beams = p.get("beams")
         dists = (np.asarray(beams, float) * LIDAR_MAX_DIST if beams is not None
                  else bev_to_beams(p["bev"]) * LIDAR_MAX_DIST)
@@ -604,8 +604,7 @@ class DebugWindowWrapper(gym.Wrapper):
 
     def _beams(self, obs):
         """The beams the observation already carries, so the window draws the
-        rays the policy sees (the road-edge beams with --road-beams) instead of
-        recomputing the LiDAR ones."""
+        rays the policy sees instead of recomputing the LiDAR ones."""
         return obs.get("beams")
 
     def _extras(self, obs):
