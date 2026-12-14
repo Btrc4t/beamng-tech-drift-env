@@ -104,7 +104,7 @@ def test_server_default_no_debug_window():
         assert isinstance(server.env, RouteObsWrapper)
         assert isinstance(server.env.env, BeamNGTechEnv)
         # the route channels cross the network with the observation
-        for key in ("next", "attack", "turns"):
+        for key in ("attack", "turn", "speed"):
             assert key in server.env.observation_space.spaces
     finally:
         server.close()

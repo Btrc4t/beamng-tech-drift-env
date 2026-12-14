@@ -4,6 +4,7 @@ The base env is constructed directly with a fake ego (sensors + state), so
 the reward-state logic - in particular the spawn damage check that
 invalidates the saved spawn point - runs without launching BeamNG.drive.
 """
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -15,8 +16,10 @@ from beamng_tech_env.core.constants import (
     BEV_N,
     CHECKPOINT_DAMAGE,
     DAMAGE_HIT_DELTA,
+    IDEAL_SPEED_MAX_KPH,
     OFFROAD_REWARD_MULT,
     SPAWN_DAMAGE_STEPS,
+    TURN_AHEAD_M,
 )
 from beamng_tech_env.envs.base import BeamNGBaseEnv
 
@@ -602,112 +605,41 @@ def test_apply_route_skip_stops_at_sharp_turn():
         env.close()
 
 
-def test_route_turn_windows():
-    """route_turn_windows: the signed
-    cumulative heading change of the route over the next 2, 3-5 and 5-10
-    upcoming waypoints (the lookahead curvature), wrapped to [-180, 180]
-    (normalize=False: the raw sums), 0 when there are not enough
-    endpoints, and independent of the car's position except for clearing
-    the past waypoints."""
+def test_rig_turn_ahead_and_ideal_speed_read_the_route():
+    """route_turn_ahead / ideal_speed: how sharply the stretch of centerline
+    just ahead of the car bends, and the speed that bend asks for - both
+    delegated to the route's dense centerline, so the observation channel and
+    the reward's speed term see the same geometry."""
     from beamng_tech_env.core.roads import Route
 
     env = BeamNGBaseEnv()
     try:
-        # a 300 m route with a 90 deg corner at (100, 0, 0) and a 90 deg
-        # corner at (100, 100, 0)
-        pts = [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0), (100.0, 100.0, 0.0),
-               (0.0, 100.0, 0.0)]
-        route = Route.from_points(None, pts[0], pts, pts[-1])
-
-        def windows(pos, normalize=True):
-            env.rig.vehicle = _fake_ego(pos=pos)
-            return env.rig.route_turn_windows(normalize=normalize)
-
-        # no route: all 0
-        env.rig.set_route(None)
-        assert windows((0.0, 0.0, 0.0)) == pytest.approx([0.0, 0.0, 0.0])
-        env.rig.set_route(route)
-        # a straight stretch: no turn in any window
-        assert windows((0.0, 0.0, 0.0)) == pytest.approx([0.0, 0.0, 0.0])
-        # the corner is the first upcoming waypoint: the 90 deg turn is in
-        # the 1-2 window only
-        assert windows((90.0, 0.0, 0.0)) == pytest.approx([90.0, 0.0, 0.0])
-        # off the centerline: the same value (the anchor is the route
-        # segment into the first upcoming waypoint, not the car's position)
-        assert windows((90.0, 5.0, 0.0)) == pytest.approx([90.0, 0.0, 0.0])
-        # the corner is the 4th upcoming waypoint: the turn falls in the
-        # 3-5 window only
-        assert windows((60.0, 0.0, 0.0)) == pytest.approx([0.0, 90.0, 0.0])
-        # the corner is the 5th upcoming waypoint: the turn is counted in
-        # both the 3-5 and the 5-10 window (the windows overlap at 5)
-        assert windows((50.0, 0.0, 0.0)) == pytest.approx([0.0, 90.0, 90.0])
-        # near the route end (fewer than two upcoming waypoints): all 0
-        assert windows((10.0, 100.0, 0.0)) == pytest.approx([0.0, 0.0, 0.0])
-        # normalization: six 90 deg corners (the car at the start, all
-        # corners ahead) give raw sums of 180 / 270 / 90 deg over the
-        # windows, wrapped to -180 / -90 / 90
-        corner_pts = [(0.0, 0.0, 0.0)]
-        x, y, dx, dy = 0.0, 0.0, 1.0, 0.0
-        for _ in range(6):
-            x, y = x + 10.0 * dx, y + 10.0 * dy
-            corner_pts.append((x, y, 0.0))
-            dx, dy = -dy, dx
-        route5 = Route.from_points(None, corner_pts[0], corner_pts,
-                                   corner_pts[-1])
-        env.rig.set_route(route5)
-        assert windows((0.0, 0.0, 0.0)) == \
-            pytest.approx([-180.0, -90.0, 90.0])
-        assert windows((0.0, 0.0, 0.0), normalize=False) == \
-            pytest.approx([180.0, 270.0, 90.0])
-    finally:
-        env.close()
-
-
-def test_car_position_and_next_waypoint_delta():
-    """car_position / next_waypoint_delta:
-    the car's world position and the delta (world coordinates) from the car
-    to the first gate ahead of the car's progress, normalized to [-1, 1] by
-    the road network's world span (the raw world coordinates with
-    normalize=False, as shown in the debug window)."""
-    from test_roads import _navigraph_data
-
-    from beamng_tech_env.core.roads import Navigraph, Route
-
-    env = BeamNGBaseEnv()
-    try:
-        pts = [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0), (100.0, 100.0, 0.0),
-               (0.0, 100.0, 0.0)]
-        route = Route.from_points(None, pts[0], pts, pts[-1])
-        env.rig.set_route(route)
+        env.rig.set_route(Route.from_geometry(
+            None, np.array([[x, 0.0, 0.0] for x in range(0, 301, 5)])))
         env.rig.vehicle = _fake_ego(pos=(50.0, 0.0, 0.0))
-        # no navigraph cached yet: the raw world coordinates (the first
-        # gate past the car's progress is the 60 m gate, 10 m ahead)
-        assert env.rig.car_position() == pytest.approx([50.0, 0.0, 0.0])
-        assert env.rig.next_waypoint_delta() == \
-            pytest.approx([10.0, 0.0, 0.0])
-        # with a cached navigraph: normalized to [-1, 1] by the network's
-        # world span (the car 50 m right of the center, the span 108 m
-        # wide; the delta is a displacement, so scale-only)
-        nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)]))
-        env.rig._navigraph = nav
-        assert env.rig.car_position() == \
-            pytest.approx([50.0 / 54.0, 0.0, 0.0])
-        assert env.rig.next_waypoint_delta() == \
-            pytest.approx([10.0 / 54.0, 0.0, 0.0])
-        # normalize=False: the raw world coordinates (the debug window)
-        assert env.rig.car_position(normalize=False) == \
-            pytest.approx([50.0, 0.0, 0.0])
-        assert env.rig.next_waypoint_delta(normalize=False) == \
-            pytest.approx([10.0, 0.0, 0.0])
-        # no route: the delta is a NaN vector, the car position is not
+        assert env.rig.route_turn_ahead() == 0.0
+        assert env.rig.ideal_speed() == IDEAL_SPEED_MAX_KPH
+
+        # a 20 m radius quarter turn: the 10 m ahead of the car bend by
+        # 10 / 20 rad, and the corner asks for its cornering speed
+        th = math.radians(90.0)
+        t = np.linspace(0.0, th, 200)
+        arc = np.column_stack([20.0 * np.sin(t), 20.0 * (1.0 - np.cos(t)),
+                               np.zeros(200)])
+        env.rig.set_route(Route.from_geometry(None, arc))
+        env.rig.vehicle = _fake_ego(pos=tuple(arc[0]))
+        assert env.rig.route_turn_ahead() == pytest.approx(
+            math.degrees(TURN_AHEAD_M / 20.0))
+        # the mirrored arc bends the other way, so the turn is negative
+        env.rig.set_route(Route.from_geometry(
+            None, np.column_stack([arc[:, 0], -arc[:, 1], arc[:, 2]])))
+        env.rig.vehicle = _fake_ego(pos=(0.0, 0.0, 0.0))
+        assert env.rig.route_turn_ahead() == pytest.approx(
+            -math.degrees(TURN_AHEAD_M / 20.0))
+        # no route: nothing to read
         env.rig.set_route(None)
-        assert all(np.isnan(v) for v in env.rig.next_waypoint_delta())
-        assert env.rig.car_position() == \
-            pytest.approx([50.0 / 54.0, 0.0, 0.0])
-        # no vehicle: the car position is None, the delta is a NaN vector
-        env.rig.vehicle = None
-        assert env.rig.car_position() is None
-        assert all(np.isnan(v) for v in env.rig.next_waypoint_delta())
+        assert math.isnan(env.rig.route_turn_ahead())
+        assert math.isnan(env.rig.ideal_speed())
     finally:
         env.close()
 

@@ -87,7 +87,7 @@ class RemoteGameServer:
         self.env = BeamNGTechEnv(host=host, tcom_port=zmq_port + 1,
                                  launch=True, distance_cap_kmh=distance_cap_kmh,
                                  idle_spawn_chance=idle_spawn_chance)
-        # the route channels (next/attack/turns) are computed on this host
+        # the route channels (attack/turn/speed) are computed on this host
         # (the client has no rig) and cross the network with the observation;
         # a client wrapped with the same wrapper passes them through
         self.env = RouteObsWrapper(self.env)

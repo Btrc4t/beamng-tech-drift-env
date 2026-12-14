@@ -85,14 +85,16 @@ A second env id, `beamng_tech_env/BeamNGReplay-v0.39`, replays a recorded
 `beamng_tech_env/wrappers.py` adds optional channels on top of the base
 observation (the wrapped env is untouched):
 
-- `RouteObsWrapper` - the route channels, the debug window's NEXT / ATTACK /
-  TURNS normalized into `[-1, 1]`: `next` (the delta to the next route
-  waypoint (gate), per axis divided by a fixed 50 m), `attack` (the attack
-  angle on the route centerline, -180..180 deg -> -1..1) and `turns` (the
-  cumulative route turn over three lookahead windows, normalized like
-  `attack`). With no route they read the neutral (zero) values. The remote
-  game server applies it, so the channels cross the network with the
-  observation.
+- `RouteObsWrapper` - the route channels, the debug window's ATTACK / TURN /
+  TARGET normalized into `[-1, 1]`: `attack` (the attack angle on the route
+  centerline, -180..180 deg -> -1..1), `turn` (the signed turn of the next
+  `TURN_AHEAD_M` (10 m) of route centerline, the tightest radius fitted in that
+  stretch held over the whole span, normalized like `attack`; positive is a
+  left turn) and `speed` (the car's airspeed minus the speed the route asks for
+  at this pose, divided by that speed times `SPEED_TOLERANCE`, so it is at its
+  limit exactly where the speed reward for the mismatch is). With no route they
+  read the neutral (zero) values. The remote game server applies it, so the
+  channels cross the network with the observation.
 - `BeamsWrapper` - swaps the `bev` image for `beams`: 20 ultrasonic-style
   radial distances (see the module docstring). Its `source` says what those
   distances measure, on the same bearings and the same scale: the LiDAR BEV

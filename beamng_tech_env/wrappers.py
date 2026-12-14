@@ -11,14 +11,10 @@ observations from the env:
   a return in the car's region is a real obstacle (a wall right at the car's
   edge). A reading is the first return along the beam's centre ray: the grid
   the beams read is the LiDAR BEV as it is, with nothing painted behind a hit.
-  With ``source="road"`` the same 20 bearings instead measure how far the road
-  surface runs along each one before it ends, straight off the navigraph
-  ribbons the debug window outlines (core.roads.Navigraph.beam_edge_distances),
-  and fall back to the LiDAR beams once the car has left its route.
-- **route channels** (RouteObsWrapper): the delta to the next route
-  waypoint (gate), the attack angle on the route centerline, and the
-  cumulative route turn over three lookahead windows - the debug window's
-  NEXT / ATTACK / TURNS, normalized into [-1, 1].
+- **route channels** (RouteObsWrapper): the attack angle on the route
+  centerline, the turn of the stretch of route just ahead of the car, and how
+  far its airspeed is from the speed the route asks for at this pose - the
+  debug window's ATTACK / TURN / TARGET, normalized into [-1, 1].
 
 An obstacle (for the beams) is a LiDAR return more than ~15 cm above the
 local street level (curbs and sidewalks count). The street level is the zero
@@ -30,7 +26,7 @@ obstacle.
 
 Usage:
     from beamng_tech_env.wrappers import BeamsWrapper, RouteObsWrapper
-    env = RouteObsWrapper(env)     # obs: + "next" / "attack" / "turns"
+    env = RouteObsWrapper(env)     # obs: + "attack" / "turn" / "speed"
     env = BeamsWrapper(env)        # obs: "bev" swapped for "beams"
     beams = bev_to_beams(obs["bev"])  # dataset side, (T,1,64,64) -> (T,20)
 """
@@ -45,8 +41,8 @@ from beamng_tech_env.core.constants import (
     BEV_Z_RANGE,
     LIDAR_MAX_DIST,
     N_BEAMS,
-    NEXT_DELTA_MAX,
     ROUTE_ANGLE_MAX,
+    SPEED_TOLERANCE,
 )
 
 _CELL = 2.0 * LIDAR_MAX_DIST / BEV_N
@@ -200,61 +196,85 @@ class BeamsWrapper(gym.Wrapper):
 
 
 # -- route channels ----------------------------------------------------------
-# the route channels the debug window shows as NEXT / ATTACK / TURNS: the
-# delta to the next route waypoint (gate), the attack angle on the route
-# centerline, and the cumulative route turn over three lookahead windows
-ROUTE_OBS_KEYS = ("next", "attack", "turns")
+# the route channels the debug window shows as ATTACK / TURN / TARGET: the
+# attack angle on the route centerline, the turn of the stretch of centerline
+# just ahead of the car, and how far its airspeed is from the speed the route
+# asks for at this pose
+ROUTE_OBS_KEYS = ("attack", "turn", "speed")
 
 
 def route_obs_space(obs_space: gym.spaces.Dict) -> gym.spaces.Dict:
-    """A Dict observation space with the route channels added: "next" (the
-    delta to the next route waypoint, per axis / NEXT_DELTA_MAX, clipped to
-    [-1, 1]), "attack" (the attack angle, / ROUTE_ANGLE_MAX -> [-1, 1]) and
-    "turns" (the three route turn windows, / ROUTE_ANGLE_MAX -> [-1, 1])."""
+    """A Dict observation space with the route channels added, all of them
+    scalars in [-1, 1]: "attack" (the attack angle, / ROUTE_ANGLE_MAX), "turn"
+    (the signed turn of the next TURN_AHEAD_M metres of route, /
+    ROUTE_ANGLE_MAX) and "speed" (how far the airspeed is from the speed the
+    route asks for here, / that speed * SPEED_TOLERANCE)."""
     space = {k: v for k, v in obs_space.spaces.items()}
-    space["next"] = gym.spaces.Box(-1.0, 1.0, (3,), np.float32)
-    space["attack"] = gym.spaces.Box(-1.0, 1.0, (1,), np.float32)
-    space["turns"] = gym.spaces.Box(-1.0, 1.0, (3,), np.float32)
+    for key in ROUTE_OBS_KEYS:
+        space[key] = gym.spaces.Box(-1.0, 1.0, (1,), np.float32)
     return gym.spaces.Dict(space)
 
 
 def neutral_route_obs() -> dict:
     """The route channels at their neutral (no-route) values: all zeros."""
-    return {
-        "next": np.zeros(3, dtype=np.float32),
-        "attack": np.zeros(1, dtype=np.float32),
-        "turns": np.zeros(3, dtype=np.float32),
-    }
+    return {key: np.zeros(1, dtype=np.float32) for key in ROUTE_OBS_KEYS}
 
 
-def route_channels(route, pos, fwd, s=None) -> dict:
-    """The route channels (next/attack/turns, normalized into [-1, 1]) for a
+def _speed_channel(airspeed, ideal_kph) -> np.ndarray:
+    """The normalized difference between the car's airspeed and the speed the
+    route asks for (``ideal_kph``, see core.roads.Route.ideal_speed), in
+    [-1, 1]: 0 when they match, negative when the car is slower than the route
+    wants, positive when it is faster. The scale is the ideal speed times
+    SPEED_TOLERANCE - the same span across which the speed reward falls to
+    zero - so the channel is at its limit exactly where the reward for the
+    mismatch is; a pose with no speed to match (no route, or a route too short
+    to read) reads 0."""
+    if (ideal_kph is None or not np.isfinite(float(ideal_kph))
+            or float(ideal_kph) <= 0.0):
+        return np.zeros(1, np.float32)
+    ideal = float(ideal_kph)
+    if airspeed is None or not np.isfinite(float(airspeed)):
+        air = 0.0
+    else:
+        air = max(0.0, float(airspeed))
+    return np.array([np.clip((air - ideal) / (ideal * SPEED_TOLERANCE),
+                             -1.0, 1.0)], np.float32)
+
+
+def route_channels(route, pos, fwd, s=None, airspeed=None,
+                   ideal_speed=None) -> dict:
+    """The route channels (attack/turn/speed, normalized into [-1, 1]) for a
     pose, built from a core.roads.Route and the pose alone - no rig, no game.
     ``pos`` is the world position and ``fwd`` the heading vector; ``s`` is the
     pose's progress along the route as computed for this step, which says which
-    stretch of the route the attack angle is measured against (without it, the
-    nearest point decides).
+    stretch of the route the attack angle and the turn are read from (without
+    it, the nearest point decides).
 
-    "next" is the delta to the next route waypoint (the first gate ahead) per
-    axis / NEXT_DELTA_MAX (clipped), "attack" the attack angle on the route
-    centerline / ROUTE_ANGLE_MAX, and "turns" the three route turn windows /
-    ROUTE_ANGLE_MAX. NaN (no route, or the car at/past the route end) reads as
-    0, so a pose off the route observes the neutral values. The live env and
-    the offline regeneration (data.regenerate) both build the channels here,
-    so a regenerated episode's route view matches what the model saw online.
+    "attack" is the attack angle on the route centerline / ROUTE_ANGLE_MAX,
+    "turn" the signed turn of the next TURN_AHEAD_M metres of centerline /
+    ROUTE_ANGLE_MAX (positive = a left turn; the tightest radius fitted in that
+    stretch held over the whole span, so it reads the road just in front of the
+    car rather than the route over the next few gates), and "speed" how far the
+    car's ``airspeed`` (kph) is from the speed the route asks for there (see
+    :func:`_speed_channel`); ``ideal_speed`` is that speed when the caller has
+    already computed it for this step, otherwise it is read off the route. NaN
+    (no route, or a route with no usable geometry) reads as 0, so a pose off
+    the route observes the neutral values. The live env and the offline
+    regeneration (data.regenerate) both build the channels here, so a
+    regenerated episode's route view matches what the model saw online.
     """
     if route is None:
         return neutral_route_obs()
-    delta = np.asarray(route.next_waypoint_delta(pos), float)
     angle = route.attack_angle(pos, fwd, s)
-    windows = np.asarray(route.turn_windows(pos, normalize=True), float)
+    turn = route.turn_ahead(pos, s=s)
+    ideal = (float(ideal_speed) if ideal_speed is not None
+             else route.ideal_speed(pos, airspeed, s))
     obs = {
-        "next": np.clip(np.nan_to_num(delta, nan=0.0) / NEXT_DELTA_MAX,
-                        -1.0, 1.0).astype(np.float32),
         "attack": np.array([0.0 if not np.isfinite(angle)
                             else angle / ROUTE_ANGLE_MAX], np.float32),
-        "turns": np.clip(windows / ROUTE_ANGLE_MAX, -1.0,
-                         1.0).astype(np.float32),
+        "turn": np.array([0.0 if not np.isfinite(turn)
+                          else turn / ROUTE_ANGLE_MAX], np.float32),
+        "speed": _speed_channel(airspeed, ideal),
     }
     return obs
 
@@ -269,14 +289,18 @@ def route_obs(rig) -> dict:
         return neutral_route_obs()
     try:
         state = rig.vehicle.state
-        return route_channels(route, np.asarray(state["pos"], float),
-                              np.asarray(state["dir"], float))
+        pos = np.asarray(state["pos"], float)
+        airspeed = float(np.linalg.norm(state["vel"])) * 3.6
+        ideal = (rig.ideal_speed(airspeed) if hasattr(rig, "ideal_speed")
+                 else None)
+        return route_channels(route, pos, np.asarray(state["dir"], float),
+                              airspeed=airspeed, ideal_speed=ideal)
     except Exception:
         return neutral_route_obs()
 
 
 class RouteObsWrapper(gym.Wrapper):
-    """Add the route channels (next/attack/turns, see route_obs) to a Dict
+    """Add the route channels (attack/turn/speed, see route_obs) to a Dict
     observation, leaving the rest (including the BEV) untouched.
 
     The values come from the wrapped env's rig (the live env); when the obs
@@ -291,7 +315,7 @@ class RouteObsWrapper(gym.Wrapper):
 
     def _add(self, obs):
         obs = dict(obs)
-        if "next" not in obs:
+        if not all(key in obs for key in ROUTE_OBS_KEYS):
             # the wrapped env may itself be wrapped (gym.make adds
             # OrderEnforcing, which does not proxy attributes), so unwrap to
             # reach the live env's rig; an env without a rig (the replay env)

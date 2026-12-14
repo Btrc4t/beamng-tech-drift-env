@@ -329,11 +329,13 @@ DRIFT_ANGLE_SPEED_KPH = 5.0  # kph; below this, the drift angle is scaled by spe
 IMU_ACC_MAX = 20.0  # m/s^2  (~2 g per axis, covers hard drift loads)
 IMU_ANGVEL_MAX = 10.0  # rad/s
 ANGLE_MAX = 180.0  # drift angle, deg -> [-1, 1]
-# route observation channels (wrappers.RouteObsWrapper): the delta to the
-# next route waypoint (gate) per axis divided by NEXT_DELTA_MAX, and the
-# attack angle / route turn windows divided by ROUTE_ANGLE_MAX, all -> [-1, 1]
-NEXT_DELTA_MAX = 50.0  # (m) next-waypoint delta -> [-1, 1]
-ROUTE_ANGLE_MAX = 180.0  # (deg) attack angle / turn windows -> [-1, 1]
+# route observation channels (wrappers.RouteObsWrapper): the attack angle on
+# the route centerline and the turn of the stretch of route just ahead of the
+# car, both divided by ROUTE_ANGLE_MAX, and the difference between the car's
+# airspeed and the speed the route asks for at this pose, divided by that speed
+# times SPEED_TOLERANCE - the same span the speed reward falls across - all
+# -> [-1, 1]
+ROUTE_ANGLE_MAX = 180.0  # (deg) attack angle / turn ahead -> [-1, 1]
 # how far ahead of the car the route is read for the turn channel (m): the
 # curvature of the next this-many metres of centerline, so the channel says how
 # sharply the road bends just in front of the car rather than how the route
