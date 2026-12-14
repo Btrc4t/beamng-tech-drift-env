@@ -37,15 +37,24 @@ col 0 = the car's left, 1.0 = drivable. Everything here is a function of plain
 data, so it can be unit-tested without launching BeamNG.tech. The road grid is
 the road-surface reference: it marks the road cells of the road-corrected LiDAR
 BEV (obs.correct_lidar_bev) and gives the debug window its road surface
-outlines and centerline.
+outlines and centerline. The planned route is rasterized the same way
+(:func:`route_line_mask`) so it can be painted onto that BEV (obs.draw_route_line).
 """
 import heapq
+import math
 
 import numpy as np
 
 from beamng_tech_env.core.constants import (
     BEV_N,
+    CORNER_LAT_ACCEL,
+    CORNER_READ_M,
+    IDEAL_SPEED_MAX_KPH,
+    IDEAL_SPEED_MIN_KPH,
     LIDAR_MAX_DIST,
+    LOOKAHEAD_MAX_M,
+    LOOKAHEAD_MIN_M,
+    LOOKAHEAD_SPEED_FACTOR,
     ON_ROAD_TOL,
     ROAD_BEV_Z_TOL,
     ROAD_SURFACE_TOL,
@@ -58,6 +67,7 @@ from beamng_tech_env.core.constants import (
     ROUTE_PROGRESS_MAX_DIST,
     ROUTE_PROGRESS_TRACK_WINDOW,
     ROUTE_STITCH_MAX,
+    TURN_AHEAD_M,
     WAYPOINT_DEBUG_MAX_DIST,
     WAYPOINT_MERGE_DIST,
 )
@@ -1737,6 +1747,18 @@ class Route:
             return float("nan")
         return float(polyline_distances(pts, [np.asarray(pos, float)])[0])
 
+    def centerline_distance(self, pos):
+        """The distance (metres) from world position ``pos`` to the route's dense
+        centerline: how far the car strays from the line it is meant to drive
+        along. This is the corridor the reward fades across (see
+        CENTERLINE_CORRIDOR), so it is measured on the metre-spaced centerline
+        rather than the coarser waypoint polyline, and as
+        the true distance to that line rather than to its nearest sample. It is a
+        ground-plane distance: how far the car is sideways off the line, so riding
+        a slope, a bump or a raised road does not read as leaving it."""
+        pos = np.asarray(pos, float)[:2]
+        return float(polyline_distances(self._centerline[:, :2], [pos])[0])
+
     def _point_at(self, s):
         """The point on the route's polyline ``s`` metres of arc from its start,
         clamped to the route's ends."""
@@ -1905,26 +1927,12 @@ class Route:
         the car's position along the route. None when the route has no
         waypoints or the car is at/past the route end (no gates ahead).
         Unlike next_waypoint (the nearest gate by distance), this is the
-        gate the car reaches next while following the route: it anchors the
-        route lookahead (VehicleRig.route_turn_windows)."""
+        gate the car reaches next while following the route."""
         s = self.progress(pos)
         ahead = np.nonzero(self._gate_s > s)[0]
         if ahead.shape[0] == 0:
             return None
         return int(ahead[0])
-
-    def next_waypoint_delta(self, pos):
-        """The raw world-coordinate delta (x, y, z) from the position ``pos``
-        to the next gate ahead of the car's progress (see
-        next_waypoint_index): that gate's position minus ``pos``.
-        [NaN, NaN, NaN] when the route has no gate ahead (the car is at or
-        past the route end). The route channels built from this are
-        normalized in wrappers.route_channels."""
-        i = self.next_waypoint_index(pos)
-        if i is None:
-            return [float("nan")] * 3
-        pos = np.asarray(pos, float)
-        return (self._waypoints[i] - pos).tolist()
 
     def attack_angle(self, pos, fwd, s=None):
         """The attack angle (degrees, signed) on the route centerline at the
@@ -1949,41 +1957,142 @@ class Route:
         dot = float(t[0] * f[0] + t[1] * f[1])
         return float(np.degrees(np.arctan2(cross, dot)))
 
-    def turn_windows(self, pos, normalize=True):
-        """The cumulative signed angle change (degrees) of the route over the
-        three lookahead windows of the upcoming gates (the next 2, the gates
-        3-5 and the gates 5-10 in route order), each anchored on the segment
-        into the first gate ahead (see VehicleRig.route_turn_windows, which
-        delegates here). Positive = a net left turn, negative a net right one;
-        a left-right chicane cancels. With ``normalize`` each window sum is
-        wrapped to [-180, 180]. [0, 0, 0] when the route has no gates ahead or
-        fewer than three of them."""
-        i0 = self.next_waypoint_index(pos)
-        if i0 is None:
-            return [0.0, 0.0, 0.0]
-        wps = self._waypoints[i0 - 1:i0 + 10]
-        if wps.shape[0] < 3:
-            return [0.0, 0.0, 0.0]
-        # the horizontal plane only (steering is planar)
-        pts = wps[:, :2]
-        d = np.diff(pts, axis=0)
-        n = np.linalg.norm(d, axis=1)
-        if (n < 1e-9).any():
-            return [0.0, 0.0, 0.0]
-        d = d / n[:, None]
-        cross = d[:-1, 0] * d[1:, 1] - d[:-1, 1] * d[1:, 0]
-        dot = d[:-1, 0] * d[1:, 0] + d[:-1, 1] * d[1:, 1]
-        # turns[k] is the heading change at pts[k + 1] (the (k + 1)th upcoming
-        # gate, 1-based): the angle between the segments into and out of it
-        turns = np.degrees(np.arctan2(cross, dot))
-        # the windows (1-based gate numbers) 1-2, 3-5 and 5-10: the turn at
-        # gate k is turns[k - 1], so a window (a, b) sums turns[a - 1:b]
-        sums = [float(turns[0:2].sum()),
-                float(turns[2:5].sum()),
-                float(turns[4:10].sum())]
-        if normalize:
-            sums = [((s + 180.0) % 360.0) - 180.0 for s in sums]
-        return sums
+    def _centerline_arclength(self):
+        """Cumulative arc length (metres) along the dense centerline, cached:
+        the centerline is resampled every metre, so its index is nearly its arc
+        length, but the exact array keeps the lookahead window the right size
+        for a route whose samples were stitched or merged."""
+        cached = getattr(self, "_centerline_s", None)
+        if cached is None:
+            seg = np.linalg.norm(np.diff(self._centerline, axis=0), axis=1)
+            cached = np.concatenate(([0.0], np.cumsum(seg)))
+            self._centerline_s = cached
+        return cached
+
+    def lookahead(self, speed_kph=None):
+        """How far ahead of the car (metres) the route is read for the corner it
+        has to slow for: like a pure-pursuit lookahead, it grows with speed, so
+        a car approaching a bend starts seeing it earlier than one crawling at
+        it. LOOKAHEAD_MIN_M + kph * LOOKAHEAD_SPEED_FACTOR, capped at
+        LOOKAHEAD_MAX_M; with no speed given the minimum applies."""
+        if speed_kph is None or math.isnan(float(speed_kph)):
+            return LOOKAHEAD_MIN_M
+        return min(LOOKAHEAD_MAX_M,
+                   LOOKAHEAD_MIN_M + max(0.0, float(speed_kph)) * LOOKAHEAD_SPEED_FACTOR)
+
+    def _radius_fits(self, lo, hi):
+        """(radii, signs) of the turn of the centerline at each metre of arc
+        between arc lengths ``lo`` and ``hi``.
+
+        Each metre's radius is fitted to the three centerline samples
+        ``CORNER_READ_M`` metres apart on either side of it: three points on a
+        circular arc give that arc's radius whatever their spacing, so a corner
+        is read as itself instead of being averaged into the straight leading
+        into it. The sign is +1 for a left (counter-clockwise) bend, -1 for a
+        right one and 0 for a straight stretch or a stitch join, whose fitted
+        radius is infinite. Empty arrays when the route has too few samples.
+        """
+        cl = self._centerline
+        n = cl.shape[0]
+        if n < 3:
+            return np.empty(0), np.empty(0)
+        cs = self._centerline_arclength()
+        total = float(cs[-1])
+        if total <= 0.0:
+            return np.empty(0), np.empty(0)
+        lo = min(max(float(lo), 0.0), total)
+        hi = min(max(float(hi), lo), total)
+        half = CORNER_READ_M / 2.0
+        # one fit per metre of route, so the cost is bounded by the window
+        # however densely the centerline happens to be sampled
+        arcs = np.arange(lo, hi + 1e-9, 1.0)
+        if arcs.size == 0:
+            return np.empty(0), np.empty(0)
+        idx = np.clip(np.searchsorted(cs, arcs, side="right") - 1, 0, n - 1)
+        # near the route's ends the arc on one side is shorter than the fit asks
+        # for; it still reads the corner from the part of the route that exists
+        a = np.clip(np.searchsorted(cs, arcs - half, side="right") - 1, 0, n - 1)
+        c = np.clip(np.searchsorted(cs, arcs + half, side="left"), 0, n - 1)
+        ab = cl[idx] - cl[a]
+        bc = cl[c] - cl[idx]
+        ca = cl[a] - cl[c]
+        cross = ab[:, 0] * bc[:, 1] - ab[:, 1] * bc[:, 0]
+        # R = |AB| * |BC| * |CA| / (2 * |cross|): three points on a circular arc
+        # give that arc's radius whatever their spacing, so a corner is read the
+        # same way from a short or a long chord. A zero cross product is a
+        # straight stretch (or a stitch join), which has no corner to slow for
+        radii = np.linalg.norm(ab, axis=1) * np.linalg.norm(bc, axis=1) \
+            * np.linalg.norm(ca, axis=1) / (2.0 * np.maximum(np.abs(cross), 1e-9))
+        radii = np.where(np.abs(cross) <= 1e-9, math.inf, radii)
+        return radii, np.sign(cross)
+
+    def turn_radius(self, s, lookahead=None):
+        """The tightest turn radius (metres) of the route within the lookahead
+        window around arc length ``s``: every metre of route from half a
+        ``CORNER_READ_M`` behind the car to ``lookahead`` metres ahead of it gets
+        its radius fitted (see :meth:`_radius_fits`), and the smallest of those
+        is the corner the car is heading into. Reading corners that short is
+        what makes a tight bend read as itself instead of being averaged into the
+        straight leading into it, and a corner ahead of the car is in the window
+        before the car reaches it, which is what makes the ideal speed drop early.
+        Infinity for a straight (or a route with too few samples).
+        """
+        if lookahead is None:
+            lookahead = LOOKAHEAD_MIN_M
+        radii, _ = self._radius_fits(float(s) - CORNER_READ_M / 2.0,
+                                     float(s) + float(lookahead))
+        if radii.size == 0:
+            return math.inf
+        radius = float(np.min(radii))
+        return math.inf if math.isinf(radius) else max(radius, 1.0)
+
+    def turn_ahead(self, pos, span=TURN_AHEAD_M, s=None):
+        """How sharply the route bends over the ``span`` metres of centerline
+        ahead of the car, in signed degrees (positive = a left turn), read
+        exactly off the dense centerline instead of off the gates: the tightest
+        radius fitted within that stretch (see :meth:`_radius_fits`) is held over
+        the whole ``span``, so a straight reads 0, a 20 m radius reads ~29 deg
+        over 10 m, and a hairpin saturates at 180. NaN when the route has no
+        usable centerline. ``s`` is the car's progress along the route as already
+        computed for this step; without it the nearest centerline sample decides.
+        This is the ``turn`` observation channel (see wrappers.route_channels).
+        """
+        if self._centerline is None or self._centerline.shape[0] < 3:
+            return float("nan")
+        if s is None or math.isnan(float(s)):
+            s = self.progress(pos)
+        radii, signs = self._radius_fits(float(s), float(s) + float(span))
+        if radii.size == 0:
+            return float("nan")
+        k = int(np.argmin(radii))
+        radius = float(radii[k])
+        if math.isinf(radius):
+            return 0.0
+        turn = math.degrees(float(span) / max(radius, 1.0)) * float(signs[k])
+        return float(min(180.0, max(-180.0, turn)))
+
+    def ideal_speed(self, pos, speed_kph=None, s=None):
+        """The speed (kph) the route asks for at the car's position: the cornering
+        speed of the tightest radius within the lookahead window (see
+        :meth:`turn_radius`), sqrt(CORNER_LAT_ACCEL * radius), clamped to
+        [IDEAL_SPEED_MIN_KPH, IDEAL_SPEED_MAX_KPH] so a straight reads as the
+        ceiling and a hairpin as a floor. ``s`` is the car's progress along the
+        route as already computed for this step (see progress_on_route); without
+        it the nearest centerline sample decides. ``speed_kph`` only sets the
+        lookahead, not the answer: the faster the car, the earlier a bend counts.
+        NaN when the route has no usable centerline.
+        """
+        cl = self._centerline
+        if cl is None or cl.shape[0] < 3:
+            return float("nan")
+        if s is None or math.isnan(float(s)):
+            s = self.progress(pos)
+        radius = self.turn_radius(s, self.lookahead(speed_kph))
+        if math.isinf(radius):
+            return IDEAL_SPEED_MAX_KPH
+        return min(IDEAL_SPEED_MAX_KPH,
+                   max(IDEAL_SPEED_MIN_KPH,
+                       math.sqrt(CORNER_LAT_ACCEL * radius) * 3.6))
 
     def tail(self, waypoint_index):
         """A new route starting at waypoint ``waypoint_index`` (0-based):

@@ -5,15 +5,24 @@ to the roads within a horizontal limit of the car (including intersecting
 roads, not just the one the car is on); ``roads_to_bev`` rasterizes them onto
 a grid; ``car_grid_axes`` gives the world vectors for the grid axes.
 """
+import math
+
 import numpy as np
 import pytest
 
 from beamng_tech_env.core.constants import (
     BEV_N,
+    CORNER_LAT_ACCEL,
+    IDEAL_SPEED_MAX_KPH,
+    IDEAL_SPEED_MIN_KPH,
     LIDAR_MAX_DIST,
+    LOOKAHEAD_MAX_M,
+    LOOKAHEAD_MIN_M,
+    LOOKAHEAD_SPEED_FACTOR,
     ROUTE_DIVERGENCE_MAX,
     ROUTE_PROGRESS_MAX_DIST,
     TRAVEL_ALIGN_MIN_KPH,
+    TURN_AHEAD_M,
     WAYPOINT_DEBUG_MAX_DIST,
     WAYPOINT_MERGE_DIST,
 )
@@ -1100,10 +1109,23 @@ def test_route_tangent():
         (0, 0, 0)) is None
 
 
+def test_route_centerline_distance_is_a_ground_plane_distance():
+    """How far the car is off the line it is meant to drive, measured sideways:
+    the distance is to the dense centerline, not to its waypoint polyline, and a
+    car on the line but high above it (a ramp, a raised road, a hop) is still on
+    it, so the corridor the reward fades across is not broken by height."""
+    nav = _navigraph_data([((0, 0, 0), (100, 0, 0), 3.5, "A", "J")])
+    route = Route.from_points(nav, (0, 0, 0), [(0, 0, 0), (100, 0, 0)], (100, 0, 0))
+    assert route.centerline_distance((55.0, 2.0, 0.0)) == pytest.approx(2.0)
+    assert route.centerline_distance((50.0, 0.0, 10.0)) == pytest.approx(0.0)
+    assert route.centerline_distance((50.0, 3.0, 100.0)) == pytest.approx(3.0)
+    # past either end of the line the distance is to its end, not negative
+    assert route.centerline_distance((-10.0, 0.0, 0.0)) == pytest.approx(10.0)
+
+
 def test_route_next_waypoint_index():
-    # next_waypoint_index is the first gate ahead of the car's progress
-    # (the lookahead anchor for VehicleRig.route_turn_windows): unlike
-    # next_waypoint (the nearest gate by distance), it follows the route
+    # next_waypoint_index is the first gate ahead of the car's progress:
+    # unlike next_waypoint (the nearest gate by distance), it follows the route
     # order
     nav = Navigraph(_navigraph_data([
         ((0, 0, 0), (100, 0, 0), 3.5, "A", "J"),
@@ -1228,33 +1250,15 @@ def test_route_from_geometry_keeps_the_recorded_gates():
 
 def test_route_channel_queries():
     # the pose-only route queries (the raw units the route channels are built
-    # from): the delta to the next gate, the attack angle, the turn windows
+    # from): the attack angle and the turn of the stretch of line ahead
     straight = Route.from_geometry(
         None, np.array([[x, 0.0, 0.0] for x in range(0, 301, 10)]))
-    assert straight.next_waypoint_delta((5.0, 0.0, 0.0)) == [5.0, 0.0, 0.0]
-    # at the route end there is no gate ahead
-    assert np.isnan(straight.next_waypoint_delta((300.0, 0.0, 0.0))[0])
     assert straight.attack_angle((5.0, 0.0, 0.0), (1.0, 0.0, 0.0)) == pytest.approx(0.0)
     assert straight.attack_angle((5.0, 0.0, 0.0), (0.0, 1.0, 0.0)) == pytest.approx(90.0)
     assert straight.attack_angle((5.0, 0.0, 0.0), (-1.0, 0.0, 0.0)) == pytest.approx(180.0)
     assert np.isnan(straight.attack_angle((5.0, 0.0, 0.0), (0.0, 0.0, 0.0)))
     # a straight route turns nowhere
-    assert straight.turn_windows((5.0, 0.0, 0.0)) == [0.0, 0.0, 0.0]
-    # a route turning left 30 deg at every gate: the windows (gates 1-2, 3-5
-    # and 5-10) sum to 60, 90 and 30 deg; normalizing wraps them to [-180, 180]
-    pts = [(0.0, 0.0, 0.0)]
-    for deg in range(0, 180, 30):
-        th = np.radians(deg)
-        pts.append((pts[-1][0] + 10 * np.cos(th), pts[-1][1] + 10 * np.sin(th),
-                    0.0))
-    pts = np.array(pts)
-    curve = Route.from_geometry(None, pts, pts, 10.0 * np.arange(len(pts)))
-    windows = curve.turn_windows((0.0, 0.0, 0.0), normalize=False)
-    assert windows == pytest.approx([60.0, 90.0, 30.0], abs=1e-6)
-    assert curve.turn_windows((0.0, 0.0, 0.0)) == pytest.approx(windows,
-                                                                abs=1e-6)
-    # past the last gate there is nothing ahead: no turns
-    assert curve.turn_windows((pts[-1][0], pts[-1][1], 0.0)) == [0.0, 0.0, 0.0]
+    assert straight.turn_ahead((5.0, 0.0, 0.0)) == 0.0
 
 
 def _straight_planner(start, end):
@@ -1784,3 +1788,97 @@ def test_route_line_anchors_on_the_stretch_the_car_is_on():
     mask = route_line_mask(_hairpin_line(), (0.0, 6.0, 0.0))
     assert mask[:, 32].any()  # the leg the car sits on
     assert not mask[:, 36].any()  # the outbound leg, six metres off it
+
+
+def _circle_line(radius, angle_deg, steps=400):
+    """A circular arc of ``radius`` metres turning ``angle_deg`` degrees, sampled
+    finely enough to stand for the corner a planned route runs through."""
+    th = math.radians(angle_deg)
+    t = np.linspace(0.0, th, steps)
+    return np.column_stack([radius * np.sin(t), radius * (1.0 - np.cos(t)),
+                            np.zeros(steps)])
+
+
+def test_ideal_speed_is_the_ceiling_on_a_straight():
+    route = Route.from_geometry(None, np.array([(x, 0.0, 0.0)
+                                                for x in range(401)], float))
+    assert math.isinf(route.turn_radius(200.0, 30.0))
+    assert route.ideal_speed((200.0, 0.0, 0.0), 60.0, s=200.0) == IDEAL_SPEED_MAX_KPH
+
+
+def test_ideal_speed_follows_the_corner_radius():
+    """The tighter the bend, the slower the route asks for, down to the floor a
+    hairpin gets so the car is never asked to stand still."""
+    ideals = []
+    for radius in (10.0, 20.0, 40.0):
+        line = _circle_line(radius, 90.0)
+        route = Route.from_geometry(None, line)
+        s = radius * math.radians(90.0) / 2.0  # the car mid-corner
+        mid = line[int(round(s / route.length * (line.shape[0] - 1)))]
+        ideals.append(route.ideal_speed(mid, 60.0, s=s))
+        assert route.turn_radius(s, route.lookahead(60.0)) == pytest.approx(radius, rel=1e-3)
+    assert ideals[0] < ideals[1] < ideals[2]
+    assert ideals[1] == pytest.approx(math.sqrt(CORNER_LAT_ACCEL * 20.0) * 3.6)
+    assert ideals[2] < IDEAL_SPEED_MAX_KPH
+
+
+def test_ideal_speed_floors_at_a_hairpin():
+    line = _circle_line(4.0, 180.0)
+    route = Route.from_geometry(None, line)
+    assert route.turn_radius(route.length / 2.0, route.lookahead(60.0)) < 5.0
+    assert route.ideal_speed(line[200], 60.0, s=route.length / 2.0) == IDEAL_SPEED_MIN_KPH
+
+
+def test_ideal_speed_slows_for_a_corner_that_is_still_ahead():
+    """A straight that runs into a tight corner: the car starts being asked to
+    slow down while the corner is still in front of it, not only once it is in
+    it."""
+    line = np.vstack([np.array([(x, 0.0, 0.0) for x in range(101)], float),
+                      _circle_line(10.0, 90.0) + (100.0, 0.0, 0.0)])
+    route = Route.from_geometry(None, line)
+    far = route.ideal_speed((40.0, 0.0, 0.0), 60.0, s=40.0)
+    near = route.ideal_speed((95.0, 0.0, 0.0), 60.0, s=95.0)
+    assert far == IDEAL_SPEED_MAX_KPH
+    assert near < far
+
+    # the same spot, read by a faster car: its longer lookahead already reaches
+    # the corner, so it is asked to slow while a slower one is not
+    crawling = route.ideal_speed((60.0, 0.0, 0.0), 20.0, s=60.0)
+    fast = route.ideal_speed((60.0, 0.0, 0.0), 120.0, s=60.0)
+    assert crawling == IDEAL_SPEED_MAX_KPH
+    assert fast < crawling
+
+
+def test_lookahead_grows_with_speed():
+    route = Route.from_geometry(None, np.array([(x, 0.0, 0.0)
+                                                for x in range(201)], float))
+    assert route.lookahead() == LOOKAHEAD_MIN_M
+    assert route.lookahead(0.0) == LOOKAHEAD_MIN_M
+    assert route.lookahead(100.0) == pytest.approx(
+        LOOKAHEAD_MIN_M + 100.0 * LOOKAHEAD_SPEED_FACTOR)
+    # past the cap a faster car does not read the whole map ahead of it
+    assert route.lookahead(1000.0) == LOOKAHEAD_MAX_M
+
+
+def test_turn_ahead_is_the_curvature_of_the_span_ahead():
+    """The turn channel reads the road just in front of the car, exactly: the
+    tightest radius fitted over the span, held over the whole span, signed by
+    the way the road bends."""
+    line = _circle_line(20.0, 90.0)
+    route = Route.from_geometry(None, line)
+    s = 5.0
+    pos = line[int(round(s / route.length * (line.shape[0] - 1)))]
+    assert route.turn_ahead(pos, s=s) == pytest.approx(
+        math.degrees(TURN_AHEAD_M / 20.0))
+    # the same arc mirrored is a right turn, so the channel is negative
+    mirrored = np.column_stack([line[:, 0], -line[:, 1], line[:, 2]])
+    right = Route.from_geometry(None, mirrored)
+    assert right.turn_ahead((pos[0], -pos[1], 0.0), s=s) == pytest.approx(
+        -math.degrees(TURN_AHEAD_M / 20.0))
+    # a straight has no radius to read: no turn
+    straight = Route.from_geometry(None, [(x, 0.0, 0.0) for x in range(101)])
+    assert straight.turn_ahead((50.0, 0.0, 0.0), s=50.0) == 0.0
+    # a bend tighter than the span is asked to turn more than a half turn,
+    # and the channel stops at one
+    hairpin = Route.from_geometry(None, _circle_line(3.0, 180.0))
+    assert hairpin.turn_ahead(hairpin.centerline[0], s=0.0) == 180.0

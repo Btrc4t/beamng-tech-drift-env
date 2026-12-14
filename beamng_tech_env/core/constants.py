@@ -41,6 +41,37 @@ DISTANCE_REWARD_MAX_DELTA = DISTANCE_REWARD_MAX_KMH / 3.6 * TICK_DT  # m per tic
 # to DRIFT_REWARD_MAX per step
 DRIFT_REWARD_PCT = 0.25
 DRIFT_REWARD_MAX = 0.8  # reward ceiling from drifting in a single step
+# route speed (the pure-pursuit-style term in reward.compute_reward): the route
+# has an ideal speed for where it is - the ceiling on a straight, lower the
+# tighter the corner coming up - and the step pays for matching it rather than
+# for going as fast as possible. The ideal speed is the cornering speed of the
+# tightest radius within the lookahead window, sqrt(CORNER_LAT_ACCEL * radius),
+# clamped to this band so a hairpin never asks for a standstill and a long
+# straight never asks for more than the car can hold
+IDEAL_SPEED_MAX_KPH = 90.0  # kph, the ideal speed of a straight
+IDEAL_SPEED_MIN_KPH = 30.0  # kph, the ideal speed of the tightest corner
+# the lateral acceleration (m/s^2) a corner of a given radius is taken at:
+# 8 m/s^2 puts a 20 m corner at ~45 kph and a 40 m one at ~64 kph, and a long
+# straight (radius in the hundreds of metres) at the ceiling
+CORNER_LAT_ACCEL = 8.0
+# how far ahead of the car the route is read for its tightest corner, growing
+# with speed like a pure-pursuit lookahead (MIN + kph * FACTOR metres, capped at
+# MAX): the car has to start slowing for a corner while it is still ahead of it
+LOOKAHEAD_MIN_M = 12.0
+LOOKAHEAD_SPEED_FACTOR = 0.3  # metres of lookahead per kph
+LOOKAHEAD_MAX_M = 60.0
+# the length of route (metres of arc) a corner is read from: each point in the
+# lookahead window gets its radius fitted to the samples this far on either side
+# of it, which is short enough to read a tight corner as itself instead of
+# averaging it into the straight leading into it
+CORNER_READ_M = 10.0
+# the speed-matching term: SPEED_REWARD_MAX when the car's airspeed equals the
+# route's ideal speed, falling linearly to 0 once it is that much (a fraction of
+# the ideal speed) over or under it. Half the ideal speed is generous enough to
+# let a drift carry through a corner while still punishing a car that floors it
+# on a straight or stalls out in a bend
+SPEED_REWARD_MAX = 0.5
+SPEED_TOLERANCE = 0.5
 # reward deadband: a total whose absolute value is below this is rounded to 0.
 # It is meant for the per-step jitter of a parked car (a parked car drifts well
 # under a centimetre of route progress, which at WAYPOINT_RATE is under 0.01 of
@@ -303,6 +334,11 @@ ANGLE_MAX = 180.0  # drift angle, deg -> [-1, 1]
 # attack angle / route turn windows divided by ROUTE_ANGLE_MAX, all -> [-1, 1]
 NEXT_DELTA_MAX = 50.0  # (m) next-waypoint delta -> [-1, 1]
 ROUTE_ANGLE_MAX = 180.0  # (deg) attack angle / turn windows -> [-1, 1]
+# how far ahead of the car the route is read for the turn channel (m): the
+# curvature of the next this-many metres of centerline, so the channel says how
+# sharply the road bends just in front of the car rather than how the route
+# shapes up over the next few gates
+TURN_AHEAD_M = 10.0  # (m)
 AIRSPEED_MAX_KPH = 300.0  # kph -> [0, 1]
 BEV_N_RAW = 256  # LiDAR BEV grid size: the grid the point cloud is binned into
 BEV_N = 64       # the BEV the observation uses (BEV_N_RAW downscaled to it)

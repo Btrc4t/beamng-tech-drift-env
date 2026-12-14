@@ -28,6 +28,7 @@ from beamng_tech_env.core.constants import (
     ON_ROAD_FAST_TRACK_DIST,
     ROAD_BEV_Z_TOL,
     ROUTE_PROGRESS_MAX_DIST,
+    TURN_AHEAD_M,
     wheel_position_deg,
 )
 from beamng_tech_env.core.obs import (
@@ -796,6 +797,28 @@ class VehicleRig:
             pass
         return float("nan")
 
+    def ideal_speed(self, speed_kph=None, s=None):
+        """The speed (kph) the route asks for at the car's pose when a route is
+        set (core.roads.Route.ideal_speed): the cornering speed of the tightest
+        bend within a lookahead that grows with speed, so a straight reads as
+        IDEAL_SPEED_MAX_KPH and a corner as less. NaN when there is no route (or
+        the vehicle state is unavailable). ``speed_kph`` is the car's airspeed,
+        which only sets how far ahead the bend is read; it is read from the state
+        when not given. ``s`` is the car's progress along the route as already
+        computed for this step, so the bend is read from the stretch the car is
+        really driving. The reward's speed term uses this (see
+        reward.compute_reward)."""
+        try:
+            if self.vehicle is not None and self._route is not None:
+                state = self.vehicle.state
+                pos = np.asarray(state["pos"], float)
+                if speed_kph is None:
+                    speed_kph = float(np.linalg.norm(state["vel"])) * 3.6
+                return float(self._route.ideal_speed(pos, speed_kph, s))
+        except Exception:
+            pass
+        return float("nan")
+
     def next_waypoint_dist(self):
         """The distance (metres) from the car to the nearest route waypoint
         (gate) when a route is set (core.roads.Route.next_waypoint). NaN when
@@ -875,66 +898,25 @@ class VehicleRig:
                 np.asarray(state["dir"], float), s))
         except Exception:
             return float("nan")
-    def route_turn_windows(self, normalize=True):
-        """The cumulative signed angle change (degrees) of the route over the
-        three lookahead windows of the upcoming waypoints (the gates ahead of
-        the car's progress, in route order): the next 2 waypoints, waypoints
-        3-5 and waypoints 5-10 (see core.roads.Route.turn_windows, which does
-        the math). Positive = a net left / counter-clockwise turn, negative a
-        net right one; a left-right chicane cancels. With ``normalize`` (the
-        default) each window sum is wrapped to [-180, 180]; otherwise the raw
-        (unwrapped) sums are returned (shown in the debug window).
-        [0, 0, 0] when there is no route (or the vehicle state is unavailable)
-        or fewer than two upcoming waypoints."""
+    def route_turn_ahead(self, span=TURN_AHEAD_M, s=None):
+        """How sharply the route bends over the ``span`` metres of centerline
+        ahead of the car, in signed degrees (positive = a left turn), read off
+        the route's own dense centerline (core.roads.Route.turn_ahead) rather
+        than off its gates: the tightest radius fitted within that stretch held
+        over the whole span, so a straight reads 0 and a hairpin saturates at
+        180. NaN when there is no route (or the vehicle state is unavailable).
+        ``s`` is the car's progress along the route as computed for this step;
+        without it the nearest centerline sample decides. This and the attack
+        angle are the route channels the observation carries."""
         try:
             if self.vehicle is None or self._route is None:
-                return [0.0, 0.0, 0.0]
-            return self._route.turn_windows(
+                return float("nan")
+            return float(self._route.turn_ahead(
                 np.asarray(self.vehicle.state["pos"], float),
-                normalize=normalize)
+                span=span, s=s))
         except Exception:
-            return [0.0, 0.0, 0.0]
-    def car_position(self, normalize=True):
-        """The car's world position (x, y, z)
-        from the latest State snapshot: normalized to [-1, 1] per axis by
-        the road network's world span (Navigraph.normalize_world) when
-        normalize (the default); the raw world position with
-        normalize=False (shown in the debug window) or when the navigraph
-        is not cached yet. None when the vehicle state is unavailable."""
-        try:
-            if self.vehicle is None:
-                return None
-            pos = np.asarray(self.vehicle.state["pos"], float)
-            if normalize and self._navigraph is not None:
-                return self._navigraph.normalize_world(pos)
-            return pos.tolist()
-        except Exception:
-            return None
+            return float("nan")
 
-    def next_waypoint_delta(self, normalize=True):
-        """The delta (x, y, z) from the
-        car's world position to the next route waypoint (the first gate ahead
-        of the car's progress, see Route.next_waypoint_index): the next
-        waypoint's world position minus the car's (core.roads.Route
-        computes it). Normalized to [-1, 1] per axis by the road network's
-        world span (Navigraph.normalize_world, scale only - it is a
-        displacement, not a position) when normalize (the default); the raw
-        world-coordinate delta with normalize=False (shown in the debug
-        window) or when the navigraph is not cached yet. [NaN, NaN, NaN] when
-        there is no route (or the vehicle state is unavailable) or the car is
-        at/past the route end (no gates ahead). Unlike next_waypoint_dist
-        (the nearest gate by distance), this is the gate the car reaches next
-        while following the route."""
-        try:
-            if self.vehicle is None or self._route is None:
-                return [float("nan")] * 3
-            delta = self._route.next_waypoint_delta(
-                np.asarray(self.vehicle.state["pos"], float))
-            if normalize and self._navigraph is not None:
-                return self._navigraph.normalize_world(delta, center=False)
-            return delta
-        except Exception:
-            return [float("nan")] * 3
     def route_geometry(self):
         """The route's world-coordinate geometry for offline recording / video
         rendering: a dict with ``centerline`` (N, 3), ``waypoints`` (M, 3) and
