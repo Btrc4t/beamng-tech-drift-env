@@ -99,7 +99,7 @@ def test_nothing_asked_means_nothing_applied():
 def test_out_of_bounds_pedals_are_clamped():
     # SB3 clips sampled actions, but the decoder is defensive anyway
     assert pedals_from_action(
-        _action(-1.0, 2.0, [3.0] * len(ALLOWED_GEARS))
+        _action(-1.0, 2.0, [0.0, 3.0, 0.0, 0.0, 0.0])
     ) == pytest.approx((1.0, 0.0, 0.0))
 
 
@@ -138,6 +138,39 @@ def test_a_no_throttle_gear_is_not_neutral():
 def test_neutral_is_all_zeros():
     assert gear_to_action(0, 1.0).tolist() == [0.0] * len(ALLOWED_GEARS)
     assert action_to_gear([GEAR_MIN * 0.5] * len(ALLOWED_GEARS)) == 0
+
+
+def test_a_tied_gear_request_drives_nothing():
+    """A saturated policy ties every gear at 1.0, and a tie selects no gear, so
+    the throttle that rides on the gear channel is shut as well: the engine can
+    not be revved with the gearbox in neutral."""
+    saturated = _action(0.0, 0.0, [1.0] * len(ALLOWED_GEARS))
+    assert action_to_gear(saturated[STEERING_AXES + 2:]) == 0
+    assert pedals_from_action(saturated) == pytest.approx((0.0, 0.0, 0.0))
+    # a tie between two gears is just as unselected as a tie between all of them
+    tied = _action(0.0, 0.0, [0.0, 1.0, 1.0, 0.0, 0.0])
+    assert action_to_gear(tied[STEERING_AXES + 2:]) == 0
+    assert pedals_from_action(tied) == pytest.approx((0.0, 0.0, 0.0))
+
+
+@pytest.mark.parametrize("brake,parkingbrake", [(0.0, 0.0), (0.5, 0.0), (0.0, 0.5)])
+def test_a_tie_does_not_slip_a_throttle_past_the_pedals(brake, parkingbrake):
+    # the parking brake and the brake are still read from their own channels; a
+    # tied gear only means no drive, it does not silence the other pedals
+    action = _action(brake, parkingbrake, [1.0] * len(ALLOWED_GEARS))
+    throttle, applied_brake, applied_pb = pedals_from_action(action)
+    assert throttle == 0.0
+    assert (applied_brake, applied_pb) == pytest.approx((brake, parkingbrake))
+
+
+@pytest.mark.parametrize("brake,parkingbrake", [(0.0, 0.0), (0.5, 0.0), (0.0, 0.5)])
+def test_no_selected_gear_never_means_throttle(brake, parkingbrake):
+    """Whatever the pedals ask for, a gear-less action cannot deliver throttle."""
+    for gears in ([0.0] * len(ALLOWED_GEARS), [1.0] * len(ALLOWED_GEARS),
+                  [GEAR_MIN * 0.5] * len(ALLOWED_GEARS)):
+        action = _action(brake, parkingbrake, gears)
+        assert action_to_gear(action[STEERING_AXES + 2:]) == 0
+        assert pedals_from_action(action)[0] == 0.0
 
 
 def test_the_engage_threshold_is_two_tenths():

@@ -532,6 +532,26 @@ GEAR3_MIN_AIRSPEED_KPH = 15.0  # kph
 GEAR4_MIN_AIRSPEED_KPH = 40.0  # kph
 
 
+def _gear_selection(gear_actions):
+    """The gear the action's gear channels select, as ``(gear, value)``: the
+    absolute gear and the value of the channel that won it.
+
+    No selection is ``(0, 0.0)``: every channel below GEAR_MIN, or an exact tie
+    at the top (see action_to_gear). This is the single place the gear and the
+    throttle are read, so a gear that is not selected carries no throttle.
+    """
+    gear_actions = np.asarray(gear_actions, float)
+    if gear_actions.size == 0:
+        return 0, 0.0
+    best = float(gear_actions.max())
+    if best < GEAR_MIN:
+        return 0, 0.0
+    selected = np.flatnonzero(gear_actions == best)
+    if selected.size > 1:
+        return 0, 0.0  # ambiguous: no gear is selected
+    return ALLOWED_GEARS[int(selected[0])], best
+
+
 def action_to_gear(gear_actions):
     """Map the action's gear vector (one [0, 1] value per allowed gear) to an
     absolute gear.
@@ -544,14 +564,7 @@ def action_to_gear(gear_actions):
     action bounds, so a saturated policy ties several gears at 1.0 and argmax's
     first index would then always mean reverse.
     """
-    gear_actions = np.asarray(gear_actions, float)
-    best = float(gear_actions.max())
-    if best < GEAR_MIN:
-        return 0
-    selected = np.flatnonzero(gear_actions == best)
-    if selected.size > 1:
-        return 0  # ambiguous: no gear is selected
-    return ALLOWED_GEARS[int(selected[0])]
+    return _gear_selection(gear_actions)[0]
 
 
 def gear_value_to_throttle(gear_value):
@@ -596,24 +609,32 @@ def gear_to_action(gear, throttle=1.0):
     return vec
 
 
-def pedals_from_action(action):
+def pedals_from_action(action, mask=None):
     """The throttle, brake and parking brake an action commands.
 
     The action is [steering axes, brake, parking brake, one value per allowed
     gear]: there is no throttle pedal. The gear channel is the throttle request:
     its engaged band [GEAR_ENGAGE, 1.0] spans the whole throttle range (see
     gear_value_to_throttle), so the throttle is shut below GEAR_ENGAGE and
-    reaches 1.0 only at a fully pushed gear. The parking brake competes with that
-    throttle: it is released when the throttle is at least as strong, and
-    otherwise it stays on and keeps the throttle shut. The brake pedal still shuts
-    the throttle when it is at least as strong as it.
+    reaches 1.0 only at a fully pushed gear. The throttle rides on the gear that
+    is actually selected, so an action that selects no gear - nothing above
+    GEAR_MIN, or a tie at the top - drives nothing: the engine cannot be revved
+    with the gearbox in neutral. ``mask`` is the gear_mask of the current
+    airspeed; when given, the gears it blocks are dropped from the selection
+    before the throttle is read, so the pedals match the gear the env sends.
+    The parking brake competes with that throttle: it is released when the
+    throttle is at least as strong, and otherwise it stays on and keeps the
+    throttle shut. The brake pedal still shuts the throttle when it is at least
+    as strong as it.
     """
     a = np.asarray(action, float)
     brake = float(np.clip(a[STEERING_AXES], 0.0, 1.0))
     parkingbrake = float(np.clip(a[STEERING_AXES + 1], 0.0, 1.0))
     gear_actions = np.clip(a[STEERING_AXES + 2:], 0.0, 1.0)
-    best = float(gear_actions.max())
-    throttle = gear_value_to_throttle(best)
+    if mask is not None:
+        gear_actions = gear_actions * mask
+    _, gear_value = _gear_selection(gear_actions)
+    throttle = gear_value_to_throttle(gear_value)
 
     if parkingbrake > throttle:
         throttle = 0.0

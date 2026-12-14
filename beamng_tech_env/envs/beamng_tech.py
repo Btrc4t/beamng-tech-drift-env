@@ -925,22 +925,18 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         lock = self._steering_wheel_lock or DEFAULT_STEERING_WHEEL_LOCK
         wheel_deg = steering_position_from_action(action[:STEERING_AXES], lock)
         steering = wheel_deg / lock
-        # There is no throttle pedal: the gear channel carries the throttle
-        # request (see constants.pedals_from_action). Its engaged band
-        # [GEAR_ENGAGE, 1.0] spans the whole throttle range; a lower gear request
-        # stays engaged but has its throttle shut, and the parking brake can take
-        # over when it is stronger than the throttle.
-        throttle, brake, parkingbrake = pedals_from_action(action)
-        # Absolute gear: the gear vector is one [0, 1] value per allowed gear
-        # (reverse and 1st-4th); the max picks the gear, no gear above GEAR_MIN
-        # means neutral; the game clamps the result to the car's range. The gears
-        # that are invalid at the current airspeed are masked out (see gear_mask)
-        # so the agent can't select them (e.g. reverse while moving forward, or
-        # 4th at low speed). The throttle comes from the unmasked vector, so a
-        # masked gear request can still rev the engine instead of silently
-        # stalling it.
+        # Absolute gear and throttle come off the same gear channels: one [0, 1]
+        # value per allowed gear (reverse and 1st-4th), the max picks the gear, no
+        # gear above GEAR_MIN means neutral, and the game clamps the result to the
+        # car's range. The gears invalid at the current airspeed are masked out
+        # (see gear_mask) before either is read, so the agent can't select them
+        # (e.g. reverse while moving forward, or 4th at low speed) and a request
+        # that selects no gear at all gets no throttle either: with the gearbox in
+        # neutral there is nothing for the throttle to drive.
         airspeed_kph = float(np.linalg.norm(self.ego.state["vel"]) * 3.6)
-        gear = action_to_gear(action[STEERING_AXES + 2:] * gear_mask(airspeed_kph))
+        mask = gear_mask(airspeed_kph)
+        throttle, brake, parkingbrake = pedals_from_action(action, mask)
+        gear = action_to_gear(action[STEERING_AXES + 2:] * mask)
 
         if not self.free_driving and self._last_is_shifting:
             # The gearbox is mid-shift: the game's shift state machine needs a
@@ -1053,6 +1049,12 @@ class BeamNGTechEnv(BeamNGBaseEnv):
             # sensor (fresh after the tick)
             info["applied_action"] = self._read_human_action()
             info["applied_pedals"] = self._read_pedals()
+        else:
+            # the pedals this step actually commanded, after the mask and the
+            # shift-hold rules: the raw action alone can ask for a gear that the
+            # airspeed mask or the tie rule rejects, and decoding it would show a
+            # throttle the car never received
+            info["applied_pedals"] = [throttle, brake, parkingbrake]
         self._last_info = info
         self.driver.reset_hang_count()
 

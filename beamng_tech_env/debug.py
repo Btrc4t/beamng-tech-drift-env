@@ -307,8 +307,10 @@ def _draw_panel(cv2, frame, p, traces, L):
     pedals = p.get("pedals")
     if a is not None or pedals is not None:
         if pedals is not None:
-            # what the driver - a person or the built-in AI - actually applied
-            # this tick, read straight off the electrics sensor
+            # the pedals the car was actually commanded with this tick: read off
+            # the electrics sensor for a person or the built-in AI, and taken
+            # from the airspeed mask and the shift rules for an agent, so the
+            # bars never show a throttle the gearbox was not in
             throttle, brake, parkingbrake = (
                 float(np.clip(v, 0.0, 1.0)) for v in pedals[:3])
         elif a is not None:
