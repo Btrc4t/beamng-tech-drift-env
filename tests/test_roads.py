@@ -1705,6 +1705,56 @@ def test_gates_of_a_doubled_back_route_are_crossed_once():
     assert int((states == 1).sum()) >= 4
 
 
+def test_overlaps_find_every_stretch_the_route_drives_twice():
+    """Route.overlaps compares every point of the route against every other point
+    that lands within ROUTE_DOUBLE_DIST of it in the world, so a fold is found
+    wherever it lies - at the start, in the middle - and not just between gates.
+    The two stretches of a fold are reported as their arc extents. A route that
+    crosses its own path at a right angle, passes 25 m beside a part of itself,
+    runs under a bridge over it, or merely touches itself at one point is not
+    driving that ground twice."""
+    route = Route.from_geometry(None, [(0.0, 0.0, 0.0), (50.0, 0.0, 0.0),
+                                       (0.0, 0.0, 0.0), (0.0, 50.0, 0.0)])
+    folds = route.overlaps()
+    assert len(folds) == 1
+    assert folds[0] == pytest.approx((0.0, 40.0, 60.0, 95.0), abs=10.0)
+
+    # a spur in the middle of the route folds back over the ground 200 m in
+    spur = Route.from_geometry(None, [(0.0, 0.0, 0.0), (200.0, 0.0, 0.0),
+                                      (260.0, 0.0, 0.0), (200.0, 0.0, 0.0),
+                                      (200.0, 60.0, 0.0)])
+    folds = spur.overlaps()
+    assert len(folds) == 1
+    a_start, a_end, b_start, b_end = folds[0]
+    assert 0.0 < a_start < 200.0 < a_end < b_start < b_end < spur.length
+
+    crossing = Route.from_geometry(None, [(0.0, 0.0, 0.0), (40.0, 0.0, 0.0),
+                                          (40.0, 40.0, 0.0), (0.0, 40.0, 0.0),
+                                          (0.0, -20.0, 0.0)])
+    assert crossing.overlaps() == []
+
+    parallel = Route.from_geometry(None, [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0),
+                                          (110.0, 25.0, 0.0), (210.0, 25.0, 0.0)])
+    assert parallel.overlaps() == []
+
+    bridge = Route.from_geometry(None, [(0.0, 0.0, 0.0), (50.0, 0.0, 0.0),
+                                        (60.0, 0.0, 10.0), (110.0, 0.0, 10.0)])
+    assert bridge.overlaps() == []
+
+    # a 6 m spur: ground the route touches but does not drive twice, since the
+    # two stretches are only 10 m of arc apart
+    touch = Route.from_geometry(None, [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0),
+                                       (110.0, 0.0, 0.0), (104.0, 0.0, 0.0),
+                                       (104.0, 50.0, 0.0)])
+    assert touch.overlaps() == []
+    assert Route.from_geometry(None, [(0.0, 0.0, 0.0), (600.0, 0.0, 0.0)]) \
+        .overlaps() == []
+
+    # widening the search to the BEV range finds stretches the car sees in one
+    # scan even when they are not the same ground
+    assert len(parallel.overlaps(max_dist=LIDAR_MAX_DIST)) == 1
+
+
 def test_tangent_reads_past_a_short_stitch_join():
     """The game's polyline can join the car to the nearest graph node with a
     sub-metre segment that points back at the car. A car sitting on that stitch

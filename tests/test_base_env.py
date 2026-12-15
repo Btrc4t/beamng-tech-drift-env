@@ -446,51 +446,44 @@ def test_apply_route_skip_leaves_a_forward_route_whole():
         env.close()
 
 
-def test_route_doubles_detects_a_u_turn():
-    """_route_doubles is True where a waypoint sits within ROUTE_DOUBLE_DIST
-    metres of an earlier waypoint it is not directly connected to (at least
-    ROUTE_DOUBLE_MIN_GAP in between) and the two stretches point more than
-    ROUTE_SKIP_TURN_ANGLE apart. Ordinary gate spacing is not a doubling, a
-    route that keeps going forward - even one that loops around a block and
-    passes within 20 m of its own path at a right angle - is not either, and the
-    last waypoint has no outgoing stretch to compare."""
-    from beamng_tech_env.core.constants import (
-        ROUTE_DOUBLE_DIST,
-        ROUTE_DOUBLE_MIN_GAP,
-        ROUTE_SKIP_TURN_ANGLE,
-    )
+def test_leading_detour_reads_the_whole_route_for_a_double_back():
+    """_leading_detour finds a fold anywhere in the route's opening stretch, not
+    only between neighbouring gates: an out and back over the same ground is cut
+    where the route comes back, a route that merely crosses its own path at a
+    right angle is not a fold at all, and a fold beyond the cut limit leaves the
+    opening whole."""
+    from beamng_tech_env.core.roads import Route
     from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
 
     env = BeamNGTechEnv()
-    args = (ROUTE_DOUBLE_DIST, ROUTE_SKIP_TURN_ANGLE, ROUTE_DOUBLE_MIN_GAP)
+    try:
+        # out 30 m, a hairpin, back 30 m over the same road, then off to the goal
+        back = [(0.0, 0.0, 0.0), (-10.0, 0.0, 0.0), (-20.0, 0.0, 0.0),
+                (-30.0, 0.0, 0.0), (-20.0, 0.0, 0.0), (-10.0, 0.0, 0.0),
+                (0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (20.0, 0.0, 0.0)]
+        route = Route.from_points(None, back[0], back, back[-1])
+        assert route.overlaps()
+        cut = env._leading_detour(route, 29)
+        assert cut is not None
+        assert route.tail(cut).overlaps() == []
 
-    # out 30 m, a hairpin, back 30 m, then off the other way
-    back = np.array([(0.0, 0.0, 0.0), (-10.0, 0.0, 0.0), (-20.0, 0.0, 0.0),
-                     (-30.0, 0.0, 0.0), (-20.0, 0.0, 0.0), (-10.0, 0.0, 0.0),
-                     (0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (20.0, 0.0, 0.0)])
-    assert not env._route_doubles(back, 1, *args)   # nothing is that far back yet
-    assert not env._route_doubles(back, 3, *args)   # the hairpin: the turn, not a return
-    assert env._route_doubles(back, 4, *args)       # level with the outward stretch
-    assert env._route_doubles(back, 6, *args)       # back at the waypoint it started at
-    assert env._route_doubles(back, 7, *args)
-    assert not env._route_doubles(back, 8, *args)   # no stretch leaves it
+        # a route that loops around a block and crosses its own path at a right
+        # angle never ran over that ground in the same direction
+        cross = [(0.0, 0.0, 0.0), (40.0, 0.0, 0.0), (40.0, 40.0, 0.0),
+                 (0.0, 40.0, 0.0), (0.0, -20.0, 0.0)]
+        route = Route.from_points(None, cross[0], cross, cross[-1])
+        assert route.overlaps() == []
+        assert env._leading_detour(route, 29) is None
 
-    # a straight route never doubles
-    straight = np.array([(10.0 * i, 0.0, 0.0) for i in range(9)])
-    assert not any(env._route_doubles(straight, i, *args) for i in range(1, 8))
-
-    # a loop around a 30 m block: waypoint 15 lands on a spot the route ran
-    # through, but it crosses it at a right angle rather than turning back
-    loop = np.array([(0.0, 0.0, 0.0), (0.0, 10.0, 0.0), (0.0, 20.0, 0.0),
-                     (0.0, 30.0, 0.0), (0.0, 40.0, 0.0), (0.0, 50.0, 0.0),
-                     (0.0, 60.0, 0.0), (10.0, 60.0, 0.0), (20.0, 60.0, 0.0),
-                     (30.0, 60.0, 0.0), (30.0, 50.0, 0.0), (30.0, 40.0, 0.0),
-                     (30.0, 30.0, 0.0), (20.0, 30.0, 0.0), (10.0, 30.0, 0.0),
-                     (0.0, 30.0, 0.0), (-10.0, 30.0, 0.0), (-10.0, 20.0, 0.0),
-                     (-10.0, 10.0, 0.0)])
-    assert np.linalg.norm(loop[15] - loop[3]) <= ROUTE_DOUBLE_DIST
-    assert env._segment_angle(loop, 15, 3) == 90.0
-    assert not env._route_doubles(loop, 15, *args)
+        # the fold here is 300 m in: past ROUTE_SKIP_WAYPOINTS gates, so the
+        # opening is driven whole rather than cut
+        far = [(0.0, 0.0, 0.0), (400.0, 0.0, 0.0), (450.0, 0.0, 0.0),
+               (400.0, 0.0, 0.0), (400.0, 60.0, 0.0)]
+        route = Route.from_points(None, far[0], far, far[-1])
+        assert route.overlaps()
+        assert env._leading_detour(route, 29) is None
+    finally:
+        env.close()
 
 
 
@@ -724,11 +717,12 @@ class _StubNav:
         return np.abs(self._pins[:, 0] - float(start[0]))
 
 
-def test_next_pin_draws_a_random_pin():
-    """route_random picks the route goal from the ranked pins instead of always
-    the farthest one: every pin can win, so consecutive episodes get different
-    routes, while an env with route_random=False still plans to the farthest.
-    A pin the chain already ran through is skipped either way."""
+def test_goal_pins_start_with_a_random_pin():
+    """route_random begins the plan at a rank-weighted random pin instead of always
+    the farthest one, so consecutive episodes get different routes, while an env
+    with route_random=False starts at the farthest. Either way the rest of the
+    ranked pins follow, so a route the planner cannot use is replaced by the next
+    one without re-searching the network."""
     from beamng_tech_env.envs import beamng_tech as bt
 
     nav = _StubNav()
@@ -738,20 +732,19 @@ def test_next_pin_draws_a_random_pin():
         env = bt.BeamNGTechEnv(route_random=True)
         try:
             env.np_random = np.random.default_rng(seed)
-            drawn.add(env._next_pin(nav, (0.0, 0.0, 0.0), []))
+            drawn.add(env._goal_pins(nav, (0.0, 0.0, 0.0))[0])
         finally:
             env.close()
     assert drawn != {(1500.0, 0.0, 0.0)}
 
-    # the same env without route_random always takes the farthest pin
+    # the same env without route_random always starts at the farthest pin
     env = bt.BeamNGTechEnv(route_random=False)
     try:
         env.np_random = np.random.default_rng(1)
-        assert env._next_pin(nav, (0.0, 0.0, 0.0), []) == (1500.0, 0.0, 0.0)
-        # a visited pin is still skipped, random or not
-        env.route_random = True
-        assert env._next_pin(nav, (0.0, 0.0, 0.0), [(1500.0, 0.0, 0.0)]) in {
-            (1000.0, 0.0, 0.0), (500.0, 0.0, 0.0)}
+        goals = env._goal_pins(nav, (0.0, 0.0, 0.0))
+        assert goals[0] == (1500.0, 0.0, 0.0)
+        assert sorted(goals) == [(500.0, 0.0, 0.0), (1000.0, 0.0, 0.0),
+                                 (1500.0, 0.0, 0.0)]
     finally:
         env.close()
 
@@ -801,12 +794,11 @@ def test_spawn_pose_falls_back_to_scenario_waypoints():
         env.close()
 
 
-def test_plan_route_chains_short_legs(monkeypatch):
-    """A leg shorter than ROUTE_MIN_LENGTH is kept and the search continues from
-    its destination: the legs join into one route that grows until a full
-    60 s episode cannot traverse it (the tail after the start skip is at least
-    ROUTE_MIN_LENGTH)."""
-    from beamng_tech_env.core.constants import ROUTE_MIN_LENGTH, ROUTE_SKIP_WAYPOINTS
+def test_plan_route_plans_one_route_to_one_pin(monkeypatch):
+    """A route is a single path, never a chain of legs: when the first pin's route
+    is too short the planner does not join a leg onto it, it plans a whole new
+    route to the next ranked pin, and keeps the longest of them when none is long
+    enough."""
     from beamng_tech_env.core.roads import Route
     from beamng_tech_env.envs import beamng_tech as bt
 
@@ -824,22 +816,21 @@ def test_plan_route_chains_short_legs(monkeypatch):
         monkeypatch.setattr(bt, "plan_route_game", fake_plan)
         monkeypatch.setattr(bt, "get_navigraph",
                             lambda bng, refresh=False: _StubNav())
+        monkeypatch.setattr(bt.time, "sleep", lambda s: None)
         env._plan_route((0.0, 0.0, 0.0))
-        # 1500 m, then 1000 m searched from the first goal: neither leg is long
-        # enough on its own, the chain is
-        assert calls["n"] == 2
-        assert env.rig.route.length == pytest.approx(2500.0)
-        assert env._route_goal == (500.0, 0.0, 0.0)
-        assert env.rig.route.tail(ROUTE_SKIP_WAYPOINTS).length >= ROUTE_MIN_LENGTH
+        # 1500 m, then 1000 m, then 500 m: each pin gets its own plan, and the
+        # longest of them is kept since none reaches ROUTE_MIN_LENGTH
+        assert calls["n"] == 3
+        assert env.rig.route.length == pytest.approx(1500.0)
+        assert env._route_goal == (1500.0, 0.0, 0.0)
     finally:
         env.close()
 
 
-def test_plan_route_keeps_chain_when_continuation_fails(monkeypatch):
-    """When the chain cannot be continued (no path from its destination), the
-    legs already joined are kept (a short route still works - the episode just
-    ends at the goal) rather than raising."""
-    from beamng_tech_env.core.constants import ROUTE_PLAN_ATTEMPTS
+def test_plan_route_skips_a_pin_whose_route_doubles_back(monkeypatch):
+    """A route that runs back over ground it already drove is passed over for the
+    next ranked pin, so the rig gets a route the progress anchor can read as one
+    line rather than two."""
     from beamng_tech_env.core.roads import Route
     from beamng_tech_env.envs import beamng_tech as bt
 
@@ -850,19 +841,52 @@ def test_plan_route_keeps_chain_when_continuation_fails(monkeypatch):
 
         def fake_plan(bng, nav, start, end):
             calls["n"] += 1
-            if calls["n"] > 2:   # the game finds no path from the chain's end
-                return None
+            if calls["n"] == 1:
+                # 2 km along the road and 2 km back over the same ground
+                pts = [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0), (0.0, 0.0, 0.0)]
+                return Route.from_points(None, start, pts, end)
             pts = [(start[0] + (end[0] - start[0]) * i / 10.0, 0.0, 0.0)
                    for i in range(11)]
             return Route.from_points(None, start, pts, end)
 
         monkeypatch.setattr(bt, "plan_route_game", fake_plan)
         monkeypatch.setattr(bt, "get_navigraph",
-                            lambda bng, refresh=False: _StubNav(3, 300.0))
+                            lambda bng, refresh=False: _StubNav(3, 2000.0))
         monkeypatch.setattr(bt.time, "sleep", lambda s: None)
         env._plan_route((0.0, 0.0, 0.0))
-        assert calls["n"] == ROUTE_PLAN_ATTEMPTS
-        assert env.rig.route.length == pytest.approx(1500.0)
+        assert calls["n"] == 2
+        assert env._route_goal == (4000.0, 0.0, 0.0)
+        assert env.rig.route.overlaps() == []
+    finally:
+        env.close()
+
+
+def test_plan_route_keeps_the_least_doubled_route(monkeypatch):
+    """When no ranked pin gives a route free of doubling, the one that doubles back
+    least is used rather than failing: a route that retraces its own path still
+    drives, the episode just has an ambiguous stretch in it."""
+    from beamng_tech_env.core.roads import Route
+    from beamng_tech_env.envs import beamng_tech as bt
+
+    env = bt.BeamNGTechEnv(route_random=False)
+    try:
+        env.np_random = np.random.default_rng(0)
+        calls = {"n": 0}
+
+        def fake_plan(bng, nav, start, end):
+            calls["n"] += 1   # every route goes out and back over the same road
+            out = [(start[0] + (end[0] - start[0]) * i / 10.0, 0.0, 0.0)
+                   for i in range(11)]
+            return Route.from_points(None, start, out, start)
+
+        monkeypatch.setattr(bt, "plan_route_game", fake_plan)
+        monkeypatch.setattr(bt, "get_navigraph",
+                            lambda bng, refresh=False: _StubNav(3, 1000.0))
+        monkeypatch.setattr(bt.time, "sleep", lambda s: None)
+        env._plan_route((0.0, 0.0, 0.0))
+        assert env.rig.route.overlaps()
+        assert env._route_goal == (3000.0, 0.0, 0.0)
+        assert env.rig.route.length == pytest.approx(6000.0)
     finally:
         env.close()
 

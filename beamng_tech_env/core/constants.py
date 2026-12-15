@@ -96,12 +96,10 @@ WAYPOINT_DEBUG_MAX_DIST = 100.0  # (m of route)
 # at the same point of the route.
 # The provably doubled-back opening is always cut first: the route is walked
 # forward and cut at the first waypoint (of at most ROUTE_SKIP_WAYPOINTS) where
-# it either turns more than ROUTE_SKIP_TURN_ANGLE or doubles back: a waypoint
-# within ROUTE_DOUBLE_DIST metres of an earlier one it is not directly connected
-# to - at least ROUTE_DOUBLE_MIN_GAP waypoints in between - with the two
-# stretches pointing more than ROUTE_SKIP_TURN_ANGLE apart, so a route that only
-# crosses its own path is not a doubling. A tail that doubles back again is cut
-# the same way. On top of that a random number of further waypoints is skipped,
+# it either turns more than ROUTE_SKIP_TURN_ANGLE, or at the turnaround of the
+# earliest stretch the route runs back over (see ROUTE_DOUBLE_DIST and
+# core.roads.Route.overlaps below). A tail that doubles back again is cut the
+# same way. On top of that a random number of further waypoints is skipped,
 # so each episode starts partway down its route - a cut is only taken when the
 # tail it leaves is still longer than ROUTE_MIN_LENGTH, so a full episode cannot
 # traverse it. The two together never exceed ROUTE_SKIP_WAYPOINTS. The car then
@@ -110,15 +108,36 @@ WAYPOINT_DEBUG_MAX_DIST = 100.0  # (m of route)
 ROUTE_SKIP_WAYPOINTS = 29
 # the waypoint turn (deg) that counts as the end of the backwards segment
 ROUTE_SKIP_TURN_ANGLE = 90.0
-# how close (metres) a waypoint has to be to an earlier, unconnected waypoint of
-# the route for the pair to count as a return over ground the route already ran
-# through. Gates are about 10 m apart, so waypoints ROUTE_DOUBLE_MIN_GAP apart are
-# only this close when the route has folded back on itself
+# how close (metres) two stretches of the same route have to be for the route to
+# be counted as running back over ground it already ran through. The car's BEV
+# scan reaches LIDAR_MAX_DIST metres in every direction, so stretches further
+# apart than this never land in the same scan; stretches this close are the
+# "two routes" the debug window shows
 ROUTE_DOUBLE_DIST = 20.0
-# the number of waypoints that must lie between the pair for it to count: two
-# directly connected waypoints are always closer than ROUTE_DOUBLE_DIST, so the
-# gap in between is what turns the proximity into a doubling rather than a turn
-ROUTE_DOUBLE_MIN_GAP = 3
+# the whole-route version of the same check (core.roads.Route.overlaps): every
+# point of the route's dense centerline is matched against every other point that
+# lands in the same patch of world - the points are bucketed into a grid of cells
+# ROUTE_DOUBLE_DIST wide - instead of only the gates, so a fold that falls
+# between gates is still found. Two points are a fold when they are within
+# ``max_dist`` of each other in the world, at the same height (a road under a
+# bridge is not the same ground), more than ROUTE_DOUBLE_ARC metres of arc apart
+# (the points either side of any point are always close, so proximity alone says
+# nothing), and running along nearly the same line, whichever way each stretch
+# points: a route that only crosses its own path at a junction is not a fold
+ROUTE_DOUBLE_ARC = 30.0  # (m of arc)
+# how far (deg) the two stretches may be from parallel and still be the same
+# ground: an out and back (180 deg apart) and a retrace in the same direction
+# (0 deg apart) both count, a crossing at a right angle does not
+ROUTE_DOUBLE_TURN_ANGLE = 45.0  # (deg from parallel)
+ROUTE_DOUBLE_Z_TOL = 3.0  # (m of height)
+# the spacing (metres of centerline) the fold check samples the route at: fine
+# enough to catch a fold one BEV window can show, coarse enough to keep the
+# search cheap on a several kilometre route
+ROUTE_DOUBLE_SAMPLE = 5.0  # (m of centerline)
+# the length (metres of ground) a fold has to have on both of its stretches to
+# count: a route that brushes a part of itself at one point is not ground the car
+# drives twice
+ROUTE_DOUBLE_RUN = 20.0  # (m)
 # route length: the driven route (after the start skip) must be long enough
 # that a full EPISODE_TIMEOUT run cannot traverse it, so an episode ends on
 # the timer rather than at the route end; _plan_route retries with fresh
@@ -128,8 +147,8 @@ ROUTE_DOUBLE_MIN_GAP = 3
 # a 60 s episode covers.
 ROUTE_MAX_SPEED = 60.0  # m/s (~216 kph, above the fixed car's top speed)
 ROUTE_MIN_LENGTH = (ROUTE_MAX_SPEED / 2) * EPISODE_TIMEOUT  # 1800 m
-# route planning: the max random goals _plan_route tries before settling
-# for the longest route found (or giving up - no route)
+# route planning: the max goal pins _plan_route tries before settling for the
+# cleanest, longest route found (or giving up - no route)
 ROUTE_PLAN_ATTEMPTS = 10
 # route pins: an episode's route is no longer built from the level's scenario
 # waypoints. The road network is cut into pins - every road segment longer than

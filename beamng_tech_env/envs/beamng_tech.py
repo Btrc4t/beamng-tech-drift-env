@@ -32,7 +32,6 @@ from beamng_tech_env.core.constants import (
     RENDER_FPS,
     RESET_TIMEOUT,
     ROUTE_DOUBLE_DIST,
-    ROUTE_DOUBLE_MIN_GAP,
     ROUTE_MIN_LENGTH,
     ROUTE_PLAN_ATTEMPTS,
     ROUTE_SKIP_TURN_ANGLE,
@@ -83,10 +82,9 @@ class BeamNGTechEnv(BeamNGBaseEnv):
     route_random:
         Pick each episode's route goal at random from the pins the env drops on
         the road network instead of always the farthest one, so consecutive
-        episodes run a different route (see _next_pin). Routes stay long: a
-        goal that is too close is chained with further legs until the route
-        reaches ROUTE_MIN_LENGTH. Set it to False to route every episode to the
-        farthest pin, which repeats the same route.
+        episodes run a different route (see _goal_pins). The draw is weighted by
+        how far the pin is, so routes stay long; a goal whose route is too short
+        or doubles back on itself is passed over for the next ranked pin.
     """
 
     def __init__(self, render_mode=None, human_mode=False, ai_mode=False,
@@ -99,7 +97,7 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                         launch=launch, distance_cap_kmh=distance_cap_kmh,
                         idle_spawn_chance=idle_spawn_chance)
         self.level = level
-        # how each episode's route goal is chosen (see _next_pin)
+        # how each episode's route goal is chosen (see _goal_pins)
         self.route_random = bool(route_random)
         # AI mode settings (beamngpy's Vehicle.ai): True means the "span"
         # mode (drive the whole road network); a string selects a specific
@@ -374,66 +372,52 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                   if float(dist[i]) < float("inf")]
         return ranked or None
 
-    def _next_pin(self, nav, start, visited):
-        """The goal of a route leg starting at ``start``: by default the farthest
-        pin by road distance from ``start`` that the chain has not used yet (see
-        _ranked_pins), and the farthest one again when every pin has already been
-        used. Skipping the visited pins keeps a chained route from turning
-        straight back over the segment it just crossed.
-
-        With ``route_random`` the goal is drawn from the unvisited pins with a
-        weight that falls off with rank (1/rank of the distance order): the
-        farthest pin is still the most likely goal, so routes stay long, but any
-        pin can win, so each episode's route is a different one. A goal that
-        turns out too short is chained with further legs by _plan_route, so the
-        route still reaches ROUTE_MIN_LENGTH. None when the road network offers
-        no reachable pin at all."""
+    def _goal_pins(self, nav, start):
+        """The pins an episode's route can end at, in the order the planner tries
+        them: the farthest reachable one first, down to the nearest (see
+        _ranked_pins). With ``route_random`` the order starts at a rank-weighted
+        draw (1/rank of the distance order) instead of the farthest pin, so a far
+        pin is still the most likely goal but any pin can win, and carries on from
+        there in distance order. Empty when the road network offers no reachable
+        pin at all."""
         goals = self._ranked_pins(nav, start)
         if not goals:
-            return None
-        pool = [pos for pos in goals
-                if not any(float(np.linalg.norm(np.asarray(pos, float)
-                                               - np.asarray(v, float))) <= 1.0
-                           for v in visited)]
-        if not pool:
-            return goals[0]
-        if self.route_random and len(pool) > 1:
-            weights = 1.0 / np.arange(1, len(pool) + 1, dtype=np.float64)
-            index = int(self.np_random.choice(len(pool),
-                                             p=weights / weights.sum()))
-            return pool[index]
-        return pool[0]
-
+            return []
+        if self.route_random and len(goals) > 1:
+            weights = 1.0 / np.arange(1, len(goals) + 1, dtype=np.float64)
+            draw = int(self.np_random.choice(len(goals),
+                                            p=weights / weights.sum()))
+            return goals[draw:] + goals[:draw]
+        return goals
     def _plan_route(self, spawn_pos):
-        """Plan a route from the spawn pin across the road network to another
-        pin, deferring the pathfinding to the game (core.roads.plan_route_game
-        runs the game's own map.getPointToPointPath, the same function the
-        in-game route planner and navigation use, with the game's parameters)
-        and hand the result to the rig, which serves the live centerline /
-        waypoint / distance queries from it. Deferring to the game keeps the
-        route identical to the in-game navigation (our own Dijkstra used a
-        simpler cost model and node snapping, which could combine road
-        sections with different headings). The goal is the farthest pin by road
-        distance (see _ranked_pins), or a rank-weighted random one when the env
-        was built with route_random, so the route is long and the "too short"
-        retries are rare. The route must also be long
-        enough that a full episode (EPISODE_TIMEOUT at half the car's top
-        speed) cannot traverse it: the car drives the tail after the start skip
-        (see _apply_route_skip), so the length check applies to the tail. A leg
-        that is too short is not thrown away: the search continues from that
-        leg's destination and the legs are joined (core.roads.Route.extend), so
-        the route grows along the road network until it is long enough. Past
-        ROUTE_PLAN_ATTEMPTS the longest route built is kept (a short route still
-        works, the episode just ends at the goal). The navigraph is fetched once and cached
+        """Plan the episode's route across the road network from the spawn pin to
+        another pin, deferring the pathfinding to the game (core.roads.
+        plan_route_game runs the game's own map.getPointToPointPath, the same
+        function the in-game route planner and navigation use, with the game's
+        parameters) and hand the result to the rig, which serves the live
+        centerline / waypoint / distance queries from it. Deferring to the game
+        keeps the route identical to the in-game navigation (our own Dijkstra used
+        a simpler cost model and node snapping, which could combine road sections
+        with different headings).
+
+        The route is one path, never a chain of legs: a joined leg takes the route
+        back over ground it has already driven, and two stretches of one route that
+        land in the same BEV window read as two routes in the debug window and
+        leave the progress anchor unsure which of them the car is on (see
+        core.roads.Route.overlaps). The goal is the farthest pin by road distance
+        (see _ranked_pins), or a rank-weighted random one when the env was built
+        with route_random, so routes stay long and every episode's differs. A goal
+        whose route is shorter than ROUTE_MIN_LENGTH (measured on the tail the car
+        drives after the start skip, see _apply_route_skip) or doubles back is
+        passed over for the next ranked pin; after ROUTE_PLAN_ATTEMPTS pins the
+        least doubled, longest route found is kept (a short route still works, the
+        episode just ends at the goal). The navigraph is fetched once and cached
         (core.roads.get_navigraph) for the route's geometry. If every attempt
-        fails, raise _RoutePlanningFailed so the reset re-runs once (the
-        worst case) before giving up - the rig then has no route (no
-        centerline, NaN distance), never a fallback centerline."""
-        best = None
-        route = None
-        start = spawn_pos
-        visited = []  # the goal pins the chain already ran through
-        goal = None
+        fails, raise _RoutePlanningFailed so the reset re-runs once (the worst
+        case) before giving up - the rig then has no route (no centerline, NaN
+        distance), never a fallback centerline."""
+        best = None  # (too short, folds, length, route, goal): the fall-back route
+        goals = None
         failed = False
         for attempt in range(ROUTE_PLAN_ATTEMPTS):
             if attempt and failed:
@@ -446,47 +430,49 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                 refresh = attempt > 0 or self._nav_refresh_pending
                 self._nav_refresh_pending = False
                 nav = get_navigraph(self.beamng, refresh=refresh)
-                goal = self._next_pin(nav, start, visited)
-                if goal is None:
+                if goals is None:
+                    goals = self._goal_pins(nav, spawn_pos)
+                if not goals or attempt >= len(goals):
                     _dbg(f"reset: route planning attempt {attempt + 1} "
-                         "found no reachable pin")
+                        "found no reachable pin")
                     failed = True
                     continue
-                leg = plan_route_game(self.beamng, nav, start, goal)
+                goal = goals[attempt]
+                route = plan_route_game(self.beamng, nav, spawn_pos, goal)
             except Exception as exc:
                 _dbg(f"reset: route planning attempt {attempt + 1} "
                      f"failed: {exc}")
                 failed = True
                 continue
-            if leg is None:
+            if route is None:
                 _dbg(f"reset: route planning attempt {attempt + 1} "
                      f"found no path (goal {goal})")
                 failed = True
                 continue
-            # the legs join into one route: the too-short leg stays, the next
-            # one is searched from its destination
-            route = leg if route is None else route.extend(leg)
-            visited.append(goal)
-            start = goal
-            if best is None or route.length > best[0].length:
-                best = (route, goal)
-            # the car drives the tail after the start skip (see
-            # _apply_route_skip): a full episode must not fit in it
+            folds = route.overlaps()
             tail = route.tail(ROUTE_SKIP_WAYPOINTS)
             drive_len = tail.length if tail is not None else route.length
-            if drive_len >= ROUTE_MIN_LENGTH:
+            short = drive_len < ROUTE_MIN_LENGTH
+            if not folds and not short:
+                best = (0, 0, -route.length, route, goal)
                 break
-            _dbg(f"reset: route planning attempt {attempt + 1} too short "
-                 f"({drive_len:.0f} m < {ROUTE_MIN_LENGTH:.0f} m); "
-                 f"continuing from its destination {goal}")
+            _dbg(f"reset: route planning attempt {attempt + 1} to {goal}: "
+                 f"{route.length:.0f} m, {len(folds)} stretch the route runs back "
+                 f"over ground it already drove"
+                 + ("" if not short else
+                    f", only {drive_len:.0f} m of it left for a full episode"))
+            rank = (1 if short else 0, len(folds), -route.length)
+            if best is None or rank < best[:3]:
+                best = (rank[0], rank[1], rank[2], route, goal)
         if best is None:
             self.rig.set_route(None)
             self._route_goal = None
             raise _RoutePlanningFailed("route planning failed after retries")
-        route, goal = best
+        _short, folds, _length, route, goal = best
         self.rig.set_route(route)
         self._route_goal = goal
-        _dbg(f"reset: route planned ({route.length:.0f} m, goal {goal})")
+        _dbg(f"reset: route planned ({route.length:.0f} m, goal {goal}, "
+            f"{folds} stretch doubled back)")
 
     @staticmethod
     def _differential_angle(wps, i):
@@ -505,60 +491,30 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         cos = float(np.clip(np.dot(a, b) / (na * nb), -1.0, 1.0))
         return float(np.degrees(np.arccos(cos)))
 
-    @staticmethod
-    def _route_doubles(wps, i, back_dist=ROUTE_DOUBLE_DIST,
-                       turn_angle=ROUTE_SKIP_TURN_ANGLE,
-                       min_gap=ROUTE_DOUBLE_MIN_GAP):
-        """True when waypoint ``i`` sits within ``back_dist`` metres of an earlier
-        waypoint ``j`` the route is not directly connected to - at least
-        ``min_gap`` waypoints in between - and the two stretches point more than
-        ``turn_angle`` apart. Waypoints far apart along the route that end up this
-        close to each other mean the route came back over ground it already ran
-        through (an out and back, a U-turn). Directly connected waypoints are
-        always closer than ``back_dist``, so the waypoints in between are what make
-        the proximity a doubling, and the direction half keeps a route that merely
-        crosses its own path from counting as one. Used by _leading_detour."""
-        if i + 1 >= len(wps):
-            return False   # no outgoing stretch to compare against
-        for j in range(i - min_gap):
-            if float(np.linalg.norm(wps[i] - wps[j])) > back_dist:
-                continue
-            if BeamNGTechEnv._segment_angle(wps, i, j) > turn_angle:
-                return True
-        return False
-
-    @staticmethod
-    def _segment_angle(wps, i, j):
-        """The angle (degrees) between the route's direction at waypoint ``i``
-        and at waypoint ``j`` (the direction of each waypoint's outgoing
-        segment): 0 when the two stretches run the same way, 180 when they are
-        head on. 0.0 for a degenerate (zero-length) segment."""
-        a = np.asarray(wps[i + 1], float) - np.asarray(wps[i], float)
-        b = np.asarray(wps[j + 1], float) - np.asarray(wps[j], float)
-        na = float(np.linalg.norm(a))
-        nb = float(np.linalg.norm(b))
-        if na < 1e-9 or nb < 1e-9:
-            return 0.0
-        cos = float(np.clip(np.dot(a, b) / (na * nb), -1.0, 1.0))
-        return float(np.degrees(np.arccos(cos)))
-
     def _leading_detour(self, route, limit):
         """The waypoint where the route's opening detour ends: the first waypoint
         (of at most ``limit``) at which the route either turns more than
-        ROUTE_SKIP_TURN_ANGLE, or doubles back within ROUTE_DOUBLE_DIST metres of
-        an earlier waypoint it is not directly connected to (see
-        _route_doubles). None when the route's opening stretch is driven forward
-        from the spawn. Used by _apply_route_skip."""
+        ROUTE_SKIP_TURN_ANGLE, or returns to a stretch of ground it has already
+        driven (core.roads.Route.overlaps). None when the route's opening stretch
+        is driven forward from the spawn. Used by _apply_route_skip."""
         wps = route.waypoints
         m = wps.shape[0]
         if m < 3:
             return None
-        for i in range(1, min(limit, m - 2) + 1):
-            if (self._differential_angle(wps, i) > ROUTE_SKIP_TURN_ANGLE
-                    or self._route_doubles(wps, i)):
+        limit = min(limit, m - 2)
+        for i in range(1, limit + 1):
+            if self._differential_angle(wps, i) > ROUTE_SKIP_TURN_ANGLE:
                 return i
+        gate_s = route.gate_s
+        for fold in sorted(route.overlaps(max_dist=ROUTE_DOUBLE_DIST)):
+            if fold[0] > float(gate_s[limit]):
+                continue
+            # the cut is where the route comes back over the ground it drove
+            # first: everything up to there is the detour
+            for i in range(1, limit + 1):
+                if float(gate_s[i]) >= fold[2]:
+                    return i
         return None
-
     def _random_route_skip(self, route, skipped):
         """A random number of further waypoints to treat as already passed.
 

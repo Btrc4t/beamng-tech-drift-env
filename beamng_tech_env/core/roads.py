@@ -63,6 +63,12 @@ from beamng_tech_env.core.constants import (
     ROAD_BEV_Z_TOL,
     ROAD_SURFACE_TOL,
     ROUTE_DIVERGENCE_MAX,
+    ROUTE_DOUBLE_ARC,
+    ROUTE_DOUBLE_DIST,
+    ROUTE_DOUBLE_RUN,
+    ROUTE_DOUBLE_SAMPLE,
+    ROUTE_DOUBLE_TURN_ANGLE,
+    ROUTE_DOUBLE_Z_TOL,
     ROUTE_HOP_LEG_LIMIT,
     ROUTE_LEG_LIMIT,
     ROUTE_MIN_LEG_ARC,
@@ -1867,6 +1873,110 @@ class Route:
         self._progress_route_travel = travel
         self._progress_route_val = s
         return s
+
+    def overlaps(self, max_dist=ROUTE_DOUBLE_DIST,
+                 min_arc_gap=ROUTE_DOUBLE_ARC, turn_angle=ROUTE_DOUBLE_TURN_ANGLE,
+                 z_tol=ROUTE_DOUBLE_Z_TOL, sample=ROUTE_DOUBLE_SAMPLE,
+                 min_run=ROUTE_DOUBLE_RUN):
+        """The stretches of ground the route drives twice: a list of
+        ``(a_start, a_end, b_start, b_end)``, the arc lengths (metres) of the two
+        stretches, the earlier one first. Empty when the route never runs back
+        over its own path.
+
+        Every point of the route's centerline, taken every ``sample`` metres of
+        arc, is checked against every other point that lands within ``max_dist``
+        of it in the world, bucketed into a grid of ``max_dist`` cells so each
+        point only meets the points in the cells around it - the whole route is
+        searched, not just the gates, so a fold that falls between gates is still
+        found. Two points are a fold when they are at the same height (within
+        ``z_tol``: a road under a bridge is different ground), more than
+        ``min_arc_gap`` metres of arc apart (the points either side of any point
+        are always close, so closeness on its own says nothing), and running along
+        nearly the same line, whichever way each stretch points (an out and back
+        and a retrace in the same direction both count, a route crossing its own
+        path at a junction does not). A fold has to run for at least ``min_run``
+        metres of ground on both sides: a route that merely brushes past a part of
+        itself at one point is not a stretch the car drives twice.
+        """
+        cl = self._centerline
+        if cl is None or cl.shape[0] < 2:
+            return []
+        step = max(1.0, float(sample))
+        seg = np.diff(cl, axis=0)
+        seg_len = np.linalg.norm(seg, axis=1)
+        total = float(seg_len.sum())
+        if total < 2 * min_arc_gap:
+            return []
+        cum = np.concatenate(([0.0], np.cumsum(seg_len)))
+        arc = np.arange(0.0, total + step, step)
+        k = np.clip(np.searchsorted(cum, arc, side="right") - 1, 0, seg.shape[0] - 1)
+        along = (arc - cum[k]) / np.where(seg_len[k] > 1e-9, seg_len[k], 1.0)
+        pts = cl[k] + along[:, None] * seg[k]
+        n = pts.shape[0]
+        if n < 4:
+            return []
+        direction = np.empty((n, 3), float)
+        chord = np.diff(pts, axis=0)
+        chord_len = np.linalg.norm(chord, axis=1)
+        direction[:-1] = chord / np.where(chord_len > 1e-9, chord_len, 1.0)[:, None]
+        direction[-1] = direction[-2]
+        cell = max(max_dist, 1.0)
+        gx = np.floor(pts[:, 0] / cell).astype(np.int64)
+        gy = np.floor(pts[:, 1] / cell).astype(np.int64)
+        cells = {}
+        for i, key in enumerate(zip(gx, gy)):
+            cells.setdefault(key, []).append(i)
+        limit = max_dist * max_dist
+        cos_limit = math.cos(math.radians(turn_angle))
+        adj = {}
+        for i in range(n):
+            cand = []
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    cand.extend(cells.get((gx[i] + dx, gy[i] + dy), ()))
+            if len(cand) < 2:
+                continue
+            j = np.asarray(cand, dtype=np.int64)
+            d = pts[j] - pts[i]
+            near = (j > i) & (arc[j] - arc[i] > min_arc_gap)
+            near &= (d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1]) <= limit
+            near &= np.abs(d[:, 2]) <= z_tol
+            near &= np.abs((direction[i] * direction[j]).sum(axis=1)) >= cos_limit
+            for u in j[near]:
+                adj.setdefault(i, set()).add(int(u))
+                adj.setdefault(int(u), set()).add(i)
+        runs = []
+        seen = set()
+        for seed in sorted(adj):
+            if seed in seen:
+                continue
+            stack = [seed]
+            group = set()
+            while stack:
+                u = stack.pop()
+                if u in group:
+                    continue
+                group.add(u)
+                stack.extend(adj[u] - group)
+            seen |= group
+            # the fold's two stretches: a point on the earlier one has its nearest
+            # matching point further along the route, a point on the later one has
+            # it behind
+            earlier = []
+            later = []
+            for u in group:
+                mirror = min(adj[u], key=lambda v: abs(arc[v] - arc[u]))
+                (earlier if arc[mirror] > arc[u] else later).append(u)
+            if not earlier or not later:
+                continue
+            a = (min(arc[u] for u in earlier), max(arc[u] for u in earlier))
+            b = (min(arc[u] for u in later), max(arc[u] for u in later))
+            if a[0] > b[0]:
+                a, b = b, a
+            if min(a[1] - a[0], b[1] - b[0]) < min_run:
+                continue
+            runs.append((float(a[0]), float(a[1]), float(b[0]), float(b[1])))
+        return runs
 
     def distance(self, pos):
         """The distance (metres) from world position ``pos`` to the route
