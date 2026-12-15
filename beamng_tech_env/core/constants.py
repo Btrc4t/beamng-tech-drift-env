@@ -194,7 +194,7 @@ ROUTE_PROGRESS_END_MARGIN = 5.0
 # driving along it. Human and built-in-AI recording runs are not held to it - a
 # drift recording that swings wide of the planned route is still a usable
 # recording, so they keep the wider ROUTE_PROGRESS_MAX_DIST
-CENTERLINE_CORRIDOR = 10.0  # (m)
+CENTERLINE_CORRIDOR = 15.0  # (m)
 # how much of the route's centerline decides which way the spawned car faces
 # (see BeamNGTechEnv._orient_to_route and Route.start_direction). The first
 # waypoint is the spawn itself, and the next one can be a graph node within a
