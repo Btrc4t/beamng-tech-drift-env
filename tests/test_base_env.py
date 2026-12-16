@@ -1117,6 +1117,54 @@ def test_drift_reward_fades_across_its_own_corridor():
     assert comps["drift_reward"] == 0.0
 
 
+def test_any_damage_suppresses_every_other_reward():
+    """A step that takes damage is scored on the hit alone: the drift, distance,
+    alignment and speed terms are all cancelled by it, no matter how good the
+    driving was, while the damage penalty keeps its own scale and the off-road
+    multiplier still applies to it. A step that takes no damage keeps them, and a
+    step where the damage sensor went down (the game repairing the car) is not a
+    hit at all."""
+    from beamng_tech_env.core.reward import compute_reward
+
+    total, comps = compute_reward(5.0, 200.0, 100.0, wp_delta=0.5,
+                                  attack_delta=10.0, airspeed=60.0,
+                                  ideal_speed=60.0)
+    assert comps["damage_suppressed"] is True
+    assert comps["drift_reward"] == 0.0
+    assert comps["distance_reward"] == 0.0
+    assert comps["align_reward"] == 0.0
+    assert comps["speed_reward"] == 0.0
+    assert comps["dmg_reward"] == pytest.approx(-0.5)
+    assert total == pytest.approx(-0.5)
+
+    # the suppression does not change what the step measured, only what it pays
+    assert comps["drift_delta"] == pytest.approx(200.0)
+    assert comps["wp_delta"] == pytest.approx(0.5)
+    assert comps["speed_factor"] == 1.0
+
+    # a hit off the road is still scaled down like any other step
+    total, comps = compute_reward(5.0, 200.0, 100.0, offroad=True)
+    assert total == pytest.approx(-0.5 * OFFROAD_REWARD_MULT)
+
+    # the smallest damage still counts as a hit
+    total, comps = compute_reward(5.0, 200.0, 0.01, wp_delta=0.5)
+    assert comps["damage_suppressed"] is True
+    assert comps["drift_reward"] == 0.0
+    assert total == 0.0
+
+    # damage the car did not take this step leaves the rewards alone
+    total, comps = compute_reward(5.0, 200.0, 0.0, wp_delta=0.5)
+    assert comps["damage_suppressed"] is False
+    assert comps["drift_reward"] == pytest.approx(DRIFT_REWARD_MAX)
+    assert total == pytest.approx(DRIFT_REWARD_MAX + WAYPOINT_RATE * 0.5)
+
+    # damage being repaired is not a hit either
+    total, comps = compute_reward(5.0, 200.0, -50.0)
+    assert comps["damage_suppressed"] is False
+    assert comps["dmg_reward"] == 0.0
+    assert total == pytest.approx(DRIFT_REWARD_MAX)
+
+
 def test_speed_matching_pays_for_the_route_speed():
     """The step is paid for holding the speed the route asks for where the car
     is, not for going as fast as possible: the full speed reward when the two
@@ -1371,9 +1419,11 @@ def test_reversing_reward_is_the_alignment_gain():
         total, comps = step(175.0, 0.0, reversing=True)
         assert comps["attack_delta"] == ALIGN_REWARD_MAX_DELTA
         assert total == pytest.approx(ALIGN_REWARD_RATE * ALIGN_REWARD_MAX_DELTA)
-        # damage still counts while reversing
+        # damage suppresses the alignment gain as well: the step is the hit alone
         total, comps = step(120.0, 80.0, reversing=True, dmg_delta=200.0)
-        assert total == pytest.approx(ALIGN_REWARD_RATE * 40.0 - 1.0)
+        assert comps["damage_suppressed"] is True
+        assert comps["align_reward"] == 0.0
+        assert total == pytest.approx(-1.0)
         # a repair (damage going down) is not a bonus
         total, comps = step(120.0, 80.0, reversing=True, dmg_delta=-2000.0)
         assert comps["dmg_reward"] == 0.0

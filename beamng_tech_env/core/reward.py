@@ -70,8 +70,12 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
     """The reward ``(total, components)`` for one step. All values are floats.
 
     ``distance``: metres travelled this step. ``drift_score``: the drift score
-    added this step (``drift_from_state``'s ``scoreAdded``). ``dmg_delta``:
-    the damage increase this step, penalized in the total (capped at -1.0).
+    added this step (``drift_from_state``'s ``scoreAdded``). ``dmg_delta``: the
+    damage increase this step, penalized in the total (capped at -1.0). Any
+    damage at all suppresses the step's other reward terms: a step that hits
+    something is scored on the hit alone, and only a step that takes no damage
+    (or one where the damage sensor went down, the game repairing the car) pays
+    for drifting, route progress, alignment or speed matching.
     ``wp_delta``: the change (metres) in the arc-length progress along the
     route this step, positive when the car advances forward along it and
     negative when it moves backward (0.0 when there is no route); it is
@@ -94,8 +98,8 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
     potential, so it cannot be farmed by oscillating). It is capped to +/-
     ALIGN_REWARD_MAX_DELTA per step, because the nearest route segment can flip
     direction at a junction and swing the angle by nearly 180 deg in one step.
-    The damage penalty still applies, and the off-road multiplier still scales
-    the total.
+    The damage penalty is all that survives a step that takes damage, and the
+    off-road multiplier still scales the total.
     ``off_route``: the car is not on the route this step - no line through it
     perpendicular to the route's centerline meets the route (see
     ``core.roads.Route.progress_on_route``), because it is past either end of
@@ -183,6 +187,14 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
         # says nothing about what the car should be doing
         speed_reward = 0.0
 
+    # a step that takes damage earns nothing else: the hit cancels whatever the
+    # car was otherwise doing along the route, so the step is scored on the
+    # damage alone. Only damage gained counts - the game repairing the car is
+    # not a hit
+    damaged = float(dmg_delta) > 0.0
+    if damaged:
+        drift_reward = distance_reward = align_reward = speed_reward = 0.0
+
     # off-road: the total reward is scaled down
     reward_mult = OFFROAD_REWARD_MULT if offroad else 1.0
 
@@ -191,6 +203,7 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
         "drift_reward": drift_reward,
         "dmg_delta": max(0.0, dmg_delta),
         "dmg_reward": dmg_reward,
+        "damage_suppressed": damaged,
         "wp_delta": wp_delta,
         "distance_reward": distance_reward,
         "attack_delta": attack_delta,
