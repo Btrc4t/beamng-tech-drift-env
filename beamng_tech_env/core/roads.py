@@ -39,8 +39,9 @@ col 0 = the car's left, 1.0 = drivable. Everything here is a function of plain
 data, so it can be unit-tested without launching BeamNG.tech. The road grid is
 the road-surface reference: it marks the road cells of the road-corrected LiDAR
 BEV (obs.correct_lidar_bev) and gives the debug window its road surface
-outlines and centerline. The planned route is rasterized the same way
-(:func:`route_line_mask`) so it can be painted onto that BEV (obs.draw_route_line).
+outlines and centerline. The planned route's road is rasterized the same way
+(:meth:`RoadSurface.corridor_grid`) so it can be painted onto that BEV as a
+corridor gradient (obs.draw_route_corridor).
 """
 import heapq
 import math
@@ -48,6 +49,8 @@ import math
 import numpy as np
 
 from beamng_tech_env.core.constants import (
+    BEV_CORRIDOR_MAX,
+    BEV_CORRIDOR_MIN,
     BEV_N,
     BRAKE_ACCEL,
     CORNER_LAT_ACCEL,
@@ -271,68 +274,6 @@ def _rasterize_centerline(mids, hws, pos, n, range_m, fwd, left):
     return ok.astype(float)
 
 
-def _connected_line_run(pts, pos, inside):
-    """The stretch of the polyline, in polyline order, that lies inside the grid
-    and is joined to the sample nearest ``pos``.
-
-    ``pts`` is the dense centerline and ``inside`` marks the samples falling
-    within the BEV window. A route that comes back into range further along - a
-    hairpin, a parallel road, an overpass - is separated from the anchor by
-    samples outside the window, so those samples are cut off here rather than
-    painting cells the car is not driving along.
-    """
-    dist = np.linalg.norm(pts - pos, axis=1)
-    anchor = int(np.argmin(np.where(inside, dist, np.inf)))
-    run = np.zeros(len(pts), bool)
-    run[anchor] = True
-    for step in (1, -1):
-        i = anchor + step
-        while 0 <= i < len(pts) and inside[i]:
-            run[i] = True
-            i += step
-    return run
-
-
-def route_line_mask(pts, pos, n=BEV_N, range_m=LIDAR_MAX_DIST, fwd=None,
-                    left=None, connected=True):
-    """The BEV cells a route centerline passes through, as a boolean (n, n) grid.
-
-    ``pts`` is the route's dense (N, 3) world centerline. Each sample lands in
-    the cell that contains it, so the line is one cell wide and follows the
-    route's own geometry; the dense sampling (a point every metre, see
-    :attr:`Route.centerline`) is finer than the cell size, so consecutive cells
-    touch and the drawn line has no gaps. All False when there is no route or
-    none of it is within ``range_m`` of ``pos``.
-
-    With ``connected`` (the default) only the stretch the car is on is marked:
-    the samples inside the window that are joined, sample by sample, to the
-    sample nearest ``pos``. Parts of the route that happen to sit beside the car
-    but are not the line being driven - the return leg of a hairpin, a road
-    running parallel a few cells away - stay unpainted, so the BEV never shows a
-    second line the beams cannot reach. ``connected=False`` marks every centerline
-    sample inside the window instead.
-
-    Same grid convention as :meth:`Navigraph.to_bev` (row 0 = forward, col 0 =
-    the car's left), so the line lands on the axes the LiDAR BEV is built on.
-    """
-    pts = np.asarray(pts, float)
-    pos = np.asarray(pos, float)
-    if pts.shape[0] == 0:
-        return np.zeros((n, n), bool)
-    fwd = _WORLD_FWD if fwd is None else np.asarray(fwd, float)
-    left = _WORLD_LEFT if left is None else np.asarray(left, float)
-    cell = 2.0 * range_m / n
-    d = pts - pos
-    row = (range_m - d @ fwd) / cell
-    col = (range_m - d @ left) / cell
-    inside = (row >= 0) & (row < n) & (col >= 0) & (col < n)
-    if not inside.any():
-        return np.zeros((n, n), bool)
-    if connected:
-        inside = _connected_line_run(pts, pos, inside)
-    mask = np.zeros((n, n), bool)
-    mask[row[inside].astype(np.int64), col[inside].astype(np.int64)] = True
-    return mask
 
 
 
@@ -1626,21 +1567,30 @@ class RoadSurface:
 
     The route's centerline is widened sideways to the half-width of the road
     every centerline metre sits on (the navigraph's lane edges), giving a
-    ribbon that follows the road. That ribbon is cut into ``cell`` metre cells,
-    each grown by ``merge / 2`` first, so two patches closer than ``merge``
-    metres become one surface: the gap between the lanes a street is made of,
-    or between two stretches of the same road, fills in, while anything wider
-    stays separate ground. Cells are kept as merged column runs per row, so a
-    point test is a row lookup plus a bisect and the whole surface costs a
-    fraction of the grid its bounding box would.
+    ribbon that follows the road. Filling that ribbon ``merge / 2`` wider than
+    the road makes two patches closer than ``merge`` metres into one surface:
+    the gap between the lanes a street is made of, or between two stretches of
+    the same road, fills in, while anything wider stays separate ground. Cells
+    are kept as merged column runs per row, and every cell knows the centerline
+    metre it sits beside and its signed sideways distance from that metre in
+    metres.
+
+    Those distances are what :meth:`corridor_grid` turns into the gradient
+    painted on the BEV, measured over each BEV cell: the cell the line runs
+    through sits at the start of the band and the cells reaching the road's edge
+    at its end, so the corridor reads BEV_CORRIDOR_MIN on the centerline,
+    BEV_CORRIDOR_MAX at the edge of the road, and shades between the two
+    in between (see :func:`obs.draw_route_corridor`). A point test is a row
+    lookup plus a bisect, and the whole surface costs a fraction of the grid its
+    bounding box would.
 
     Built once when the route is created (see :meth:`Route.road_surface`); the
-    only per-step work is :meth:`contains`.
+    only per-step work is :meth:`contains` and the BEV raster.
     """
 
     def __init__(self, centerline, half_widths, cell=ROUTE_SURFACE_CELL,
                  merge=ROUTE_SURFACE_MERGE):
-        pts = np.asarray(centerline, float)
+        pts = np.asarray(centerline, float)[:, :2]
         half = np.asarray(half_widths, float)
         if pts.shape[0] < 2:
             raise ValueError(
@@ -1654,38 +1604,52 @@ class RoadSurface:
         # default instead of a surface the car can never be on
         half = np.where(np.isfinite(half) & (half > 0.0), half,
                         ROUTE_SURFACE_DEFAULT_HALF_WIDTH)
+        seg = np.diff(pts, axis=0)
+        seglen = np.maximum(np.linalg.norm(seg, axis=1), 1e-9)
+        # the unit left normal of every centerline metre: unit, so a half-width
+        # is metres of road and not a multiple of the metre's length
+        self.pts, self.seg, self.seglen = pts, seg, seglen
+        self.normal = np.stack([-seg[:, 1], seg[:, 0]], axis=1) / seglen[:, None]
+        self.half = half
+        # filling the ribbon this much wider than the road is what merges the
+        # patches closer than ``merge`` apart into one surface, while the
+        # gradient still measures distance against the road's real half-width
+        self.wide = half + self.merge / 2.0
         self.x0 = float(pts[:, 0].min()) - self.cell
         self.y0 = float(pts[:, 1].min()) - self.cell
-        runs = self._merge_runs(self._fill(pts[:, :2], half, self.x0, self.y0,
-                                          self.cell))
-        radius = max(0, int(round(self.merge / 2.0 / self.cell)))
-        if radius:
-            runs = self._merge_runs(self._dilate(runs, radius))
-        self.rows = {row: (np.array([c0 for c0, _ in items], np.int64),
-                           np.array([c1 for _, c1 in items], np.int64))
-                     for row, items in runs.items()}
+        runs = self._merge_runs(self._fill())
+        self.rows = {}
+        for row, items in runs.items():
+            starts = np.array([c0 for c0, _, _, _ in items], np.int64)
+            ends = np.array([c1 for _, c1, _, _ in items], np.int64)
+            offsets = np.zeros(len(items), np.int64)
+            if len(items) > 1:
+                offsets[1:] = np.cumsum(ends[:-1] - starts[:-1])
+            self.rows[row] = (starts, ends, offsets,
+                              np.concatenate([m for _, _, m, _ in items])
+                              .astype(np.int32),
+                              np.concatenate([d for _, _, _, d in items])
+                              .astype(np.float32))
         self.num_cells = sum(int((ends - starts).sum())
-                             for starts, ends in self.rows.values())
+                             for starts, ends, _, _, _ in self.rows.values())
 
-    @staticmethod
-    def _fill(pts, half, x0, y0, cell):
-        """Scanline-fill the ribbon through ``pts`` (an (N, 2) centerline) at
-        the sideways distance ``half`` from it, as {row: [(col0, col1), ...]}
-        cell runs of the grid whose origin is ``x0``/``y0`.
+    def _fill(self):
+        """Scanline-fill the ribbon at the sideways distance ``self.wide`` from
+        the centerline, as {row: [(col0, col1, metre, signed), ...]}: the
+        columns of a grid row the ribbon covers, and per cell the index of the
+        centerline metre it sits beside and that cell centre's signed sideways
+        distance from the metre, in metres.
 
         Each metre of the centerline is a trapezoid between its left and right
         edge points; every row the trapezoid covers is spanned by the x where
         the row's centre line crosses its sides."""
         runs = {}
-        seg = np.diff(pts, axis=0)
-        # the unit left normal of every segment (rotate its direction 90
-        # degrees): unit, so the half-widths are metres of road and not a
-        # multiple of the segment length
-        seglen = np.maximum(np.linalg.norm(seg, axis=1), 1e-9)
-        normal = np.stack([-seg[:, 1], seg[:, 0]], axis=1) / seglen[:, None]
-        for i, nrm in enumerate(normal):
+        pts, wide = self.pts, self.wide
+        cell, x0, y0 = self.cell, self.x0, self.y0
+        for i in range(self.seg.shape[0]):
             p0, p1 = pts[i], pts[i + 1]
-            w0, w1 = half[i], half[i + 1]
+            w0, w1 = wide[i], wide[i + 1]
+            nrm = self.normal[i]
             quad = ((p0[0] + nrm[0] * w0, p0[1] + nrm[1] * w0),
                     (p1[0] + nrm[0] * w1, p1[1] + nrm[1] * w1),
                     (p1[0] - nrm[0] * w1, p1[1] - nrm[1] * w1),
@@ -1716,45 +1680,208 @@ class RoadSurface:
                     continue
                 col0 = int((left - x0) // cell)
                 col1 = int((right - x0) // cell) + 1
-                if col1 > col0:
-                    runs.setdefault(row, []).append((col0, col1))
+                if col1 <= col0:
+                    continue
+                cx = x0 + (np.arange(col0, col1) + 0.5) * cell
+                cy = y0 + (row + 0.5) * cell
+                signed = (cx - p0[0]) * nrm[0] + (cy - p0[1]) * nrm[1]
+                runs.setdefault(row, []).append(
+                    (col0, col1, np.full(col1 - col0, i, np.int32),
+                     signed.astype(np.float32)))
         return runs
 
     @staticmethod
     def _merge_runs(runs):
-        """Touching or overlapping runs of the same row joined into one."""
+        """Runs of the same row that touch or overlap joined into one, keeping
+        for every cell the patch whose centerline is nearest to it."""
         out = {}
         for row, items in runs.items():
-            items.sort()
-            merged = [list(items[0])]
-            for col0, col1 in items[1:]:
-                if col0 <= merged[-1][1]:
-                    merged[-1][1] = max(merged[-1][1], col1)
-                else:
-                    merged.append([col0, col1])
-            out[row] = [tuple(m) for m in merged]
+            items.sort(key=lambda run: (run[0], run[1]))
+            merged = []
+            for col0, col1, metre, signed in items:
+                if not (merged and col0 <= merged[-1][1]):
+                    merged.append((col0, col1, metre, signed))
+                    continue
+                prev0, prev1, prev_metre, prev_signed = merged[-1]
+                span = max(prev1, col1) - prev0
+                keep_metre = np.zeros(span, np.int32)
+                # cells the run so far does not reach sit at infinite distance,
+                # so the next run always fills them
+                keep = np.full(span, np.inf, np.float32)
+                keep_metre[:prev1 - prev0] = prev_metre
+                keep[:prev1 - prev0] = prev_signed
+                new_metre = np.zeros(span, np.int32)
+                # cells the new run does not cover stay at infinite distance,
+                # so they can never be the ones kept
+                new = np.full(span, np.inf, np.float32)
+                new_metre[col0 - prev0:col1 - prev0] = metre
+                new[col0 - prev0:col1 - prev0] = signed
+                closer = np.abs(new) < np.abs(keep)
+                keep_metre[closer] = new_metre[closer]
+                keep[closer] = new[closer]
+                merged[-1] = (prev0, max(prev1, col1), keep_metre, keep)
+            out[row] = merged
         return out
 
-    @staticmethod
-    def _dilate(runs, radius):
-        """Every run grown by ``radius`` cells in each direction, so a gap of
-        up to 2 * radius cells between two patches is filled in."""
-        out = {}
-        for row, items in runs.items():
-            for dr in range(-radius, radius + 1):
-                target = out.setdefault(row + dr, [])
-                for col0, col1 in items:
-                    target.append((col0 - radius, col1 + radius))
-        return out
+    def _cell(self, x, y):
+        """(row key, run index, position in the run, column) of the cell covering
+        (x, y), or None when the surface does not reach it."""
+        key = int((float(y) - self.y0) // self.cell)
+        entry = self.rows.get(key)
+        if entry is None:
+            return None
+        col = int((float(x) - self.x0) // self.cell)
+        i = int(np.searchsorted(entry[0], col, side="right")) - 1
+        if i < 0 or col >= entry[1]:
+            return None
+        return key, i, entry[2][i] + col - entry[0][i], col
 
     def contains(self, pos):
         """True when the world position ``pos`` (x, y[, z]) sits on the surface."""
-        row = self.rows.get(int((float(pos[1]) - self.y0) // self.cell))
-        if row is None:
-            return False
-        col = int((float(pos[0]) - self.x0) // self.cell)
-        i = int(np.searchsorted(row[0], col, side="right")) - 1
-        return bool(i >= 0 and col < row[1][i])
+        return self._cell(float(pos[0]), float(pos[1])) is not None
+
+    def _reach(self, pos):
+        """(signed sideways distance in metres from the centerline, the road's
+        reach there) for a world point, or None when the surface does not cover
+        it.
+
+        The reach is the road's half-width plus the merge margin, how far the
+        surface actually extends. The distance starts from the point's cell and
+        is moved along the normal of the centerline metre that cell belongs to,
+        so it is the distance of the point itself, not of the cell's centre."""
+        found = self._cell(float(pos[0]), float(pos[1]))
+        if found is None:
+            return None
+        row, _, k, col = found
+        metre = self.rows[row][3][k]
+        nrm = self.normal[metre]
+        away = (self.rows[row][4][k]
+                + (pos[0] - (self.x0 + (col + 0.5) * self.cell)) * nrm[0]
+                + (pos[1] - (self.y0 + (row + 0.5) * self.cell)) * nrm[1])
+        p0 = self.pts[metre]
+        along = np.clip((pos[0] - p0[0]) * self.seg[metre, 0]
+                        + (pos[1] - p0[1]) * self.seg[metre, 1],
+                        0.0, self.seglen[metre])
+        width = (self.half[metre]
+                 + (self.half[metre + 1] - self.half[metre]) * along
+                 / self.seglen[metre])
+        return float(away), float(width + self.merge / 2.0)
+
+    def offset_at(self, pos, cell=0.0):
+        """How far the world point ``pos`` is from the route centerline as a
+        fraction of the road's reach there: 0 on the line, 1 at the edge of the
+        road, None when the surface does not cover the point.
+
+        ``cell`` is the width of the square the point stands for, so a square
+        the centerline runs through counts as 0 and one reaching the edge as 1;
+        0 (the default) treats the point as itself."""
+        reach = self._reach(pos)
+        if reach is None:
+            return None
+        return float(self._fraction(abs(reach[0]), reach[1], cell))
+
+    @staticmethod
+    def _fraction(away, limit, cell):
+        """Where a square of width ``cell`` whose middle sits ``away`` metres
+        sideways from the centerline falls within a road reaching ``limit``: 0
+        for one the line runs through, 1 for one reaching the road's edge, and
+        the fraction between them for everything in between.
+
+        A cell counts by its sides, not its middle, so the corridor's ends are
+        the cells the line and the edge actually fall in however the grid lands.
+        """
+        half = cell / 2.0
+        span = np.maximum(limit - 2.0 * half, half)
+        return np.clip((away - half) / span, 0.0, 1.0)
+
+    def _grid_offsets(self, pos, fwd, left, n, range_m):
+        """The surface on the BEV grid as (mask, offset), both (n, n): mask is
+        True where a BEV cell reaches the route's road, offset how far that cell
+        sits from the centerline as a fraction of the road's reach.
+
+        Each cell is sampled at its middle and at the corner nearest the line,
+        so the corridor's ends are exact whatever way the grid falls: a cell the
+        centerline runs through reads 0 and the outermost cell touching the road
+        reads 1."""
+        cell = 2.0 * range_m / n
+        half = cell / 2.0
+        forward = range_m - (np.arange(n) + 0.5) * cell
+        side = range_m - (np.arange(n) + 0.5) * cell
+        # the middle of every cell, then its corner closest to the centerline
+        df = np.vstack((np.zeros(n), -np.sign(forward) * half))
+        ds = np.vstack((np.zeros(n), -np.sign(side) * half))
+        xs = (pos[0] + (df[:, :, None] + forward[None, :, None]) * fwd[0]
+             + (ds[:, None, :] + side[None, None, :]) * left[0])
+        ys = (pos[1] + (df[:, :, None] + forward[None, :, None]) * fwd[1]
+             + (ds[:, None, :] + side[None, None, :]) * left[1])
+        centre_x = pos[0] + forward[:, None] * fwd[0] + side[None, :] * left[0]
+        centre_y = pos[1] + forward[:, None] * fwd[1] + side[None, :] * left[1]
+        samples = df.shape[0]
+        cell_of_sample = np.tile(np.arange(n * n), samples)
+        mid_x = np.tile(centre_x.ravel(), samples)
+        mid_y = np.tile(centre_y.ravel(), samples)
+        rows = ((ys.ravel() - self.y0) // self.cell).astype(np.int64)
+        cols = ((xs.ravel() - self.x0) // self.cell).astype(np.int64)
+        near = np.full(n * n, np.inf, np.float32)
+        metre = np.full(n * n, -1, np.int32)
+        order = np.argsort(rows)
+        group_rows, group_start = np.unique(rows[order], return_index=True)
+        for k, row in enumerate(group_rows):
+            entry = self.rows.get(int(row))
+            if entry is None:
+                continue
+            stop = (group_start[k + 1] if k + 1 < group_start.size
+                    else order.size)
+            hits = order[group_start[k]:stop]
+            starts, ends, offsets, metres, distances = entry
+            col = cols[hits]
+            i = np.searchsorted(starts, col, side="right") - 1
+            inside = (i >= 0) & (col < ends[i])
+            if not inside.any():
+                continue
+            picked = hits[inside]
+            in_run = offsets[i[inside]] + col[inside] - starts[i[inside]]
+            j = metres[in_run]
+            nrm = self.normal[j]
+            # the sample's distance, carried to the middle of the BEV cell
+            away = np.abs(distances[in_run]
+                          + (mid_x[picked]
+                             - (self.x0 + (col[inside] + 0.5) * self.cell)) * nrm[:, 0]
+                          + (mid_y[picked]
+                             - (self.y0 + (row + 0.5) * self.cell)) * nrm[:, 1])
+            cells = cell_of_sample[picked]
+            closer = away < near[cells]
+            near[cells] = away
+            metre[cells[closer]] = j[closer]
+        mask = np.zeros(n * n, bool)
+        offset = np.zeros(n * n, np.float32)
+        on = np.nonzero(metre >= 0)[0]
+        if on.size:
+            j = metre[on]
+            limit = self.half[j] + self.merge / 2.0
+            # the cell reaches the road when its side nearest the line is
+            # within the surface's reach
+            inside = near[on] - half <= limit
+            cells = on[inside]
+            mask[cells] = True
+            offset[cells] = self._fraction(near[cells], limit[inside], cell)
+        return mask.reshape(n, n), offset.reshape(n, n)
+
+    def corridor_grid(self, pos, fwd=None, left=None, n=BEV_N,
+                      range_m=LIDAR_MAX_DIST):
+        """The route's road as an (n, n) uint8 gradient on the road BEV grid
+        (row 0 = forward, col 0 = the car's left, ``pos`` at the center):
+        BEV_CORRIDOR_MIN on the centerline, BEV_CORRIDOR_MAX at the edge of the
+        road, and 0 where the route's road is not."""
+        fwd = _WORLD_FWD if fwd is None else np.asarray(fwd, float)
+        left = _WORLD_LEFT if left is None else np.asarray(left, float)
+        fwd = fwd / np.linalg.norm(fwd)
+        left = left / np.linalg.norm(left)
+        mask, off = self._grid_offsets(np.asarray(pos, float), fwd, left, n,
+                                       range_m)
+        span = float(BEV_CORRIDOR_MAX - BEV_CORRIDOR_MIN)
+        levels = BEV_CORRIDOR_MIN + span * off
+        return np.where(mask, np.round(levels), 0).astype(np.uint8)
 
     def grid_mask(self, pos, fwd=None, left=None, n=BEV_N,
                   range_m=LIDAR_MAX_DIST):
@@ -1765,20 +1892,9 @@ class RoadSurface:
         left = _WORLD_LEFT if left is None else np.asarray(left, float)
         fwd = fwd / np.linalg.norm(fwd)
         left = left / np.linalg.norm(left)
-        pos = np.asarray(pos, float)
-        cell = 2.0 * range_m / n
-        fwd_d = range_m - (np.arange(n) + 0.5) * cell
-        left_d = range_m - (np.arange(n) + 0.5) * cell
-        mask = np.zeros((n, n), np.uint8)
-        for row, fd in enumerate(fwd_d):
-            x = pos[0] + fd * fwd[0]
-            y = pos[1] + fd * fwd[1]
-            for col, ld in enumerate(left_d):
-                if self.contains((x + ld * left[0], y + ld * left[1])):
-                    mask[row, col] = 1
-        return mask
-
-
+        mask, _ = self._grid_offsets(np.asarray(pos, float), fwd, left, n,
+                                     range_m)
+        return mask.astype(np.uint8)
 
 class Route:
     """A route the game planned (see :func:`plan_route_game`): the polyline it

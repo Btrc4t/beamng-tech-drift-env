@@ -433,9 +433,9 @@ CAR_MASK_LAG_MAX = 2.5  # (m) cap on the extra rear reach of the body box
 # above it is something standing over the road (a curb, a wall base, another
 # car) and a reading below it is something under it - the scale has room for
 # both. The LiDAR never reads below BEV_MIN_LEVEL, so the bottom of the scale is
-# free for markers like the route line: a 0 in the BEV is the route, never a
-# low return, and one height step means the same thing above the street as below
-# it. The axis reaches BEV_Z_RANGE metres above the street and BEV_DOWN_RANGE
+# free for the route markers: a cell in the corridor band is the road the route
+# runs on, never a low return, and one height step means the same thing above
+# the street as below it. The axis reaches BEV_Z_RANGE metres above the street and BEV_DOWN_RANGE
 # metres below it, and anything deeper reads the floor. The road surface itself
 # is dropped from the point cloud, so an empty road cell reads the street level
 # and everything standing on it reads higher.
@@ -449,10 +449,14 @@ BEV_ROAD_LEVEL = (BEV_LEVELS + 1) // 2  # uint8: 128, the street level, a road c
 BEV_DOWN_RANGE = (BEV_Z_RANGE * (BEV_ROAD_LEVEL - BEV_MIN_LEVEL)
                   / (BEV_LEVELS - BEV_ROAD_LEVEL))  # (m) ~1.89
 BEV_LEVELS_PER_M = (BEV_LEVELS - BEV_MIN_LEVEL) / (BEV_Z_RANGE + BEV_DOWN_RANGE)
-# the route centerline painted on the BEV (see obs.draw_route_line): below the
-# floor of the LiDAR scale, so the line is the only thing that can read this
-# value and stays readable as the route wherever the road is clear
-BEV_ROUTE_LEVEL = 0  # uint8
+# the road the route runs on, painted on the BEV as a gradient from the
+# centerline out to the road's edges (see obs.draw_route_corridor): the cell the
+# centerline runs through reads BEV_CORRIDOR_MIN and the cells at the edge of the
+# road read BEV_CORRIDOR_MAX, with everything in between shading between them.
+# The whole band sits under the LiDAR floor BEV_MIN_LEVEL, so nothing the sensor
+# sees can be mistaken for it
+BEV_CORRIDOR_MIN = 8   # uint8: the route centerline itself
+BEV_CORRIDOR_MAX = 32  # uint8: the edge of the route's road
 # a return this far above the street level is a real obstacle rather than a
 # road-surface leftover: a curb (10-20 cm), a wall's base, a tree branch. The
 # road correction flattens road cells below it and keeps everything at or above

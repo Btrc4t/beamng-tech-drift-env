@@ -5,13 +5,15 @@ These tests do not launch BeamNG.drive; they feed a synthetic point cloud to
 street level, reaches BEV_Z_RANGE metres above it and BEV_DOWN_RANGE metres
 below it, and never reads below BEV_MIN_LEVEL, so the road surface reads the
 middle of the scale, a curb, a wall or a ceiling above it are handled as the
-correction expects, and the route centerline is painted on the grid
-(obs.draw_route_line) wherever the road is clear.
+correction expects, and the road the route runs on is painted on the grid
+(obs.draw_route_corridor) wherever the road is clear.
 """
 import numpy as np
 import pytest
 
 from beamng_tech_env.core.constants import (
+    BEV_CORRIDOR_MAX,
+    BEV_CORRIDOR_MIN,
     BEV_CURB_HEIGHT,
     BEV_CURB_LEVEL,
     BEV_DOWN_RANGE,
@@ -21,7 +23,6 @@ from beamng_tech_env.core.constants import (
     BEV_N,
     BEV_N_RAW,
     BEV_ROAD_LEVEL,
-    BEV_ROUTE_LEVEL,
     BEV_Z_RANGE,
     CAR_LEN,
     CAR_MASK_LAG_MAX,
@@ -36,7 +37,7 @@ from beamng_tech_env.core.obs import (
     bev_to_obs,
     car_body_box,
     downscale_bev,
-    draw_route_line,
+    draw_route_corridor,
     lidar_bev,
     reanchor_bev,
     road_levels,
@@ -671,59 +672,69 @@ def test_downscale_rejects_a_grid_that_does_not_divide():
         downscale_bev(np.zeros((BEV_N + 1, BEV_N + 1)))
 
 
-# -- draw_route_line (the route centerline painted on the BEV) -----------
+# -- draw_route_corridor (the route's road painted on the BEV) ----------
 
 
-def _line(row_from=20, row_to=40, col=32):
-    """A one-cell-wide line running down the grid, as route_line_mask returns."""
-    line = np.zeros((BEV_N, BEV_N), bool)
-    line[row_from:row_to, col] = True
-    return line
+def _corridor(row_from=20, row_to=40, col=32, half=2):
+    """A corridor band on the grid, as corridor_grid returns: BEV_CORRIDOR_MIN on
+    the centerline column and BEV_CORRIDOR_MAX ``half`` cells either side."""
+    band = np.zeros((BEV_N, BEV_N), np.uint8)
+    span = BEV_CORRIDOR_MAX - BEV_CORRIDOR_MIN
+    for dc in range(-half, half + 1):
+        band[row_from:row_to, col + dc] = round(BEV_CORRIDOR_MIN
+                                               + span * abs(dc) / half)
+    return band
 
 
-def test_the_route_line_is_painted_on_clear_road():
-    out = draw_route_line(np.full((1, BEV_N, BEV_N), BEV_ROAD_LEVEL, np.uint8), _line())
+def test_the_corridor_is_painted_on_clear_road():
+    out = draw_route_corridor(
+        np.full((1, BEV_N, BEV_N), BEV_ROAD_LEVEL, np.uint8), _corridor())
     assert out.shape == (1, BEV_N, BEV_N)
-    assert (out[0, 20:40, 32] == BEV_ROUTE_LEVEL).all()
-    assert out[0, 20, 31] == BEV_ROAD_LEVEL   # off the line, untouched
+    # the gradient runs from the centerline out to the edge of the road
+    assert (out[0, 20:40, 32] == BEV_CORRIDOR_MIN).all()
+    assert (out[0, 20:40, 31] == 20).all()
+    assert (out[0, 20:40, 30] == BEV_CORRIDOR_MAX).all()
+    assert out[0, 20, 29] == BEV_ROAD_LEVEL   # off the road, untouched
 
 
-def test_the_route_line_keeps_a_cell_above_the_street_level():
+def test_the_corridor_keeps_a_cell_above_the_street_level():
     # something standing on the route (a curb, a wall, another car) wins over
-    # the painted line: only a cell at or below the street level is stamped
+    # the painted corridor: only a cell at or below the street level is stamped
     bev = np.full((1, BEV_N, BEV_N), BEV_ROAD_LEVEL, np.uint8)
     bev[0, 30, 32] = BEV_ROAD_LEVEL + BEV_CURB_LEVEL
-    out = draw_route_line(bev, _line())
+    out = draw_route_corridor(bev, _corridor())
     assert out[0, 30, 32] == BEV_ROAD_LEVEL + BEV_CURB_LEVEL
-    assert out[0, 29, 32] == BEV_ROUTE_LEVEL
+    assert out[0, 29, 32] == BEV_CORRIDOR_MIN
 
 
-def test_the_route_line_covers_a_cell_below_the_street_level():
-    # ground under the road reads below the level, so the line still shows there
+def test_the_corridor_covers_a_cell_below_the_street_level():
+    # ground under the road reads below the level, so the corridor still shows there
     bev = np.full((1, BEV_N, BEV_N), 60, np.uint8)
-    out = draw_route_line(bev, _line())
-    assert out[0, 30, 32] == BEV_ROUTE_LEVEL
-    assert out[0, 30, 31] == 60
+    out = draw_route_corridor(bev, _corridor())
+    assert out[0, 30, 32] == BEV_CORRIDOR_MIN
+    assert out[0, 30, 29] == 60
 
 
-def test_the_route_line_is_below_every_lidar_reading():
-    # the LiDAR floor is well above the painted line, so a 0 in the BEV can only
-    # be the route and never a low return
+def test_the_corridor_is_below_every_lidar_reading():
+    # the corridor band sits under the LiDAR floor, so nothing the sensor sees
+    # can be mistaken for the route's road
+    assert BEV_CORRIDOR_MAX < BEV_MIN_LEVEL
     obs = render([[10.0, 0.0, -20.0], [10.0, 5.0, 0.0]])
-    assert obs.min() > BEV_ROUTE_LEVEL
-    out = draw_route_line(obs[None, ...], _line())
-    assert (out[0, 20:40, 32] == BEV_ROUTE_LEVEL).all()
-    assert out[0].min() == BEV_ROUTE_LEVEL
+    assert obs.min() > BEV_CORRIDOR_MAX
+    out = draw_route_corridor(obs[None, ...], _corridor())
+    assert (out[0, 20:40, 32] == BEV_CORRIDOR_MIN).all()
+    assert out[0].min() == BEV_CORRIDOR_MIN
 
 
-def test_the_route_line_is_never_read_as_an_obstacle():
+def test_the_corridor_is_never_read_as_an_obstacle():
     from beamng_tech_env.core.obs import obstacle_cells
     from beamng_tech_env.wrappers import bev_to_beams
 
-    bev = draw_route_line(np.full((1, BEV_N, BEV_N), BEV_ROAD_LEVEL, np.uint8), _line())
+    bev = draw_route_corridor(
+        np.full((1, BEV_N, BEV_N), BEV_ROAD_LEVEL, np.uint8), _corridor())
     assert not obstacle_cells(bev, BEV_N).any()
     assert np.all(bev_to_beams(bev) == 1.0)
-    # the street level the beams use is still the road, not the painted line
+    # the street level the beams use is still the road, not the painted corridor
     assert road_levels(bev)[0] == BEV_ROAD_LEVEL
 
 
@@ -747,11 +758,11 @@ def test_reanchor_puts_a_legacy_bev_on_the_current_scale():
     assert reanchor_bev(batch)[1, 0, 0, 0] == BEV_ROAD_LEVEL
 
 
-def test_the_route_line_batches_with_the_beams():
+def test_the_corridor_batches_with_the_beams():
     bev = np.stack([np.full((1, BEV_N, BEV_N), BEV_ROAD_LEVEL, np.uint8)] * 3)
-    out = draw_route_line(bev, _line())
+    out = draw_route_corridor(bev, _corridor())
     assert out.shape == (3, 1, BEV_N, BEV_N)
-    assert (out[:, 0, 20:40, 32] == BEV_ROUTE_LEVEL).all()
-    # a per-frame mask works as well as a shared one
-    out = draw_route_line(bev, np.stack([_line()] * 3))
-    assert (out[:, 0, 20:40, 32] == BEV_ROUTE_LEVEL).all()
+    assert (out[:, 0, 20:40, 32] == BEV_CORRIDOR_MIN).all()
+    # a per-frame corridor works as well as a shared one
+    out = draw_route_corridor(bev, np.stack([_corridor()] * 3))
+    assert (out[:, 0, 20:40, 32] == BEV_CORRIDOR_MIN).all()

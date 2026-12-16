@@ -12,6 +12,8 @@ import numpy as np
 
 from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
+    BEV_CORRIDOR_MAX,
+    BEV_CORRIDOR_MIN,
     BEV_CURB_LEVEL,
     BEV_DOWN_RANGE,
     BEV_LEVELS,
@@ -21,7 +23,6 @@ from beamng_tech_env.core.constants import (
     BEV_N,
     BEV_N_RAW,
     BEV_ROAD_LEVEL,
-    BEV_ROUTE_LEVEL,
     CAR_LEN,
     CAR_MASK_LAG_MAX,
     CAR_MASK_LAG_S,
@@ -392,9 +393,9 @@ def correct_lidar_bev(bev, road):
     another car - is kept, so curbs still stick out of the road. Off-road cells
     are untouched. ``bev`` is a uint8 LiDAR BEV ((1, n, n) or (n, n)); ``road``
     a road mask (1.0 = drivable, same grid convention as the LiDAR BEV) or None
-    (no correction, ``bev`` returned as-is). The route line is painted after
-    this (see :func:`draw_route_line`), so it is never flattened away, and the
-    beams are computed on the result (wrappers.bev_to_beams).
+    (no correction, ``bev`` returned as-is). The route corridor is painted after
+    this (see :func:`draw_route_corridor`), so it is never flattened away, and
+    the beams are computed on the result (wrappers.bev_to_beams).
     """
     if road is None:
         return bev
@@ -438,35 +439,37 @@ def road_levels(grid):
     banks or slopes under the car returns a little above or below it, so the
     beams use the band's own median rather than the nominal level. A cell more
     than a metre off that level is a wall, a ceiling or the ground under a
-    bridge rather than the street, and the painted route line (BEV_ROUTE_LEVEL)
-    marks road under the car, so both count as the street level here.
+    bridge rather than the street, and the painted route corridor
+    (BEV_CORRIDOR_MIN..BEV_CORRIDOR_MAX) marks road under the car, so both count
+    as the street level here.
     """
     band = grid[..., _center_band(grid.shape[-1])]
-    band = np.where(band == BEV_ROUTE_LEVEL, BEV_ROAD_LEVEL, band)
+    band = np.where((band >= BEV_CORRIDOR_MIN) & (band <= BEV_CORRIDOR_MAX),
+                    BEV_ROAD_LEVEL, band)
     road_like = np.abs(band - BEV_ROAD_LEVEL) <= _LEVEL_WINDOW
     return np.median(np.where(road_like, band, BEV_ROAD_LEVEL), axis=-1)
 
 
-def draw_route_line(bev, line):
-    """Stamp the route's centerline onto the BEV at BEV_ROUTE_LEVEL (0).
+def draw_route_corridor(bev, corridor):
+    """Stamp the road the route runs on onto the BEV as the corridor gradient.
 
-    ``line`` is a boolean (n, n) mask of the cells the centerline passes through
-    (roads.route_line_mask), or a matching batch of them. A cell of the line is
-    painted only where the BEV reads at or below the frame's street level: an
-    empty road, or a return at or under the street. A cell that reads above it is
-    something standing on the route - a curb, a wall, another car - and keeps its
-    LiDAR value, so the painted line never hides an obstacle the beams can see.
-    ``bev`` is a uint8 (1, n, n) BEV or a batch of them; the result has the same
-    shape.
+    ``corridor`` is a uint8 (n, n) grid of levels (roads.RoadSurface.corridor_grid:
+    BEV_CORRIDOR_MIN on the centerline, BEV_CORRIDOR_MAX at the edge of the road,
+    0 off it), or a matching batch of them. A cell is painted only where the BEV
+    reads at or below the frame's street level: an empty road, or a return at or
+    under the street. A cell that reads above it is something standing on the
+    route - a curb, a wall, another car - and keeps its LiDAR value, so the
+    corridor never hides an obstacle the beams can see. ``bev`` is a uint8
+    (1, n, n) BEV or a batch of them; the result has the same shape.
     """
     bev = np.asarray(bev)
     grid = bev_grid(bev)
-    mask = np.asarray(line, bool)
-    if mask.ndim == 2 and grid.ndim == 3:
-        mask = np.broadcast_to(mask, grid.shape)
-    painted = mask & (grid <= road_levels(grid)[..., None, None])
+    levels = np.asarray(corridor, np.uint8)
+    if levels.ndim == 2 and grid.ndim == 3:
+        levels = np.broadcast_to(levels, grid.shape)
+    painted = (levels > 0) & (grid <= road_levels(grid)[..., None, None])
     out = grid.copy()
-    out[painted] = BEV_ROUTE_LEVEL
+    out[painted] = levels[painted]
     return out[..., None, :, :] if bev.ndim == 4 else out[None, ...]
 
 

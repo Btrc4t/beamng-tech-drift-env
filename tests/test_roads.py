@@ -11,6 +11,8 @@ import numpy as np
 import pytest
 
 from beamng_tech_env.core.constants import (
+    BEV_CORRIDOR_MAX,
+    BEV_CORRIDOR_MIN,
     BEV_N,
     CORNER_LAT_ACCEL,
     IDEAL_SPEED_MAX_KPH,
@@ -44,7 +46,6 @@ from beamng_tech_env.core.roads import (
     roads_to_bev,
     roadsensor_polylines,
     roadsensor_to_bev,
-    route_line_mask,
 )
 
 
@@ -806,6 +807,55 @@ def test_road_surface_merges_patches_half_a_metre_apart():
     assert separate.contains((25.0, 0.6, 0.0)) is False
     assert separate.contains((25.0, 0.0, 0.0)) is True
     assert separate.num_cells > joined.num_cells
+
+
+def test_road_surface_corridor_shades_from_line_to_edge():
+    """RoadSurface.corridor_grid: the start of the corridor band on the
+    centerline, its end at the edge of the road, 0 where the route's road is not,
+    and the cells in between shading between the two."""
+    nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)]))
+    route = Route.from_points(nav, (0.0, 0.0, 0.0),
+                             [(0.0, 0.0, 0.0), (50.0, 0.0, 0.0)],
+                             (50.0, 0.0, 0.0))
+    surface = route.road_surface()
+    # the road runs y in [-4, 4]: a point on the line, one at its edge and one
+    # past it
+    assert surface.offset_at((25.0, 0.0, 0.0)) == 0.0
+    assert surface.offset_at((25.0, 2.0, 0.0)) == pytest.approx(2.0 / 4.25)
+    assert surface.offset_at((25.0, 6.0, 0.0)) is None
+    # on the BEV grid, with the car at the origin facing down the road: the cell
+    # the line runs through starts the band and the cells reaching the road's
+    # edge end it, exactly
+    grid = surface.corridor_grid((0.0, 0.0, 0.0))
+    row = BEV_N // 2 - 1
+    inside = np.flatnonzero(grid[row])
+    assert grid[row, BEV_N // 2] == BEV_CORRIDOR_MIN
+    assert grid[row, inside.min()] == BEV_CORRIDOR_MAX
+    assert grid[row, inside.max()] == BEV_CORRIDOR_MAX
+    assert grid[row, inside.min() - 1] == 0        # past the road, nothing
+    assert grid[row, inside.max() + 1] == 0
+    # the band gets brighter as it leaves the line, on either side
+    left = grid[row, BEV_N // 2:inside.min() - 1:-1]
+    right = grid[row, BEV_N // 2:inside.max() + 1]
+    assert all(a <= b for a, b in zip(left, left[1:]))
+    assert all(a <= b for a, b in zip(right, right[1:]))
+    assert np.array_equal(surface.grid_mask((0.0, 0.0, 0.0)), grid > 0)
+
+
+def test_road_surface_corridor_endpoints_survive_a_narrow_street():
+    """A street narrower than a BEV cell still spans the whole band: the cells
+    beside the line start it and the cells the road edge falls in end it."""
+    nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 2.0)]))
+    route = Route.from_points(nav, (0.0, 0.0, 0.0),
+                             [(0.0, 0.0, 0.0), (50.0, 0.0, 0.0)],
+                             (50.0, 0.0, 0.0))
+    grid = route.road_surface().corridor_grid((0.0, 0.0, 0.0))
+    row = BEV_N // 2 - 1
+    inside = np.flatnonzero(grid[row])
+    assert 0 < inside.size <= 6                 # only a few cells wide
+    assert grid[row, BEV_N // 2] == BEV_CORRIDOR_MIN
+    assert grid[row, inside.min()] == BEV_CORRIDOR_MAX
+    assert grid[row, inside.max()] == BEV_CORRIDOR_MAX
 
 
 def test_road_surface_widths_fall_back_when_unknown():
@@ -1938,9 +1988,9 @@ def test_rig_route_progress_on_route():
     assert np.isnan(rig.route_attack_angle())
 
 
-def test_rig_route_line_cells():
-    """The cells the rig stamps the route onto the BEV: one cell wide, following
-    the planned line, and nothing at all when there is no route."""
+def test_rig_route_corridor_cells():
+    """The corridor the rig stamps on the BEV: the road the route runs on, shaded
+    from the centerline out to its edges, and nothing at all with no route."""
     nav = Navigraph(_navigraph_data([((0, 0, 0), (100, 0, 0), 3.5, "A", "J")]))
     route = _planned_route(nav, (10, 0, 0), (90, 0, 0))
     from beamng_tech_env.core.rig import VehicleRig
@@ -1952,58 +2002,27 @@ def test_rig_route_line_cells():
     rig = VehicleRig()
     rig.vehicle = FakeVehicle()
     rig.set_route(route)
-    line = rig._route_line(FakeVehicle.state)
-    assert line.shape == (BEV_N, BEV_N) and line.dtype == np.bool_
-    # the route runs straight ahead of the car: one column, the rows the route
-    # reaches inside the BEV range, with no gap in it
-    assert line.any(axis=0).sum() == 1
-    rows = np.flatnonzero(line.any(axis=1))
-    assert rows.size > 1 and np.all(np.diff(rows) == 1)
+    corridor = rig._route_corridor(FakeVehicle.state)
+    assert corridor.shape == (BEV_N, BEV_N) and corridor.dtype == np.uint8
+    # a 3.5 m wide street with the car on the line: the corridor is several cells
+    # wide, the start of the band on the line and the end at the road's edge.
+    # The route starts 10 m ahead of the car, so a row ahead of it is on the road
+    row = 21
+    inside = np.flatnonzero(corridor[row])
+    assert inside.size > 3
+    assert corridor[row, inside.min()] == BEV_CORRIDOR_MAX
+    assert corridor[row, inside.max()] == BEV_CORRIDOR_MAX
+    assert corridor[row, BEV_N // 2] == BEV_CORRIDOR_MIN
+    assert corridor[row, inside.min() - 1] == 0
     rig.set_route(None)
-    assert rig._route_line(FakeVehicle.state) is None
+    assert rig._route_corridor(FakeVehicle.state) is None
 
 
-def test_route_line_mask_outside_the_bev_range():
-    # a route that never comes within the BEV range paints nothing
-    far = np.array([[200.0, 0.0, 0.0], [201.0, 0.0, 0.0]])
-    assert not route_line_mask(far, [0.0, 0.0, 0.0]).any()
-    assert not route_line_mask(np.empty((0, 3)), [0.0, 0.0, 0.0]).any()
-
-
-def _hairpin_line():
-    """A route that runs straight ahead, turns around past the BEV range and
-    comes back 6 m to the side: the two stretches sit close on the grid but are
-    joined only outside it."""
-    out = [(x, 0.0, 0.0) for x in range(-30, 61)]
-    back = [(x, 6.0, 0.0) for x in range(60, -21, -1)]
-    return np.array(out + back, float)
-
-
-def test_route_line_marks_only_the_connected_stretch():
-    """The leg the car is driving is painted; the return leg that happens to run
-    beside it within LiDAR range is not, because it is not the line the car is
-    following."""
-    pts = _hairpin_line()
-    mask = route_line_mask(pts, (0.0, 0.0, 0.0))
-    ahead = mask[:, 32]  # the column the car is driving along (y = 0)
-    side = mask[:, 27]   # the return leg, six metres to the side
-    assert ahead.any()
-    assert not side.any()
-    # the rows of the painted stretch are unbroken
-    rows = np.flatnonzero(ahead)
-    assert rows.size > 1 and np.all(np.diff(rows) == 1)
-
-    both = route_line_mask(pts, (0.0, 0.0, 0.0), connected=False)
-    assert both[:, 27].any()
-    assert both.sum() > mask.sum()
-
-
-def test_route_line_anchors_on_the_stretch_the_car_is_on():
-    """The same hairpin seen from the return leg paints that leg, not the one
-    the car has already left."""
-    mask = route_line_mask(_hairpin_line(), (0.0, 6.0, 0.0))
-    assert mask[:, 32].any()  # the leg the car sits on
-    assert not mask[:, 36].any()  # the outbound leg, six metres off it
+def test_road_surface_corridor_outside_the_bev_range():
+    # a route that never comes within the BEV range paints no corridor
+    surface = RoadSurface(np.array([[200.0, 0.0, 0.0], [201.0, 0.0, 0.0]]),
+                         [3.0, 3.0])
+    assert not surface.corridor_grid([0.0, 0.0, 0.0]).any()
 
 
 def _circle_line(radius, angle_deg, steps=400):

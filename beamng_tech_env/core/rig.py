@@ -37,7 +37,7 @@ from beamng_tech_env.core.obs import (
     car_body_box,
     derive_imu,
     downscale_bev,
-    draw_route_line,
+    draw_route_corridor,
     drift_from_state,
     lidar_bev,
     state_snapshot,
@@ -46,7 +46,6 @@ from beamng_tech_env.core.obs import (
 from beamng_tech_env.core.roads import (
     car_grid_axes,
     get_navigraph,
-    route_line_mask,
 )
 
 # The virtual steering wheel the rig installs on every car it attaches to in
@@ -671,25 +670,23 @@ class VehicleRig:
         """The current route (core.roads.Route) or None (see set_route)."""
         return self._route
 
-    def _route_line(self, state, angle=None, n=BEV_N):
-        """The cells of the BEV the planned route's centerline passes through,
-        or None when there is no route.
+    def _route_corridor(self, state, angle=None, n=BEV_N):
+        """The road the planned route runs on, rasterized onto the BEV as the
+        corridor gradient (BEV_CORRIDOR_MIN on the centerline, BEV_CORRIDOR_MAX
+        at the edge of the road), or None when there is no route.
 
         Uses this step's grid rotation (``angle``, the same cached value the
-        LiDAR BEV is built with), so the painted line sits on the axes the
-        observation is drawn on (see roads.route_line_mask)."""
+        LiDAR BEV is built with), so the corridor sits on the axes the
+        observation is drawn on (see roads.RoadSurface.corridor_grid)."""
         route = self._route
         if route is None:
-            return None
-        centerline = route.centerline
-        if centerline is None or len(centerline) < 2:
             return None
         try:
             if angle is None:
                 angle = self._bev_rotation_angle()
             fwd, left = car_grid_axes(state, angle=angle)
-            return route_line_mask(centerline, np.asarray(state["pos"], float),
-                                   n=n, fwd=fwd, left=left)
+            return route.road_surface().corridor_grid(
+                np.asarray(state["pos"], float), fwd, left, n=n)
         except Exception:
             return None
 
@@ -702,10 +699,10 @@ class VehicleRig:
         when there is no route.
 
         With ``connected`` the polyline is only the stretch that lies inside the
-        panel and is joined, sample by sample, to the point nearest the car (the
-        same rule as roads.route_line_mask), so the debug window's centerline
-        matches the line painted on the BEV instead of tracing a return leg or a
-        parallel road that only happens to be within LiDAR range.
+        panel and is joined, sample by sample, to the point nearest the car, so
+        the debug window's centerline traces the line the car is driving along
+        instead of a return leg or a parallel road that only happens to be within
+        LiDAR range.
         """
         route = self._route
         if route is None:
@@ -1180,14 +1177,15 @@ class VehicleRig:
             pc, self.vehicle.state, drift, n=BEV_N_RAW, rot=rot,
             rotation_angle=angle, in_car_frame=True, street_z=self._street_z)
         bev = bev_to_obs(downscale_bev(raw_bev))
-        # the planned route painted on the BEV: the centerline's cells read the
-        # route level wherever the road is clear, so the policy can see the line
-        # it is meant to follow in the image itself. A cell of the line reading
+        # the road the route runs on painted on the BEV as a gradient: the cells
+        # the centerline runs through read BEV_CORRIDOR_MIN and the cells at the
+        # edge of that road read BEV_CORRIDOR_MAX, so the policy sees the line it
+        # is meant to follow and how close the edge of the road is. A cell reading
         # above the street level - a curb, a wall, another car on the route -
-        # keeps its LiDAR value, so the line never hides an obstacle
-        line = self._route_line(self.vehicle.state, angle)
-        if line is not None:
-            bev = draw_route_line(bev, line)
+        # keeps its LiDAR value, so the corridor never hides an obstacle
+        corridor = self._route_corridor(self.vehicle.state, angle)
+        if corridor is not None:
+            bev = draw_route_corridor(bev, corridor)
         self._last_bev = bev
 
         obs = {
