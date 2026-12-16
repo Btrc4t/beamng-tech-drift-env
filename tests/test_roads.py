@@ -1640,6 +1640,27 @@ def test_progress_on_route_needs_a_perpendicular_on_the_route():
     assert np.isnan(corner.progress_on_route((101.0, 106.0, 0.0)))
 
 
+def test_progress_past_a_vertex_is_not_held_at_the_vertex():
+    # only the route's two outer ends are extended by the end margin. Extending
+    # the first segment forwards past its end as well makes a car that has just
+    # driven past the first vertex count at the vertex, and the anchor on the
+    # progress from the previous step holds it there until the car is
+    # end_margin metres past: a stretch of no progress on a route it is driving,
+    # then a jump
+    route = Route.from_geometry(None, [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0),
+                                       (20.0, 0.0, 0.0)])
+    assert route.progress_on_route((11.0, 0.0, 0.0)) == pytest.approx(11.0)
+    s = 0.0
+    for x in range(1, 20):
+        s = route.progress_on_route((float(x), 0.0, 0.0), near_s=s,
+                                   travel=(10.0, 0.0, 0.0))
+        assert s == pytest.approx(float(x))
+    # the outer ends still count, within the margin
+    assert route.progress_on_route((-4.0, 0.0, 0.0)) == pytest.approx(0.0)
+    assert route.progress_on_route((24.0, 0.0, 0.0)) == pytest.approx(20.0)
+    assert np.isnan(route.progress_on_route((26.0, 0.0, 0.0)))
+
+
 def test_progress_on_route_can_be_anchored_on_the_last_step():
     # a route that comes back close to a stretch it drove long ago: the nearest
     # route point is then the return leg, and the car reads as being 604 m into

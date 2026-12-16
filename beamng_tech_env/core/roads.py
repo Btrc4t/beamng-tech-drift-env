@@ -1761,14 +1761,15 @@ class Route:
         truncation in the envs' step). Cached per position, like progress.
 
         Two allowances keep a car that is genuinely on the route from reading as
-        off it: the route's first and last segments are treated as extended by
-        ``end_margin`` metres beyond their ends (a car idling a few metres behind
-        the spawn point, or one that has just crossed the finish point, is still
-        on the route, with its progress clamped to the route's ends), and at a
-        corner the nearest route point can be the vertex between two segments
-        while the perpendicular meets neither - an interior vertex within
-        ``max_dist`` is a corner of the route the car is at (a hairpin, a cut
-        corner), not a missed route.
+        off it: the route's outer ends are treated as extended by ``end_margin``
+        metres - the first segment backwards past the start and the last one
+        forwards past the finish, so a car idling a few metres behind the spawn
+        point, or one that has just crossed the finish point, is still on the
+        route, with its progress clamped to the route's ends - and at a corner the
+        nearest route point can be the vertex between two segments while the
+        perpendicular meets neither - an interior vertex within ``max_dist`` is a
+        corner of the route the car is at (a hairpin, a cut corner), not a missed
+        route.
 
         ``near_s`` is the car's progress as of the previous step. When given,
         only the segments within ROUTE_PROGRESS_TRACK_WINDOW metres of it are
@@ -1816,12 +1817,20 @@ class Route:
         # lands between the ends)
         seg_len = np.sqrt(np.where(usable, dd, 0.0))
         overshoot = np.where(t < 0.0, -t, t - 1.0) * seg_len
-        # only the two end segments may be overshot, and only by end_margin
-        is_end = np.zeros(d.shape[0], dtype=bool)
-        is_end[0] = is_end[-1] = True
+        # only the route's two outer ends are extended, by end_margin: behind the
+        # start and past the finish. Overshooting an interior vertex is not the
+        # end of the route - the foot belongs to the next segment there - and
+        # counting it would clamp the arc to the vertex and hold the progress at
+        # it until the car is end_margin metres past, which reads as standing
+        # still on a route it is driving
+        n_seg = d.shape[0]
+        start_end = np.zeros(n_seg, dtype=bool)
+        finish_end = np.zeros(n_seg, dtype=bool)
+        start_end[0] = True
+        finish_end[-1] = True
+        beyond = (start_end & (t < 0.0)) | (finish_end & (t > 1.0))
         on_segment = (usable & (dist <= max_dist)
-                      & ((t >= 0.0) & (t <= 1.0)
-                         | (is_end & (overshoot <= end_margin))))
+                      & ((t >= 0.0) & (t <= 1.0) | (beyond & (overshoot <= end_margin))))
         if near is not None:
             window = ROUTE_PROGRESS_TRACK_WINDOW
             cum = self._cum
