@@ -30,6 +30,7 @@ from beamng_tech_env.core.obs import drift_from_state
 from beamng_tech_env.core.roads import (
     Navigraph,
     RoadNetwork,
+    RoadSurface,
     Route,
     _rasterize_centerline,
     _trim_to_span,
@@ -767,53 +768,132 @@ def test_navigraph_is_on_road():
     assert Navigraph(_navigraph_data([])).is_on_road([0.0, 0.0, 0.5]) is False
 
 
-def test_rig_on_road_fast_track():
-    """VehicleRig.on_road fast-track: within ON_ROAD_FAST_TRACK_DIST of the
-    centerline the determination defaults to True (reusing a passed-in
-    distance when given); beyond that, or with fast_track=False, the strict
-    edge check decides."""
+def test_road_surface_is_the_route_widened_to_the_road_edges():
+    """Route.road_surface: the centerline widened sideways to the road's
+    half-width, so on-road means inside the road, not near its centerline."""
+    nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)]))
+    route = Route.from_points(nav, (0.0, 0.0, 0.0),
+                             [(0.0, 0.0, 0.0), (50.0, 0.0, 0.0)],
+                             (50.0, 0.0, 0.0))
+    surface = route.road_surface()
+    # the road runs y in [-4, 4]; the merge grows every edge by half of
+    # ROUTE_SURFACE_MERGE, so the raster reaches 0.25 m past it and no further
+    assert route.on_road((25.0, 0.0, 0.5)) is True
+    assert route.on_road((25.0, 4.2, 0.5)) is True
+    assert route.on_road((25.0, 4.6, 0.5)) is False
+    assert route.on_road((25.0, -4.6, 0.5)) is False
+    # the surface ends with the route: it does not run on past the ends
+    assert route.on_road((60.0, 0.0, 0.5)) is False
+    assert route.on_road((-10.0, 0.0, 0.5)) is False
+    # built once, reused every step
+    assert route.road_surface() is surface
+
+
+def test_road_surface_merges_patches_half_a_metre_apart():
+    """Two patches of surface whose edges are ROUTE_SURFACE_MERGE metres or
+    less apart become one road; a wider gap stays two patches."""
+    def lanes(gap):
+        pts = [(x, 0.0, 0.0) for x in range(0, 51)]
+        pts += [(x, gap, 0.0) for x in range(50, -1, -1)]
+        return RoadSurface(np.array(pts), np.full(len(pts), 0.25))
+
+    # the strips are 0.25 m wide each, so a 1 m centerline spacing leaves a
+    # 0.5 m gap between their edges: filled in
+    joined = lanes(1.0)
+    assert joined.contains((25.0, 0.45, 0.0)) is True
+    # a 1.2 m spacing leaves 0.7 m between the edges: too wide, it stays open
+    separate = lanes(1.2)
+    assert separate.contains((25.0, 0.6, 0.0)) is False
+    assert separate.contains((25.0, 0.0, 0.0)) is True
+    assert separate.num_cells > joined.num_cells
+
+
+def test_road_surface_widths_fall_back_when_unknown():
+    """A route with no navigraph and no recorded widths still gets a surface -
+    a street-wide default - instead of nothing to be on."""
+    centerline = [(float(x), 0.0, 0.0) for x in range(0, 21)]
+    default = Route.from_geometry(None, centerline)
+    assert default.on_road((10.0, 2.5, 0.0)) is True
+    assert default.on_road((10.0, 4.5, 0.0)) is False
+    # widths recorded with the route are used as they are
+    narrow = Route.from_geometry(None, centerline, half_widths=[1.0] * 21)
+    assert narrow.on_road((10.0, 0.9, 0.0)) is True
+    assert narrow.on_road((10.0, 1.4, 0.0)) is False
+
+
+def test_navigraph_road_half_width_finds_the_nearest_segment():
+    """Navigraph.road_half_width_at: the local half-width of the segment a point
+    sits on, interpolated along it, and NaN when nothing is near it."""
+    nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), (2.0, 6.0))]))
+    assert nav.road_half_width_at([0.0, 0.0, 0.0]) == pytest.approx(4.0)
+    assert nav.road_half_width_at([-50.0, 0.0, 0.0]) == pytest.approx(2.0)
+    assert nav.road_half_width_at([50.0, 0.0, 0.0]) == pytest.approx(6.0)
+    assert math.isnan(nav.road_half_width_at([0.0, 200.0, 0.0]))
+
+
+def test_rig_on_road_uses_the_route_road_surface():
+    """VehicleRig.on_road: the car's position against the road the route runs
+    on, not its distance from the centerline."""
     from types import SimpleNamespace
 
-    from beamng_tech_env.core.constants import ON_ROAD_FAST_TRACK_DIST
     from beamng_tech_env.core.rig import VehicleRig
 
-    # straight road along X, half-width 4: the strict check is on-road up to
-    # hw + ON_ROAD_TOL = 5 m from the centerline
     nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)]))
+    route = Route.from_points(nav, (0.0, 0.0, 0.0),
+                             [(0.0, 0.0, 0.0), (50.0, 0.0, 0.0)],
+                             (50.0, 0.0, 0.0))
     rig = VehicleRig()
     rig.beamng = object()
     rig._navigraph = nav
-    near = ON_ROAD_FAST_TRACK_DIST - 0.5   # inside the fast-track, off-road strictly
-    far = ON_ROAD_FAST_TRACK_DIST + 0.5    # outside the fast-track
-    computed = []
-    rig.road_centerline_dist = lambda: computed.append(1) or 3.0
+    rig._route = route
 
     def at(y):
-        rig.vehicle = SimpleNamespace(state={"pos": [0.0, y, 0.5]})
+        rig.vehicle = SimpleNamespace(state={"pos": [25.0, y, 0.5]})
 
-    # fast-track: near the centerline -> True, even where the strict check
-    # says off-road, and the passed distance is reused (no recompute)
-    at(near)
-    assert rig.on_road(centerline_dist=near) is True
-    assert computed == []
-    assert rig.on_road(fast_track=False, centerline_dist=near) is False
-
-    # beyond the fast-track: the strict check decides (off-road here)
-    at(near)
-    assert rig.on_road(centerline_dist=far) is False
-    at(far)
-    assert rig.on_road(centerline_dist=far) is False
-
-    # NaN (no road nearby / no navigraph) does not fire the fast-track
     at(0.0)
-    assert rig.on_road(centerline_dist=float("nan")) is True   # strict: on the road
-    at(near)
-    assert rig.on_road(centerline_dist=float("nan")) is False  # strict: off-road
-
-    # no distance passed: the fast-track computes it
-    at(near)
     assert rig.on_road() is True
-    assert computed == [1]
+    at(4.2)
+    assert rig.on_road() is True
+    # 4.6 m from the centerline is past the edge of this road, however close
+    # to the centerline it is
+    at(4.6)
+    assert rig.on_road() is False
+    # with no route there is no route road, so the navigraph's own tolerance
+    # (half-width + ON_ROAD_TOL) decides instead
+    rig._route = None
+    at(4.6)
+    assert rig.on_road() is True
+    at(6.0)
+    assert rig.on_road() is False
+    rig.vehicle = None
+    assert rig.on_road() is None
+
+
+def test_rig_route_surface_cells_cover_the_route():
+    """VehicleRig.route_surface_cells: the route's road rasterized on the BEV
+    grid for the debug window."""
+    from types import SimpleNamespace
+
+    from beamng_tech_env.core.constants import BEV_N
+    from beamng_tech_env.core.rig import VehicleRig
+
+    nav = Navigraph(_navigraph_data([((-50, 0, 0), (50, 0, 0), 4.0)]))
+    route = Route.from_points(nav, (0.0, 0.0, 0.0),
+                             [(0.0, 0.0, 0.0), (50.0, 0.0, 0.0)],
+                             (50.0, 0.0, 0.0))
+    rig = VehicleRig()
+    rig._navigraph = nav
+    rig._route = route
+    rig.vehicle = SimpleNamespace(state={"pos": [0.0, 0.0, 0.5],
+                                         "dir": [1.0, 0.0, 0.0],
+                                         "up": [0.0, 0.0, 1.0],
+                                         "time": 1.0, "speed": 10.0})
+    mask = rig.route_surface_cells()
+    assert mask is not None
+    assert mask.shape == (BEV_N, BEV_N)
+    assert mask.sum() > 0
+    rig._route = None
+    assert rig.route_surface_cells() is None
 
 
 def test_navigraph_is_on_road_lanes_connected():

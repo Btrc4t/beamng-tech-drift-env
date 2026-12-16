@@ -360,12 +360,11 @@ class BeamNGBaseEnv(gym.Env):
         # NaN when there is no route, which means there is no speed to match
         self.current["ideal_speed"] = self.rig.ideal_speed(
             self.current["speed"], None if math.isnan(progress) else progress)
-        # on-road determination: the fast-track reuses the centerline distance
-        # just computed for the reward (within ON_ROAD_FAST_TRACK_DIST of the
-        # centerline -> on road, no strict edge check); otherwise the strict
-        # navigraph check decides
-        self.current["on_road"] = self.rig.on_road(
-            centerline_dist=self.current["centerline_dist"])
+        # on-road determination: the car's position against the road the route
+        # runs on - the route centerline widened to the road's edges and
+        # rasterized (see core.roads.Route.road_surface), not a distance from
+        # the centerline
+        self.current["on_road"] = self.rig.on_road()
         # rolling distance window for the progress timeout: evict the oldest
         # sample once the window is full, then add the current step's distance
         if len(self._dist_window) == self._dist_window.maxlen:

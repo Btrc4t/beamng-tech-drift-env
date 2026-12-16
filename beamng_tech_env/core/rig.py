@@ -25,7 +25,6 @@ from beamng_tech_env.core.constants import (
     LIDAR_RES_V,
     LIDAR_V_ANGLE,
     MAX_GEAR,
-    ON_ROAD_FAST_TRACK_DIST,
     ROAD_BEV_Z_TOL,
     ROUTE_PROGRESS_MAX_DIST,
     TURN_AHEAD_M,
@@ -146,11 +145,14 @@ class VehicleRig:
         # (the BEV's up axis, see _bev_up).
         self._wheel_pos = None
         # per-step cache (keyed on the State time and pose, see _step_key): the
-        # on-road determination and the nearby-segment mask are each computed
-        # once per step and shared by on_road / _bev_up / _remove_road_surface,
-        # which would otherwise each re-run the same navigraph query
+        # two on-road determinations (the car's position against the route's
+        # road surface, and against any road the navigraph knows) and the
+        # nearby-segment mask are each computed once per step and shared by the
+        # callers that would otherwise re-run the same query
         self._on_road_step = None
         self._on_road_value = None
+        self._any_road_step = None
+        self._any_road_value = None
         self._nearby_step = None
         self._nearby_value = None
         # per-step cache (keyed on the State time and pose, see _step_key): the BEV
@@ -302,6 +304,8 @@ class VehicleRig:
         # to advance across it, serve a one-step stale value
         self._on_road_step = None
         self._on_road_value = None
+        self._any_road_step = None
+        self._any_road_value = None
         self._nearby_step = None
         self._nearby_value = None
         self._bev_rot_step = None
@@ -573,13 +577,13 @@ class VehicleRig:
         where the car actually is and independent of body roll/pitch) when the
         wheel data is valid; otherwise it falls back to the navigraph road
         normal (a coarse average of the road graph's node normals). The
-        on-road determination is the per-step cache (see _on_road_cached,
-        filled by on_road before get_obs)."""
+        on-road determination is the per-step cache (see _on_any_road_cached,
+        filled before get_obs)."""
         up = np.array([0.0, 0.0, 1.0])
         try:
             if self.vehicle is None or self._navigraph is None:
                 return up
-            if not self._on_road_cached():
+            if not self._on_any_road_cached():
                 return up
             pos = np.asarray(self.vehicle.state["pos"], float)
             self.read_wheel_data()
@@ -638,8 +642,8 @@ class VehicleRig:
                     self._navigraph = get_navigraph(self.beamng)
                 # skip the road-surface flattening off-road: there is no road to
                 # flatten to, so the BEV shows the raw terrain height (the
-                # determination is the per-step cache, see _on_road_cached)
-                if self._on_road_cached():
+                # determination is the per-step cache, see _on_any_road_cached)
+                if self._on_any_road_cached():
                     road = self._navigraph.road_surface_mask(
                         pc, pos, sel=self._nearby_sel())
                     keep = keep & ~road
@@ -796,9 +800,9 @@ class VehicleRig:
         """The distance (metres) from the car to the route centerline when a
         route is set (core.roads.Route). NaN when there is no route (or the
         vehicle state is unavailable) - there is no fallback to a
-        road-surface centerline. Used by the on-road determination (fast
-        track), the centerline corridor the agent is held to and the debug
-        window."""
+        road-surface centerline. Used by the centerline corridor the agent is
+        held to and the debug window; it is not the on-road test (see
+        on_road, which reads the road's edges)."""
         try:
             if self.vehicle is not None and self._route is not None:
                 state = self.vehicle.state
@@ -938,13 +942,14 @@ class VehicleRig:
 
     def route_geometry(self):
         """The route's world-coordinate geometry for offline recording / video
-        rendering: a dict with ``centerline`` (N, 3), ``waypoints`` (M, 3) and
+        rendering: a dict with ``centerline`` (N, 3), ``waypoints`` (M, 3),
         ``gate_s`` (M,) (each gate's arc length along the route, so the
-        offline video can replay the live gate-state logic) from the current
-        route (Route.centerline / Route.waypoints / Route.gate_s), each None
-        when the route lacks it, or None when there is no route. The route is
-        fixed for the episode, so a caller records it once (see the
-        collector)."""
+        offline video can replay the live gate-state logic) and ``half_widths``
+        (M,) - the width of the road at every centerline metre, which is what
+        the route's road surface is built from - from the current route
+        (Route.centerline / Route.waypoints / Route.gate_s), each None when the
+        route lacks it, or None when there is no route. The route is fixed for
+        the episode, so a caller records it once (see the collector)."""
         route = self._route
         if route is None:
             return None
@@ -957,6 +962,7 @@ class VehicleRig:
             "centerline": centerline if centerline is not None else None,
             "waypoints": waypoints if waypoints is not None else None,
             "gate_s": gate_s if gate_s is not None else None,
+            "half_widths": route.road_half_widths,
         }
 
     def bev_pose(self):
@@ -995,24 +1001,32 @@ class VehicleRig:
         except (AttributeError, KeyError, TypeError, ValueError, IndexError):
             return None
     def _set_on_road(self, value):
-        """Store the on-road determination for the current step (see
-        _on_road_cached)."""
+        """Store the route-road determination for the current step."""
         self._on_road_step = self._step_key()
         self._on_road_value = value
 
-    def _on_road_cached(self):
-        """The on-road determination (a plain bool) for the current step,
-        computed once and shared by _bev_up / _remove_road_surface (each would
-        otherwise re-run the same strict navigraph check).
+    def _set_any_road(self, value):
+        """Store the "on any road" determination for the current step (see
+        _on_any_road_cached)."""
+        self._any_road_step = self._step_key()
+        self._any_road_value = value
 
-        on_road (the env's per-step call, which runs before get_obs) stores
-        its result here; a stale key (a different time or pose - e.g. a call
-        before the first poll, or after a reset) recomputes, so the result is
-        never older than the pose. None when the vehicle / navigraph is
-        unavailable (treated as off-road by the callers)."""
+    def _on_any_road_cached(self):
+        """Whether the car sits on any road the navigraph knows (a plain bool)
+        for the current step, computed once and shared by _bev_up /
+        _remove_road_surface (each would otherwise re-run the same strict
+        navigraph check).
+
+        A stale key (a different time or pose - e.g. a call before the first
+        poll, or after a reset) recomputes, so the result is never older than
+        the pose. None when the vehicle / navigraph is unavailable (treated as
+        off-road by the callers). This is not the reward's on-road flag: that
+        one is the car's position against the route's own road surface (see
+        on_road); the BEV flattens whatever street the car is standing on,
+        route or not."""
         key = self._step_key()
-        if key is not None and self._on_road_step == key:
-            return self._on_road_value
+        if key is not None and self._any_road_step == key:
+            return self._any_road_value
         value = None
         try:
             if self.vehicle is not None and self.beamng is not None:
@@ -1024,14 +1038,14 @@ class VehicleRig:
                         pos, sel=self._nearby_sel()))
         except Exception:
             value = None
-        self._set_on_road(value)
+        self._set_any_road(value)
         return value
 
     def _nearby_sel(self):
         """The nearby-segment mask (Navigraph.nearby, the LIDAR_MAX_DIST /
         ROAD_BEV_Z_TOL filter) for the current step, computed once and shared
-        by _on_road_cached / _remove_road_surface (each would otherwise re-run
-        the same query). None when the vehicle / navigraph is
+        by _on_any_road_cached / _remove_road_surface (each would otherwise
+        re-run the same query). None when the vehicle / navigraph is
         unavailable (the callers then compute it themselves)."""
         key = self._step_key()
         if key is not None and self._nearby_step == key:
@@ -1048,45 +1062,61 @@ class VehicleRig:
         self._nearby_value = value
         return value
 
-    def on_road(self, fast_track=True, centerline_dist=None):
-        """Whether the car is on the road (a bool) for the current pose.
+    def on_road(self):
+        """Whether the car is on the road the route runs on (a bool) for the
+        current pose.
 
-        Fast-track (default): within ON_ROAD_FAST_TRACK_DIST of the road
-        centerline the car is on the road, so the determination defaults to
-        True without the strict edge check. Pass ``centerline_dist`` (metres,
-        NaN when off-road) to reuse an already-computed distance (the env
-        computes one for the reward every step). Otherwise (or with
-        fast_track=False) the strict navigraph check applies (within
-        ON_ROAD_TOL of the road surface of any nearby segment, see
-        roads.Navigraph.is_on_road). The navigraph is fetched once and cached,
-        so this is a pure in-memory computation. None when
-        the vehicle / navigraph is unavailable or the read fails. Shown in the
-        debug window. The result is cached per step (see _on_road_cached), so
-        _bev_up and _remove_road_surface reuse it instead of re-running the
-        same check.
-        It is not an observation channel: the reward uses it as the off-road
-        penalty."""
+        The reference is the route's road surface (core.roads.Route.road_surface):
+        the route's centerline widened sideways to the half-width of the road
+        every one of its metres sits on, rasterized into ROUTE_SURFACE_CELL
+        metre cells with patches closer than ROUTE_SURFACE_MERGE metres joined
+        into one surface. There is no centerline-distance shortcut any more -
+        how far the car is from the centerline says nothing about whether it is
+        on the road, and the road's edges are what decide.
+
+        With no route set there is no route road to be on, so the strict
+        navigraph check applies instead (within ON_ROAD_TOL of any nearby
+        segment's ribbon, see roads.Navigraph.is_on_road). Either way the
+        result is cached per step, so this is a pure in-memory computation.
+        None when the vehicle is unavailable or the read fails, which the
+        reward treats as off-road. Shown in the debug window; it is not an
+        observation channel - the reward uses it as the off-road penalty."""
         try:
-            if self.vehicle is None or self.beamng is None:
+            if self.vehicle is None:
                 return None
-            if self._navigraph is None:
-                self._navigraph = get_navigraph(self.beamng)
-            if fast_track:
-                if centerline_dist is None:
-                    centerline_dist = self.road_centerline_dist()
-                # NaN (no road nearby / no navigraph) compares False and falls
-                # through to the strict check
-                if centerline_dist < ON_ROAD_FAST_TRACK_DIST:
-                    self._set_on_road(True)
-                    return True
-            state = self.vehicle.state
-            pos = np.asarray(state["pos"], float)
-            value = bool(self._navigraph.is_on_road(pos, sel=self._nearby_sel()))
+            key = self._step_key()
+            if key is not None and self._on_road_step == key:
+                return self._on_road_value
+            route = self._route
+            if route is None:
+                value = self._on_any_road_cached()
+            else:
+                pos = np.asarray(self.vehicle.state["pos"], float)
+                value = bool(route.road_surface().contains(pos))
             self._set_on_road(value)
             return value
         except Exception:
             return None
 
+
+    def route_surface_cells(self):
+        """The road surface the route runs on (core.roads.Route.road_surface)
+        rasterized onto the road BEV grid for the current pose, as an
+        (BEV_N, BEV_N) uint8 mask: 1 where the route's road covers a cell, 0
+        where it does not. Pure computation (the surface is built once when the
+        route is planned); None when there is no route or the vehicle state is
+        unavailable. Called by the debug window, so it only runs while a window
+        is open."""
+        try:
+            route = self._route
+            if route is None or self.vehicle is None:
+                return None
+            state = self.vehicle.state
+            pos = np.asarray(state["pos"], float)
+            fwd, left = car_grid_axes(state, angle=self._bev_rotation_angle())
+            return route.road_surface().grid_mask(pos, fwd, left)
+        except Exception:
+            return None
 
     def road_surface_outlines(self):
         """The edge outlines of the road surface that alters the BEV (the
