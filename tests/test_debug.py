@@ -21,6 +21,8 @@ from beamng_tech_env.core.constants import (
 )
 from beamng_tech_env.debug import (
     _CENTERLINE_COLOR,
+    _ROUTE_SURFACE_ALPHA,
+    _ROUTE_SURFACE_COLOR,
     _TRACE_SPECS,
     PANEL_MIN_W,
     TRACE_LEN,
@@ -317,6 +319,28 @@ def test_wrapper_step_and_close():
         env.close()
 
 
+def test_render_frame_paints_the_route_surface():
+    """The road the route runs on is filled translucently on the BEV panel, so
+    the surface the on-road test uses is visible while debugging."""
+    L = make_layout(960)
+    bev = np.full((1, BEV_N, BEV_N), 128, np.uint8)
+    surface = np.zeros((BEV_N, BEV_N), np.uint8)
+    surface[20:40, 20:40] = 1
+    frame = _render_frame(cv2, _payload(bev=bev, road_surface=surface),
+                          make_traces(), L)
+    scale = L.bev_px / BEV_N
+    inside = frame[int(30 * scale), int(30 * scale)].astype(int)
+    outside = frame[int(5 * scale), int(5 * scale)].astype(int)
+    color = np.array(_ROUTE_SURFACE_COLOR, int)
+    blended = (1.0 - _ROUTE_SURFACE_ALPHA) * 128 + _ROUTE_SURFACE_ALPHA * color
+    assert np.abs(inside - blended).max() <= 2
+    np.testing.assert_array_equal(outside, np.full(3, 128))
+    # with no surface the panel is the plain BEV
+    plain = _render_frame(cv2, _payload(bev=bev), make_traces(), L)
+    np.testing.assert_array_equal(plain[int(30 * scale), int(30 * scale)],
+                                  np.full(3, 128))
+
+
 def test_render_frame_road_outlines():
     L = make_layout(960)
     bev = np.full((1, BEV_N, BEV_N), 128, np.uint8)
@@ -447,6 +471,13 @@ def test_payload_from_outlines():
     assert p2["road_outlines"][0][1] is True
     # no outlines -> None
     assert _payload_from(_obs(bev=bev), None, 0.5, bev)["road_outlines"] is None
+    # the road the route runs on rides in the payload as an occupancy mask
+    surface = np.zeros((BEV_N, BEV_N), np.uint8)
+    surface[10:20, 10:20] = 1
+    p3 = _payload_from(_obs(bev=bev), None, 0.5, bev, surface=surface)
+    assert p3["road_surface"].shape == (BEV_N, BEV_N)
+    assert p3["road_surface"].sum() == 100
+    assert _payload_from(_obs(bev=bev), None, 0.5, bev)["road_surface"] is None
 
 
 def test_wrapper_extras_use_rig():
@@ -466,8 +497,13 @@ def test_wrapper_extras_use_rig():
         def route_attack_angle(self):
             return 12.5
 
-        def on_road(self, fast_track=True, centerline_dist=None):
+        def on_road(self):
             return True
+
+        def route_surface_cells(self):
+            mask = np.zeros((BEV_N, BEV_N), np.uint8)
+            mask[10:30, 10:30] = 1
+            return mask
 
         def route_turn_ahead(self, span=None, s=None):
             return 28.6
@@ -480,7 +516,7 @@ def test_wrapper_extras_use_rig():
         # flag come from the rig
         obs = {k: v for k, v in env._obs().items() if k != "bev"}
         bev, outlines, centerline, cl_dist, on_road, waypoints, atk, \
-            turn_ahead = wrapped._extras(obs)
+            turn_ahead, surface = wrapped._extras(obs)
         assert bev is env.rig._last_bev
         assert outlines is not None and len(outlines) == 1
         assert outlines[0][1] is True
@@ -492,9 +528,10 @@ def test_wrapper_extras_use_rig():
         assert waypoints["state"].shape == (2,)
         assert atk == 12.5
         assert turn_ahead == 28.6
+        assert surface is not None and surface.sum() == 400
         # an obs that carries the BEV: the BEV from the obs, the rest from the rig
         bev2, outlines2, centerline2, cl_dist2, on_road2, waypoints2, atk2, \
-            turn_ahead2 = wrapped._extras(env._obs())
+            turn_ahead2, surface2 = wrapped._extras(env._obs())
         assert bev2 is not None
         assert len(outlines2) == len(outlines)
         np.testing.assert_allclose(outlines2[0][0], outlines[0][0])

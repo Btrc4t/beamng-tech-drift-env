@@ -72,6 +72,12 @@ _CENTERLINE_COLOR = (255, 0, 255)
 _WAYPOINT_COLOR = (0, 255, 255)
 _GATE_PASSED_COLOR = (0, 255, 0)
 _GATE_REVERSED_COLOR = (0, 0, 255)
+# the road the route runs on, filled translucently on the BEV and stroked at its
+# edges (steel blue: distinct from the yellow road outlines, magenta centerline,
+# cyan gates and the grayscale BEV), so what the on-road test sees is visible
+_ROUTE_SURFACE_COLOR = (210, 160, 60)
+_ROUTE_SURFACE_EDGE_COLOR = (255, 200, 90)
+_ROUTE_SURFACE_ALPHA = 0.35
 
 
 def make_layout(width=960):
@@ -139,17 +145,19 @@ def _scalar(value):
 
 
 def _draw_bev(cv2, frame, grid, dists, L, x0, outlines=None, centerline=None,
-              waypoints=None):
+              waypoints=None, surface=None):
     """One BEV panel at column offset ``x0``: the grid resized to the panel
-    (uint8 as-is, float scaled 0..1 -> 0..255) with the road surface edge
-    outlines (``outlines``: (outline, active) tuples, outline a (row, col)
-    polyline in grid units from the rig, active = the road surface the car is
-    closest to - drawn bright, the other surfaces dim), the merged road
-    centerline (``centerline``: (row, col) points in grid units), the route
-    waypoints (``waypoints``: a dict with "points" (row, col) gate positions
-    and "state" (0 = not crossed, 1 = passed toward the goal, -1 = passed the
-    other way), drawn as arrows pointing in the car's pointing direction)
-    and the beam rays (``dists`` in metres, one per
+    (uint8 as-is, float scaled 0..1 -> 0..255) with the route's road surface
+    painted translucently over it (``surface``: an (BEV_N, BEV_N) occupancy
+    mask of the road the route runs on, from the rig's route_surface_cells),
+    the road surface edge outlines (``outlines``: (outline, active) tuples,
+    outline a (row, col) polyline in grid units from the rig, active = the road
+    surface the car is closest to - drawn bright, the other surfaces dim), the
+    merged road centerline (``centerline``: (row, col) points in grid units),
+    the route waypoints (``waypoints``: a dict with "points" (row, col) gate
+    positions and "state" (0 = not crossed, 1 = passed toward the goal, -1 =
+    passed the other way), drawn as arrows pointing in the car's pointing
+    direction) and the beam rays (``dists`` in metres, one per
     beam) drawn from the panel center, red (near) to green (far)."""
     if grid.ndim == 3:
         grid = grid[0]
@@ -163,6 +171,22 @@ def _draw_bev(cv2, frame, grid, dists, L, x0, outlines=None, centerline=None,
                                   interpolation=cv2.INTER_NEAREST),
                        cv2.COLOR_GRAY2BGR)
     scale = L.bev_px / BEV_N
+    if surface is not None:
+        # the route's road goes under everything else on the panel: the fill
+        # is translucent so the BEV still reads through it, and the stroke
+        # marks the edge the on-road test stops at
+        mask = cv2.resize(np.asarray(surface, np.uint8),
+                          (L.bev_px, L.bev_px),
+                          interpolation=cv2.INTER_NEAREST)
+        alpha = (mask > 0).astype(np.float32) * _ROUTE_SURFACE_ALPHA
+        color = np.asarray(_ROUTE_SURFACE_COLOR, np.float32)
+        img = ((1.0 - alpha[..., None]) * img
+               + alpha[..., None] * color).astype(np.uint8)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
+                                       cv2.CHAIN_APPROX_SIMPLE)
+        for poly in contours:
+            cv2.polylines(img, [poly], True, _ROUTE_SURFACE_EDGE_COLOR, 1,
+                          cv2.LINE_AA)
     if outlines:
         # grid (row, col) units -> panel pixels (row 0 = top = forward,
         # col 0 = left = the panel's left edge)
@@ -402,7 +426,7 @@ def _render_frame(cv2, p, traces, L):
         dists = (np.asarray(beams, float) * LIDAR_MAX_DIST if beams is not None
                  else bev_to_beams(p["bev"]) * LIDAR_MAX_DIST)
         _draw_bev(cv2, frame, p["bev"], dists, L, 0, p.get("road_outlines"),
-                  p.get("centerline"), p.get("waypoints"))
+                  p.get("centerline"), p.get("waypoints"), p.get("road_surface"))
         _label(cv2, frame, "LiDAR BEV", 0, L)
     _draw_panel(cv2, frame, p, traces, L)
     return frame
@@ -411,7 +435,7 @@ def _render_frame(cv2, p, traces, L):
 def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
                   centerline_dist=None, on_road=None, waypoints=None,
                   attack_angle=None, turn_ahead=None, beams=None, pedals=None,
-                  ideal_speed=None):
+                  ideal_speed=None, surface=None):
     """The frame payload dict for one update (the display thread renders it).
     ``outlines``: the road surface edge outlines in BEV grid (row, col) units,
     as (outline, active) tuples (active = the road surface the car is closest
@@ -419,7 +443,9 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
     rig / navigraph). ``centerline``: the merged road centerline in BEV grid
     (row, col) units (None when there is no road); ``centerline_dist``: the
     distance from the car to it, in metres. ``on_road``: whether the car is on
-    the road (a bool, see rig.on_road; None when unknown). ``waypoints``: the
+    the road the route runs on (a bool, see rig.on_road; None when unknown).
+    ``surface``: the (BEV_N, BEV_N) occupancy mask of the road the route runs on
+    (see rig.route_surface_cells), painted translucently on the BEV panel. ``waypoints``: the
     route waypoints (gates) in BEV grid (row, col) units, as a dict with
     "points" / "state" (see route_waypoints; None when there is no
     route). ``attack_angle``: the attack angle on the route centerline in
@@ -448,6 +474,8 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
                             if centerline_dist is not None
                             and np.isfinite(centerline_dist) else None),
         "on_road": (bool(on_road) if on_road is not None else None),
+        "road_surface": (np.asarray(surface, np.uint8)
+                         if surface is not None else None),
         "waypoints": (
             {"points": np.asarray(waypoints["points"], float),
              "state": np.asarray(waypoints["state"], np.int8)}
@@ -499,7 +527,7 @@ class DebugWindow:
     def update(self, obs, action=None, reward=0.0, bev=None, outlines=None,
                centerline=None, centerline_dist=None, on_road=None,
                waypoints=None, attack_angle=None, turn_ahead=None,
-               beams=None, pedals=None, ideal_speed=None):
+               beams=None, pedals=None, ideal_speed=None, surface=None):
         """Queue one frame for the display thread (non-blocking, drop-oldest).
 
         obs: the env's Dict observation (missing channels show as 0).
@@ -515,8 +543,10 @@ class DebugWindow:
         centerline: the merged road centerline in BEV grid (row, col) units
         (drawn on the BEV panel); centerline_dist: the distance from the car
         to it, in metres (shown in the telemetry panel).
-        on_road: whether the car is on the road (a bool, see rig.on_road;
-        shown in the telemetry panel; None when unknown).
+        on_road: whether the car is on the road the route runs on (a bool, see
+        rig.on_road; shown in the telemetry panel; None when unknown).
+        surface: the (BEV_N, BEV_N) occupancy mask of the road the route runs on
+        (see rig.route_surface_cells), painted translucently on the BEV panel.
         waypoints: the route waypoints (gates) in BEV grid (row, col) units,
         as a dict with "points" / "state" (see route_waypoints; drawn as
         arrows pointing in the car's pointing direction on the BEV panel,
@@ -544,7 +574,7 @@ class DebugWindow:
                        _payload_from(obs, action, reward, bev, outlines,
                                      centerline, centerline_dist, on_road,
                                      waypoints, attack_angle, turn_ahead,
-                                     beams, pedals, ideal_speed))
+                                     beams, pedals, ideal_speed, surface))
 
     def close(self):
         """Stop the display thread and destroy the window (idempotent)."""
@@ -618,18 +648,19 @@ class DebugWindowWrapper(gym.Wrapper):
 
     def _extras(self, obs):
         """The BEV, road surface outlines, merged road centerline, route
-        waypoints, attack angle, on-road flag and the turn of the stretch of
-        route ahead of the car for the window: from the observation when it
-        carries the BEV, else from the raw env's rig (the obs went through
-        BeamsWrapper; the rig keeps the last BEV it rendered and derives the
-        outlines/centerline/waypoints/attack angle/on-road flag/turn from its
-        cached navigraph, route and vehicle state). All extras are None when
-        the env has no rig (e.g. a replay-free dummy env)."""
+        waypoints, attack angle, on-road flag, the road surface the route runs
+        on and the turn of the stretch of route ahead of the car for the window:
+        from the observation when it carries the BEV, else from the raw env's rig
+        (the obs went through BeamsWrapper; the rig keeps the last BEV it
+        rendered and derives the outlines/centerline/waypoints/attack angle/on-road
+        flag/turn from its cached navigraph, route and vehicle state). All extras
+        are None when the env has no rig (e.g. a replay-free dummy env)."""
         bev = obs.get("bev")
         outlines = None
         centerline = None
         centerline_dist = None
         on_road = None
+        surface = None
         waypoints = None
         attack_angle = None
         turn_ahead = None
@@ -652,15 +683,16 @@ class DebugWindowWrapper(gym.Wrapper):
                 attack_angle = fn()
             fn = getattr(rig, "on_road", None)
             if fn is not None:
-                # reuse the centerline distance just computed above (the
-                # fast-track needs it; NaN/None falls back to computing it)
-                on_road = fn(centerline_dist=centerline_dist)
+                on_road = fn()
+            fn = getattr(rig, "route_surface_cells", None)
+            if fn is not None:
+                surface = fn()
             fn = getattr(rig, "route_turn_ahead", None)
             if fn is not None:
                 # the raw degrees: the panel shows them unsigned-normalized
                 turn_ahead = fn()
         return (bev, outlines, centerline, centerline_dist, on_road,
-                waypoints, attack_angle, turn_ahead)
+                waypoints, attack_angle, turn_ahead, surface)
 
     def reset(self, seed=None, options=None):
         # bring the window back if it was closed (e.g. Esc) - a hosted env is
@@ -668,18 +700,18 @@ class DebugWindowWrapper(gym.Wrapper):
         self.window.reopen()
         obs, info = super().reset(seed=seed, options=options)
         bev, outlines, centerline, centerline_dist, on_road, waypoints, \
-            attack_angle, turn_ahead = self._extras(obs)
+            attack_angle, turn_ahead, surface = self._extras(obs)
         self.window.update(obs, bev=bev, outlines=outlines,
                            centerline=centerline, centerline_dist=centerline_dist,
                            on_road=on_road, waypoints=waypoints,
                            attack_angle=attack_angle, turn_ahead=turn_ahead,
-                           beams=self._beams(obs))
+                           beams=self._beams(obs), surface=surface)
         return obs, info
 
     def step(self, action):
         obs, reward, terminated, truncated, info = super().step(action)
         bev, outlines, centerline, centerline_dist, on_road, waypoints, \
-            attack_angle, turn_ahead = self._extras(obs)
+            attack_angle, turn_ahead, surface = self._extras(obs)
         # in human and AI mode the env sends no control at all: the action
         # handed to step() is a placeholder, and what the car actually received
         # is read back off the electrics sensor, so the pedal bars show that
@@ -693,7 +725,8 @@ class DebugWindowWrapper(gym.Wrapper):
                            beams=self._beams(obs),
                            pedals=info.get("applied_pedals"),
                            ideal_speed=(info.get("reward_components") or {}).get(
-                               "ideal_speed_kph"))
+                               "ideal_speed_kph"),
+                           surface=surface)
         return obs, reward, terminated, truncated, info
 
     def close(self):
