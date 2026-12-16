@@ -80,6 +80,9 @@ from beamng_tech_env.core.constants import (
     ROUTE_PROGRESS_TRACK_WINDOW,
     ROUTE_PROGRESS_TRAVEL_MIN_SPEED,
     ROUTE_STITCH_MAX,
+    ROUTE_SURFACE_CELL,
+    ROUTE_SURFACE_DEFAULT_HALF_WIDTH,
+    ROUTE_SURFACE_MERGE,
     TURN_AHEAD_M,
     WAYPOINT_DEBUG_MAX_DIST,
     WAYPOINT_MERGE_DIST,
@@ -1105,6 +1108,65 @@ class Navigraph:
         hw = ha + t * (hb - ha)                                       # (M,)
         return bool((d - hw).min() <= tol)
 
+    def _seg_grid(self, cell=20.0):
+        """{cell row, cell col: [segment indices]} - every segment filed into
+        each ``cell`` metre cell its bounding box touches, built once and
+        cached.
+
+        The half-width lookups along a route only need the handful of segments
+        around a point, and this is how they find them without scanning the
+        whole network for every metre of every route."""
+        grid = getattr(self, "_seg_grid_cache", None)
+        if grid is None:
+            grid = {}
+            for i in range(self.a.shape[0]):
+                ax, ay = self.a[i][0], self.a[i][1]
+                bx, by = self.b[i][0], self.b[i][1]
+                for row in range(int(math.floor(min(ay, by) / cell)),
+                                 int(math.floor(max(ay, by) / cell)) + 1):
+                    for col in range(int(math.floor(min(ax, bx) / cell)),
+                                     int(math.floor(max(ax, bx) / cell)) + 1):
+                        grid.setdefault((row, col), []).append(i)
+            self._seg_grid_cache = grid
+        return grid
+
+    def road_half_width_at(self, pos, cell=20.0, rings=2):
+        """The half-width (m) of the road at a world position: the local
+        half-width (interpolated between its endpoints) of the nearest
+        segment, measured as the smallest gap between the position and a
+        segment's ribbon. NaN when nothing is within ``rings`` cells of it.
+
+        Only the segments in the ``rings`` cell ring around the position are
+        tested (see :meth:`_seg_grid`), so this is cheap enough to run for
+        every metre of a route when the route is planned."""
+        pos = np.asarray(pos, float)
+        grid = self._seg_grid(cell)
+        row = int(math.floor(pos[1] / cell))
+        col = int(math.floor(pos[0] / cell))
+        found = []
+        for ring in range(rings + 1):
+            for dr in range(-ring, ring + 1):
+                for dc in range(-ring, ring + 1):
+                    if ring and abs(dr) != ring and abs(dc) != ring:
+                        continue   # already looked at in an inner ring
+                    found.extend(grid.get((row + dr, col + dc), ()))
+            if found:
+                break
+        if not found:
+            return float("nan")
+        idx = np.asarray(found, np.int64)
+        a, b, ha, hb = self._arrays()
+        a, b, ha, hb = a[idx], b[idx], ha[idx], hb[idx]
+        ab = b - a
+        l2 = np.maximum((ab * ab).sum(axis=1), 1e-12)
+        t = np.clip(((pos[None, :2] - a[:, :2]) * ab[:, :2]).sum(axis=1)
+                    / l2, 0.0, 1.0)
+        closest = a[:, :2] + t[:, None] * ab[:, :2]
+        gap = np.hypot(pos[0] - closest[:, 0], pos[1] - closest[:, 1]) - \
+            (ha + t * (hb - ha))
+        i = int(np.argmin(gap))
+        return float(ha[i] + t[i] * (hb[i] - ha[i]))
+
     def road_normal_at(self, pos, tol=ON_ROAD_TOL, sel=None):
         """The road surface normal at ``pos`` (the nearest on-road segment's
         normal, the same segment :meth:`is_on_road` tests), or None when the
@@ -1559,6 +1621,165 @@ def polyline_distances(pts, points, chunk=1024):
     return out
 
 
+class RoadSurface:
+    """The road a route runs on, rasterized into square cells.
+
+    The route's centerline is widened sideways to the half-width of the road
+    every centerline metre sits on (the navigraph's lane edges), giving a
+    ribbon that follows the road. That ribbon is cut into ``cell`` metre cells,
+    each grown by ``merge / 2`` first, so two patches closer than ``merge``
+    metres become one surface: the gap between the lanes a street is made of,
+    or between two stretches of the same road, fills in, while anything wider
+    stays separate ground. Cells are kept as merged column runs per row, so a
+    point test is a row lookup plus a bisect and the whole surface costs a
+    fraction of the grid its bounding box would.
+
+    Built once when the route is created (see :meth:`Route.road_surface`); the
+    only per-step work is :meth:`contains`.
+    """
+
+    def __init__(self, centerline, half_widths, cell=ROUTE_SURFACE_CELL,
+                 merge=ROUTE_SURFACE_MERGE):
+        pts = np.asarray(centerline, float)
+        half = np.asarray(half_widths, float)
+        if pts.shape[0] < 2:
+            raise ValueError(
+                "a road surface needs at least two centerline points")
+        if half.shape[0] != pts.shape[0]:
+            raise ValueError(
+                "a road surface needs one half-width per centerline point")
+        self.cell = float(cell)
+        self.merge = float(merge)
+        # a missing or zero width is not a road: fall back to a street-wide
+        # default instead of a surface the car can never be on
+        half = np.where(np.isfinite(half) & (half > 0.0), half,
+                        ROUTE_SURFACE_DEFAULT_HALF_WIDTH)
+        self.x0 = float(pts[:, 0].min()) - self.cell
+        self.y0 = float(pts[:, 1].min()) - self.cell
+        runs = self._merge_runs(self._fill(pts[:, :2], half, self.x0, self.y0,
+                                          self.cell))
+        radius = max(0, int(round(self.merge / 2.0 / self.cell)))
+        if radius:
+            runs = self._merge_runs(self._dilate(runs, radius))
+        self.rows = {row: (np.array([c0 for c0, _ in items], np.int64),
+                           np.array([c1 for _, c1 in items], np.int64))
+                     for row, items in runs.items()}
+        self.num_cells = sum(int((ends - starts).sum())
+                             for starts, ends in self.rows.values())
+
+    @staticmethod
+    def _fill(pts, half, x0, y0, cell):
+        """Scanline-fill the ribbon through ``pts`` (an (N, 2) centerline) at
+        the sideways distance ``half`` from it, as {row: [(col0, col1), ...]}
+        cell runs of the grid whose origin is ``x0``/``y0`.
+
+        Each metre of the centerline is a trapezoid between its left and right
+        edge points; every row the trapezoid covers is spanned by the x where
+        the row's centre line crosses its sides."""
+        runs = {}
+        seg = np.diff(pts, axis=0)
+        # the unit left normal of every segment (rotate its direction 90
+        # degrees): unit, so the half-widths are metres of road and not a
+        # multiple of the segment length
+        seglen = np.maximum(np.linalg.norm(seg, axis=1), 1e-9)
+        normal = np.stack([-seg[:, 1], seg[:, 0]], axis=1) / seglen[:, None]
+        for i, nrm in enumerate(normal):
+            p0, p1 = pts[i], pts[i + 1]
+            w0, w1 = half[i], half[i + 1]
+            quad = ((p0[0] + nrm[0] * w0, p0[1] + nrm[1] * w0),
+                    (p1[0] + nrm[0] * w1, p1[1] + nrm[1] * w1),
+                    (p1[0] - nrm[0] * w1, p1[1] - nrm[1] * w1),
+                    (p0[0] - nrm[0] * w0, p0[1] - nrm[1] * w0))
+            row0 = int((min(q[1] for q in quad) - y0) // cell)
+            row1 = int((max(q[1] for q in quad) - y0) // cell)
+            if row1 < row0:
+                continue
+            ys = y0 + (np.arange(row0, row1 + 1) + 0.5) * cell
+            xs = np.full((ys.shape[0], 4), np.nan)
+            for k in range(4):
+                ax, ay = quad[k]
+                bx, by = quad[(k + 1) % 4]
+                dy = by - ay
+                if abs(dy) < 1e-12:
+                    continue          # the row never crosses a horizontal side
+                if dy > 0:
+                    inside = (ay <= ys) & (ys < by)
+                else:
+                    inside = (by <= ys) & (ys < ay)
+                xs[:, k] = np.where(inside, ax + (ys - ay) / dy * (bx - ax),
+                                    np.nan)
+            crossed = np.isfinite(xs)
+            lo = np.where(crossed, xs, np.inf).min(axis=1)
+            hi = np.where(crossed, xs, -np.inf).max(axis=1)
+            for row, left, right in zip(range(row0, row1 + 1), lo, hi):
+                if not np.isfinite(left):
+                    continue
+                col0 = int((left - x0) // cell)
+                col1 = int((right - x0) // cell) + 1
+                if col1 > col0:
+                    runs.setdefault(row, []).append((col0, col1))
+        return runs
+
+    @staticmethod
+    def _merge_runs(runs):
+        """Touching or overlapping runs of the same row joined into one."""
+        out = {}
+        for row, items in runs.items():
+            items.sort()
+            merged = [list(items[0])]
+            for col0, col1 in items[1:]:
+                if col0 <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], col1)
+                else:
+                    merged.append([col0, col1])
+            out[row] = [tuple(m) for m in merged]
+        return out
+
+    @staticmethod
+    def _dilate(runs, radius):
+        """Every run grown by ``radius`` cells in each direction, so a gap of
+        up to 2 * radius cells between two patches is filled in."""
+        out = {}
+        for row, items in runs.items():
+            for dr in range(-radius, radius + 1):
+                target = out.setdefault(row + dr, [])
+                for col0, col1 in items:
+                    target.append((col0 - radius, col1 + radius))
+        return out
+
+    def contains(self, pos):
+        """True when the world position ``pos`` (x, y[, z]) sits on the surface."""
+        row = self.rows.get(int((float(pos[1]) - self.y0) // self.cell))
+        if row is None:
+            return False
+        col = int((float(pos[0]) - self.x0) // self.cell)
+        i = int(np.searchsorted(row[0], col, side="right")) - 1
+        return bool(i >= 0 and col < row[1][i])
+
+    def grid_mask(self, pos, fwd=None, left=None, n=BEV_N,
+                  range_m=LIDAR_MAX_DIST):
+        """The surface as an (n, n) uint8 mask on the road BEV grid (row 0 =
+        forward, col 0 = the car's left, ``pos`` at the center) for the debug
+        window to paint: 1 where the route's road covers a cell, 0 elsewhere."""
+        fwd = _WORLD_FWD if fwd is None else np.asarray(fwd, float)
+        left = _WORLD_LEFT if left is None else np.asarray(left, float)
+        fwd = fwd / np.linalg.norm(fwd)
+        left = left / np.linalg.norm(left)
+        pos = np.asarray(pos, float)
+        cell = 2.0 * range_m / n
+        fwd_d = range_m - (np.arange(n) + 0.5) * cell
+        left_d = range_m - (np.arange(n) + 0.5) * cell
+        mask = np.zeros((n, n), np.uint8)
+        for row, fd in enumerate(fwd_d):
+            x = pos[0] + fd * fwd[0]
+            y = pos[1] + fd * fwd[1]
+            for col, ld in enumerate(left_d):
+                if self.contains((x + ld * left[0], y + ld * left[1])):
+                    mask[row, col] = 1
+        return mask
+
+
+
 class Route:
     """A route the game planned (see :func:`plan_route_game`): the polyline it
     ran through, its dense 3D centerline (that polyline resampled every metre,
@@ -1587,16 +1808,20 @@ class Route:
         return self
 
     @classmethod
-    def from_geometry(cls, nav, centerline, waypoints=None, gate_s=None):
+    def from_geometry(cls, nav, centerline, waypoints=None, gate_s=None,
+                      half_widths=None):
         """Rebuild a route from recorded geometry: its dense world-coordinate
         centerline (the metre-spaced polyline, in order) and, when they were
         recorded too, its exact gates (``waypoints`` with their arc lengths
-        ``gate_s``). Used to restore the route an episode was driven on (see
-        data.collector / data.regenerate) so every route query - progress,
-        centerline, gates, attack angle, turn windows - works offline, without
-        the game. The recorded centerline is already dense, so it doubles as
-        the node polyline; without recorded gates they are regenerated every
-        10 m along it."""
+        ``gate_s``) and the half-width of the road at every centerline metre
+        (``half_widths``). Used to restore the route an episode was driven on
+        (see data.collector / data.regenerate) so every route query - progress,
+        centerline, gates, attack angle, turn windows, the road surface the car
+        is held to - works offline, without the game. The recorded centerline is
+        already dense, so it doubles as the node polyline; without recorded gates
+        they are regenerated every 10 m along it. Without recorded widths the
+        navigraph is asked for them, and with neither the surface uses a
+        street-wide default."""
         pts = np.asarray(centerline, float)
         if pts.shape[0] < 2:
             raise ValueError("a route needs at least two centerline points")
@@ -1611,6 +1836,7 @@ class Route:
         self._cum = np.concatenate(([0.0], np.cumsum(seg)))
         self.length = float(self._cum[-1])
         self._centerline = pts
+        self._half_width = self._road_half_widths(half_widths)
         if waypoints is not None and gate_s is not None:
             wps = np.asarray(waypoints, float)
             s = np.asarray(gate_s, float)
@@ -1652,6 +1878,7 @@ class Route:
         self._cum = np.concatenate(([0.0], np.cumsum(seg)))
         self.length = float(self._cum[-1])
         self._centerline, _ = self._resample(1.0)
+        self._half_width = self._road_half_widths()
         self._waypoints, self._gate_s = self._resample(10.0,
                                                        self._cum.tolist())
         self._waypoints, self._gate_s = self._merge_close(self._waypoints,
@@ -1671,6 +1898,54 @@ class Route:
         self._progress_route_val = float("nan")
         self._progress_route_near = None
         self._progress_route_travel = None
+
+    def _road_half_widths(self, recorded=None):
+        """The half-width (m) of the road at every dense centerline point.
+
+        ``recorded`` (the widths stored with a recorded route) wins when it has
+        one per point; otherwise the navigraph the route was planned on is asked
+        (see :meth:`Navigraph.road_half_width_at`); with neither, every metre
+        gets ROUTE_SURFACE_DEFAULT_HALF_WIDTH. What comes back is one value per
+        centerline point, always finite and positive, and is what
+        :meth:`road_surface` widens the centerline by."""
+        n = self._centerline.shape[0]
+        if recorded is not None:
+            widths = np.asarray(recorded, float)
+            if widths.shape[0] == n:
+                return widths
+        nav = getattr(self, "_nav", None)
+        # a route can be built with something that is not a Navigraph (a bare
+        # road-network dict, or nothing at all): then there are no widths to
+        # read and the default stands
+        if not hasattr(nav, "road_half_width_at"):
+            return np.full(n, ROUTE_SURFACE_DEFAULT_HALF_WIDTH)
+        out = np.array([nav.road_half_width_at(p) for p in self._centerline],
+                       float)
+        known = np.isfinite(out)
+        if not known.any():
+            return np.full(n, ROUTE_SURFACE_DEFAULT_HALF_WIDTH)
+        out[~known] = float(out[known].mean())
+        return out
+
+    def road_surface(self):
+        """The road the route runs on, as a :class:`RoadSurface`: the dense
+        centerline widened sideways to the road's half-width at every metre,
+        rasterized into cells, with patches closer than ROUTE_SURFACE_MERGE
+        metres joined into one surface.
+
+        Built the first time it is asked for and cached - the route is fixed for
+        the episode, so the rasterization happens once and the per-step on-road
+        test is a table lookup (see VehicleRig.on_road)."""
+        surface = getattr(self, "_road_surface", None)
+        if surface is None:
+            surface = RoadSurface(self._centerline, self._half_width)
+            self._road_surface = surface
+        return surface
+
+    def on_road(self, pos):
+        """True when the world position ``pos`` sits on the road the route runs
+        on (its edges, not its centerline)."""
+        return self.road_surface().contains(pos)
 
     def _resample(self, spacing, extra=()):
         """Points on the route polyline at arc-lengths 0, spacing,
@@ -2164,6 +2439,14 @@ class Route:
         offline video replays the live gate-state logic (update_gates) from
         the recorded per-step progress using this."""
         return self._gate_s
+
+    @property
+    def road_half_widths(self):
+        """The half-width (metres) of the road at every dense centerline point,
+        as an (N,) float array - one value per point of ``centerline``, the
+        widths :meth:`road_surface` widens the route by. Recorded with the
+        episode (see data.collector) so a replay rebuilds the same road."""
+        return self._half_width
 
     def next_waypoint(self, pos):
         """The waypoint nearest world position ``pos`` and the distance

@@ -510,16 +510,18 @@ ROAD_SURFACE_TOL = 0.10  # (m)
 # straddling the road edge (the state pos is the car's center, ~half a car
 # width from the wheels).
 ON_ROAD_TOL = 1.0  # (m)
-# on-road fast-track: within this lateral distance of the road centerline the
-# car is on the road (a real road's half-width plus shoulders fits inside it),
-# so the determination defaults to True without the strict edge check (see
-# VehicleRig.on_road, fast_track).
-ON_ROAD_FAST_TRACK_DIST = 7.0  # (m)
-# road-surface merge: each ribbon's half-width is grown by this margin before
-# it is rasterized, so two ribbons less than 2*margin apart join into one
-# surface (the lane dividers fill in) and wider gaps stay open. A dilation,
-# not a closing: the outer edge grows by the margin too.
-ROAD_MERGE_MARGIN = 0.3  # (m); merges surfaces within 0.6 m of each other
+# the road the route runs on, rasterized for the on-road determination (see
+# core.roads.Route.road_surface and VehicleRig.on_road): the route's centerline
+# is widened sideways to the road edges and cut into cells this wide, so
+# on-road means "inside that surface" rather than "near the centerline".
+ROUTE_SURFACE_CELL = 0.25  # (m)
+# surface patches this far apart count as one road: the gap between the lanes a
+# street is made of, or between two stretches of the same street, fills in, and
+# anything wider stays a separate surface (each patch is grown by half of it).
+ROUTE_SURFACE_MERGE = 0.5  # (m)
+# half-width used when a route carries no road widths at all (a recording made
+# before they were stored, and no navigraph to read them from)
+ROUTE_SURFACE_DEFAULT_HALF_WIDTH = 3.0  # (m)
 
 DRIFT_CARS_6SPEED = [
     {"model": "bx", "part_config": "pro_drift_M"},
