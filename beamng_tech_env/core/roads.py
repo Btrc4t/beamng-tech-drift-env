@@ -1732,7 +1732,9 @@ class RoadSurface:
             return None
         col = int((float(x) - self.x0) // self.cell)
         i = int(np.searchsorted(entry[0], col, side="right")) - 1
-        if i < 0 or col >= entry[1]:
+        # the row can hold several runs (a route that doubles back across the
+        # same grid row), so the bound is the end of the run the column falls in
+        if i < 0 or col >= entry[1][i]:
             return None
         return key, i, entry[2][i] + col - entry[0][i], col
 

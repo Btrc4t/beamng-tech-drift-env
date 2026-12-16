@@ -809,6 +809,22 @@ def test_road_surface_merges_patches_half_a_metre_apart():
     assert separate.num_cells > joined.num_cells
 
 
+def test_road_surface_row_with_several_runs():
+    """A road that crosses the same grid row twice (a loop) keeps that row as
+    two runs, and a point is inside only the run its column falls in: bounding
+    the column against the row's runs as a whole rather than the one found reads
+    every point past the first run as off the road."""
+    t = np.linspace(0.0, 2.0 * np.pi, 400)
+    pts = np.column_stack([10.0 * np.cos(t), 10.0 * np.sin(t), np.zeros(400)])
+    surface = RoadSurface(pts, np.full(len(pts), 1.0))
+    assert surface.contains((10.0, 0.0, 0.0)) is True
+    assert surface.contains((-10.0, 0.0, 0.0)) is True
+    # the middle of the ring is not road, and neither is the ground outside it
+    assert surface.contains((0.0, 0.0, 0.0)) is False
+    assert surface.contains((20.0, 0.0, 0.0)) is False
+    assert surface.contains((0.0, 10.0, 0.0)) is True
+
+
 def test_road_surface_corridor_shades_from_line_to_edge():
     """RoadSurface.corridor_grid: the start of the corridor band on the
     centerline, its end at the edge of the road, 0 where the route's road is not,

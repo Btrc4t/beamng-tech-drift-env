@@ -14,7 +14,9 @@ observations from the env:
 - **route channels** (RouteObsWrapper): the attack angle on the route
   centerline, the turn of the stretch of route just ahead of the car, and how
   far its airspeed is from the speed the route asks for at this pose - the
-  debug window's ATTACK / TURN / TARGET, normalized into [-1, 1].
+  debug window's ATTACK / TURN / TARGET - together with that target speed
+  itself, the car's distance from the centerline and whether it is on the road
+  the route runs on, all normalized (see ROUTE_OBS_KEYS).
 - **the forward half of the BEV** (HalfBEVWrapper): the rows behind the car's
   own row dropped, so the image the policy reads is the ground it is heading
   into. The env still builds the whole BEV: only the observation shrinks.
@@ -29,7 +31,7 @@ obstacle.
 
 Usage:
     from beamng_tech_env.wrappers import BeamsWrapper, HalfBEVWrapper, RouteObsWrapper
-    env = RouteObsWrapper(env)     # obs: + "attack" / "turn" / "speed"
+    env = RouteObsWrapper(env)     # obs: + the route channels (ROUTE_OBS_KEYS)
     env = BeamsWrapper(env)        # obs: "bev" swapped for "beams"
     env = HalfBEVWrapper(env)      # obs: "bev" cut to its forward half
     beams = bev_to_beams(obs["bev"])  # dataset side, (T,1,64,64) -> (T,20)
@@ -40,6 +42,8 @@ import numpy as np
 from beamng_tech_env.core.constants import (
     BEAM_ANGLES,
     BEV_N,
+    CENTERLINE_CORRIDOR,
+    IDEAL_SPEED_MAX_KPH,
     LIDAR_MAX_DIST,
     N_BEAMS,
     ROUTE_ANGLE_MAX,
@@ -219,22 +223,37 @@ class HalfBEVWrapper(gym.Wrapper):
 
 
 # -- route channels ----------------------------------------------------------
-# the route channels the debug window shows as ATTACK / TURN / TARGET: the
-# attack angle on the route centerline, the turn of the stretch of centerline
-# just ahead of the car, and how far its airspeed is from the speed the route
-# asks for at this pose
-ROUTE_OBS_KEYS = ("attack", "turn", "speed")
+# the route channels the debug window shows as ATTACK / TURN / TARGET / ONROAD:
+# the attack angle on the route centerline, the turn of the stretch of centerline
+# just ahead of the car, how far its airspeed is from the speed the route asks
+# for at this pose, that speed itself, its distance from the centerline, and
+# whether it is on the road the route runs on at all
+#   key             range     what it reads
+#   attack          [-1, 1]   attack angle / ROUTE_ANGLE_MAX
+#   turn            [-1, 1]   turn of the stretch ahead / ROUTE_ANGLE_MAX
+#   speed           [-1, 1]   airspeed - target, over target * SPEED_TOLERANCE
+#   target_speed    [0, 1]    the speed the route asks for / IDEAL_SPEED_MAX_KPH
+#   centerline_dist [0, 1]    metres off the centerline / CENTERLINE_CORRIDOR
+#   on_road         [0, 1]    1 on the route's road, 0 off it or unknown
+ROUTE_OBS_KEYS = ("attack", "turn", "speed", "target_speed",
+                  "centerline_dist", "on_road")
+# the range each channel is read in, so the space says what a value means
+ROUTE_OBS_LIMITS = {
+    "attack": (-1.0, 1.0),
+    "turn": (-1.0, 1.0),
+    "speed": (-1.0, 1.0),
+    "target_speed": (0.0, 1.0),
+    "centerline_dist": (0.0, 1.0),
+    "on_road": (0.0, 1.0),
+}
 
 
 def route_obs_space(obs_space: gym.spaces.Dict) -> gym.spaces.Dict:
-    """A Dict observation space with the route channels added, all of them
-    scalars in [-1, 1]: "attack" (the attack angle, / ROUTE_ANGLE_MAX), "turn"
-    (the signed turn of the next TURN_AHEAD_M metres of route, /
-    ROUTE_ANGLE_MAX) and "speed" (how far the airspeed is from the speed the
-    route asks for here, / that speed * SPEED_TOLERANCE)."""
+    """A Dict observation space with the route channels added, each a scalar in
+    the range its channel is read in (see ROUTE_OBS_KEYS and ROUTE_OBS_LIMITS)."""
     space = {k: v for k, v in obs_space.spaces.items()}
-    for key in ROUTE_OBS_KEYS:
-        space[key] = gym.spaces.Box(-1.0, 1.0, (1,), np.float32)
+    for key, (low, high) in ROUTE_OBS_LIMITS.items():
+        space[key] = gym.spaces.Box(low, high, (1,), np.float32)
     return gym.spaces.Dict(space)
 
 
@@ -264,27 +283,62 @@ def _speed_channel(airspeed, ideal_kph) -> np.ndarray:
                              -1.0, 1.0)], np.float32)
 
 
+def _target_channel(ideal_kph) -> np.ndarray:
+    """The speed the route asks for at a pose (``ideal_kph``, see
+    core.roads.Route.ideal_speed), scaled by IDEAL_SPEED_MAX_KPH so a straight
+    reads 1 and a bend its share of it; a pose with no route to follow, or a
+    route too short to read a speed off, reads 0."""
+    if ideal_kph is None or not np.isfinite(float(ideal_kph)):
+        return np.zeros(1, np.float32)
+    return np.array([np.clip(float(ideal_kph) / IDEAL_SPEED_MAX_KPH,
+                             0.0, 1.0)], np.float32)
+
+
+def _centerline_channel(dist) -> np.ndarray:
+    """How far a pose sits from the route centerline (metres), scaled by
+    CENTERLINE_CORRIDOR - the span across which the route reward fades - so 0
+    is on the line and 1 is at or outside the corridor the agent is held to.
+    A pose with no route to measure against reads 0."""
+    if dist is None or not np.isfinite(float(dist)):
+        return np.zeros(1, np.float32)
+    return np.array([np.clip(float(dist) / CENTERLINE_CORRIDOR,
+                             0.0, 1.0)], np.float32)
+
+
+def _on_road_channel(on_road) -> np.ndarray:
+    """Whether the car sits on the road the route runs on (core.roads.Route
+    .road_surface): 1 on it, 0 off it. The determination is unknown when the
+    route is missing and the road network cannot be read, which reads 0 like
+    an off-road pose: the reward treats an unknown the same way (see
+    compute_reward's offroad penalty)."""
+    return np.array([1.0 if on_road else 0.0], np.float32)
+
+
 def route_channels(route, pos, fwd, s=None, airspeed=None,
-                   ideal_speed=None) -> dict:
-    """The route channels (attack/turn/speed, normalized into [-1, 1]) for a
-    pose, built from a core.roads.Route and the pose alone - no rig, no game.
-    ``pos`` is the world position and ``fwd`` the heading vector; ``s`` is the
-    pose's progress along the route as computed for this step, which says which
-    stretch of the route the attack angle and the turn are read from (without
-    it, the nearest point decides).
+                   ideal_speed=None, centerline_dist=None,
+                   on_road=None) -> dict:
+    """The route channels for a pose, built from a core.roads.Route and the
+    pose alone - no rig, no game. ``pos`` is the world position and ``fwd`` the
+    heading vector; ``s`` is the pose's progress along the route as computed for
+    this step, which says which stretch of the route the attack angle and the
+    turn are read from (without it, the nearest point decides).
 
     "attack" is the attack angle on the route centerline / ROUTE_ANGLE_MAX,
     "turn" the signed turn of the next TURN_AHEAD_M metres of centerline /
     ROUTE_ANGLE_MAX (positive = a left turn; the tightest radius fitted in that
     stretch held over the whole span, so it reads the road just in front of the
-    car rather than the route over the next few gates), and "speed" how far the
+    car rather than the route over the next few gates), "speed" how far the
     car's ``airspeed`` (kph) is from the speed the route asks for there (see
-    :func:`_speed_channel`); ``ideal_speed`` is that speed when the caller has
-    already computed it for this step, otherwise it is read off the route. NaN
-    (no route, or a route with no usable geometry) reads as 0, so a pose off
-    the route observes the neutral values. The live env and the offline
-    regeneration (data.regenerate) both build the channels here, so a
-    regenerated episode's route view matches what the model saw online.
+    :func:`_speed_channel`), "target_speed" that speed itself,
+    "centerline_dist" how far the pose is from the centerline, and "on_road"
+    whether the pose is on the road the route runs on. ``ideal_speed``,
+    ``centerline_dist`` and ``on_road`` are the step's values when the caller
+    has already worked them out (the env and the reward compute all three),
+    otherwise they are read off the route. NaN (no route, or a route with no
+    usable geometry) reads as 0, so a pose off the route observes the neutral
+    values. The live env and the offline regeneration (data.regenerate) both
+    build the channels here, so a regenerated episode's route view matches what
+    the model saw online.
     """
     if route is None:
         return neutral_route_obs()
@@ -292,39 +346,58 @@ def route_channels(route, pos, fwd, s=None, airspeed=None,
     turn = route.turn_ahead(pos, s=s)
     ideal = (float(ideal_speed) if ideal_speed is not None
              else route.ideal_speed(pos, airspeed, s))
+    dist = (float(centerline_dist) if centerline_dist is not None
+            else route.centerline_distance(pos))
+    if on_road is None:
+        try:
+            on_road = bool(route.road_surface().contains(pos))
+        except Exception:
+            on_road = None
     obs = {
         "attack": np.array([0.0 if not np.isfinite(angle)
                             else angle / ROUTE_ANGLE_MAX], np.float32),
         "turn": np.array([0.0 if not np.isfinite(turn)
                           else turn / ROUTE_ANGLE_MAX], np.float32),
         "speed": _speed_channel(airspeed, ideal),
+        "target_speed": _target_channel(ideal),
+        "centerline_dist": _centerline_channel(dist),
+        "on_road": _on_road_channel(on_road),
     }
     return obs
 
 
 def route_obs(rig) -> dict:
-    """The route channels of a rig's route at the rig's current pose,
-    normalized into [-1, 1] (see route_channels for the channels and their
-    scaling). Neutral (all-zero) when the rig has no route, no vehicle, or
-    its state is unavailable."""
+    """The route channels of a rig's route at the rig's current pose, normalized
+    into the ranges the channels are read in (see route_channels). Neutral
+    (all-zero) when the rig has no route, no vehicle, or its state is
+    unavailable - except the on-road flag, which a route-less rig still answers
+    from the road network: a car with no route to drive can still be on a road."""
     route = getattr(rig, "route", None)
-    if route is None or getattr(rig, "vehicle", None) is None:
+    if getattr(rig, "vehicle", None) is None:
         return neutral_route_obs()
     try:
         state = rig.vehicle.state
         pos = np.asarray(state["pos"], float)
+        on_road = rig.on_road() if hasattr(rig, "on_road") else None
+        if route is None:
+            obs = neutral_route_obs()
+            obs["on_road"] = _on_road_channel(on_road)
+            return obs
         airspeed = float(np.linalg.norm(state["vel"])) * 3.6
         ideal = (rig.ideal_speed(airspeed) if hasattr(rig, "ideal_speed")
                  else None)
+        dist = (rig.road_centerline_dist()
+                if hasattr(rig, "road_centerline_dist") else None)
         return route_channels(route, pos, np.asarray(state["dir"], float),
-                              airspeed=airspeed, ideal_speed=ideal)
+                              airspeed=airspeed, ideal_speed=ideal,
+                              centerline_dist=dist, on_road=on_road)
     except Exception:
         return neutral_route_obs()
 
 
 class RouteObsWrapper(gym.Wrapper):
-    """Add the route channels (attack/turn/speed, see route_obs) to a Dict
-    observation, leaving the rest (including the BEV) untouched.
+    """Add the route channels (see route_obs) to a Dict observation, leaving the
+    rest (including the BEV) untouched.
 
     The values come from the wrapped env's rig (the live env); when the obs
     already carries them (the remote client: the game's host computed them
