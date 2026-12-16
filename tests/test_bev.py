@@ -2,10 +2,11 @@
 
 These tests do not launch BeamNG.drive; they feed a synthetic point cloud to
 ``lidar_bev`` and check the height filtering: the height axis is centred on the
-street level and reaches BEV_Z_RANGE metres above and below it, so the road
-surface reads the middle of the scale, a curb, a wall or a ceiling above it are
-handled as the correction expects, and the route centerline is painted on the
-grid (obs.draw_route_line) wherever the road is clear.
+street level, reaches BEV_Z_RANGE metres above it and BEV_DOWN_RANGE metres
+below it, and never reads below BEV_MIN_LEVEL, so the road surface reads the
+middle of the scale, a curb, a wall or a ceiling above it are handled as the
+correction expects, and the route centerline is painted on the grid
+(obs.draw_route_line) wherever the road is clear.
 """
 import numpy as np
 import pytest
@@ -13,8 +14,10 @@ import pytest
 from beamng_tech_env.core.constants import (
     BEV_CURB_HEIGHT,
     BEV_CURB_LEVEL,
-    BEV_LEVELS,
+    BEV_DOWN_RANGE,
+    BEV_LEVELS_PER_M,
     BEV_MAX_HEIGHT,
+    BEV_MIN_LEVEL,
     BEV_N,
     BEV_N_RAW,
     BEV_ROAD_LEVEL,
@@ -95,16 +98,31 @@ def test_height_is_measured_from_the_street_level():
                                            STATE, DRIFT, street_z=-0.5)))[0]
     r, c = obs_rc(10.0, 0.0)
     # a 20 cm curb: the street level plus 20 cm at ~2.4 cm per step
-    assert obs[r, c] == BEV_ROAD_LEVEL + round(0.2 * BEV_LEVELS / (2 * BEV_Z_RANGE))
+    assert obs[r, c] == BEV_ROAD_LEVEL + round(0.2 * BEV_LEVELS_PER_M)
     # a return 1 m below the street reads below it: the scale has room for it
     assert render([[10.0, 0.0, -1.0]])[obs_rc(10.0, 0.0)] < BEV_ROAD_LEVEL
-    # a return far below the range bottoms out at the street level and below
-    assert render([[10.0, 0.0, -BEV_Z_RANGE - 1.0]])[obs_rc(10.0, 0.0)] == 0
+    # a return deeper than the axis reaches stops at the floor of the scale
+    # rather than at its bottom, leaving the values under it for the route line
+    assert (render([[10.0, 0.0, -BEV_Z_RANGE - 1.0]])[obs_rc(10.0, 0.0)]
+            == BEV_MIN_LEVEL)
+
+
+def test_below_the_street_the_axis_is_shorter_but_the_same_step():
+    # the axis reaches BEV_DOWN_RANGE metres below the street, at the same
+    # height per step as above it, and bottoms out exactly on the floor
+    assert BEV_DOWN_RANGE < BEV_Z_RANGE
+    deep = render([[10.0, 0.0, -BEV_DOWN_RANGE]])[obs_rc(10.0, 0.0)]
+    half = render([[10.0, 0.0, -BEV_DOWN_RANGE / 2.0]])[obs_rc(10.0, 0.0)]
+    assert deep == BEV_MIN_LEVEL
+    assert deep < half < BEV_ROAD_LEVEL
+    assert BEV_ROAD_LEVEL - half == round(BEV_DOWN_RANGE / 2 * BEV_LEVELS_PER_M)
+    assert BEV_ROAD_LEVEL - deep == round(BEV_DOWN_RANGE * BEV_LEVELS_PER_M)
 
 
 def test_curb_sticks_out_of_the_street():
-    # the height axis spans 2 * BEV_Z_RANGE metres over 255 steps, so a curb
-    # stands a handful of steps above the street rather than being clipped to it
+    # the height axis runs from the floor BEV_MIN_LEVEL up to 255 over the
+    # metres it reaches, so a curb stands a handful of steps above the street
+    # rather than being clipped to it
     obs = render([[10.0, 0.0, BEV_CURB_HEIGHT]])
     r, c = obs_rc(10.0, 0.0)
     assert obs[r, c] >= BEV_ROAD_LEVEL + BEV_CURB_LEVEL > BEV_ROAD_LEVEL
@@ -686,6 +704,16 @@ def test_the_route_line_covers_a_cell_below_the_street_level():
     out = draw_route_line(bev, _line())
     assert out[0, 30, 32] == BEV_ROUTE_LEVEL
     assert out[0, 30, 31] == 60
+
+
+def test_the_route_line_is_below_every_lidar_reading():
+    # the LiDAR floor is well above the painted line, so a 0 in the BEV can only
+    # be the route and never a low return
+    obs = render([[10.0, 0.0, -20.0], [10.0, 5.0, 0.0]])
+    assert obs.min() > BEV_ROUTE_LEVEL
+    out = draw_route_line(obs[None, ...], _line())
+    assert (out[0, 20:40, 32] == BEV_ROUTE_LEVEL).all()
+    assert out[0].min() == BEV_ROUTE_LEVEL
 
 
 def test_the_route_line_is_never_read_as_an_obstacle():

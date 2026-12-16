@@ -432,24 +432,33 @@ CAR_MASK_LAG_MAX = 2.5  # (m) cap on the extra rear reach of the body box
 # under the car): the street sits in the middle of the uint8 scale, so a reading
 # above it is something standing over the road (a curb, a wall base, another
 # car) and a reading below it is something under it - the scale has room for
-# both. The axis reaches BEV_Z_RANGE metres either side of the street and maps
-# linearly onto the 0..255 observation, so one step is ~2.4 cm. The road surface
-# itself is dropped from the point cloud, so an empty road cell reads the street
-# level and everything standing on it reads higher.
-BEV_Z_RANGE = 3.0  # (m) how far the height axis reaches above and below the street
+# both. The LiDAR never reads below BEV_MIN_LEVEL, so the bottom of the scale is
+# free for markers like the route line: a 0 in the BEV is the route, never a
+# low return, and one height step means the same thing above the street as below
+# it. The axis reaches BEV_Z_RANGE metres above the street and BEV_DOWN_RANGE
+# metres below it, and anything deeper reads the floor. The road surface itself
+# is dropped from the point cloud, so an empty road cell reads the street level
+# and everything standing on it reads higher.
+BEV_Z_RANGE = 3.0  # (m) how far the height axis reaches above the street
 BEV_LEVELS = 255  # the uint8 span of the observation
+BEV_MIN_LEVEL = 48  # uint8: the lowest a LiDAR return can be; 0..47 is markers
 BEV_MAX_HEIGHT = BEV_Z_RANGE  # (m) drop LiDAR returns above the top of the range
 BEV_ROAD_LEVEL = (BEV_LEVELS + 1) // 2  # uint8: 128, the street level, a road cell
-# the route centerline painted on the BEV (see obs.draw_route_line): the bottom
-# of the scale, one value below any reading the street can ever produce, so the
-# line stays readable as the route wherever the road is clear
+# how far below the street the axis reaches, set so one step is the same height
+# above the street as below it: a deeper return reads BEV_MIN_LEVEL
+BEV_DOWN_RANGE = (BEV_Z_RANGE * (BEV_ROAD_LEVEL - BEV_MIN_LEVEL)
+                  / (BEV_LEVELS - BEV_ROAD_LEVEL))  # (m) ~1.89
+BEV_LEVELS_PER_M = (BEV_LEVELS - BEV_MIN_LEVEL) / (BEV_Z_RANGE + BEV_DOWN_RANGE)
+# the route centerline painted on the BEV (see obs.draw_route_line): below the
+# floor of the LiDAR scale, so the line is the only thing that can read this
+# value and stays readable as the route wherever the road is clear
 BEV_ROUTE_LEVEL = 0  # uint8
 # a return this far above the street level is a real obstacle rather than a
 # road-surface leftover: a curb (10-20 cm), a wall's base, a tree branch. The
 # road correction flattens road cells below it and keeps everything at or above
 # it, so curbs still stick out of the road.
 BEV_CURB_HEIGHT = 0.15  # (m)
-BEV_CURB_LEVEL = round(BEV_CURB_HEIGHT * BEV_LEVELS / (2 * BEV_Z_RANGE))  # counts above the street
+BEV_CURB_LEVEL = round(BEV_CURB_HEIGHT * BEV_LEVELS_PER_M)  # counts above the street
 # the BEV grid is aligned with the travel direction only above this speed
 # and while the car moves forward: below it (or in reverse) the travel
 # direction is unreliable (a crawl, a stop), so the rotation angle is forced

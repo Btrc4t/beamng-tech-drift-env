@@ -13,13 +13,15 @@ import numpy as np
 from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
     BEV_CURB_LEVEL,
+    BEV_DOWN_RANGE,
     BEV_LEVELS,
+    BEV_LEVELS_PER_M,
     BEV_MAX_HEIGHT,
+    BEV_MIN_LEVEL,
     BEV_N,
     BEV_N_RAW,
     BEV_ROAD_LEVEL,
     BEV_ROUTE_LEVEL,
-    BEV_Z_RANGE,
     CAR_LEN,
     CAR_MASK_LAG_MAX,
     CAR_MASK_LAG_S,
@@ -233,13 +235,15 @@ def lidar_bev(pc, state, drift, n=BEV_N_RAW, range_m=LIDAR_MAX_DIST, rot=None,
     """Bird's eye view height grid: the car is in the center, the grid spans
     [-range_m, +range_m] around it, values are the highest LiDAR return per
     cell relative to the local street level (``street_z``, the z of the road
-    surface under the car in the BEV frame), clamped to [0, 1] and centred on
-    it: 0.5 is the street level itself, 1 is ``BEV_Z_RANGE`` metres above it and
-    0 the same distance below - the mapping is linear onto the 0..255
-    observation, one step being ~2.4 cm. The road surface the point-cloud pass
-    has dropped reads the street level, so whatever stands above it - a curb, a
-    wall, another car - is brighter, and anything the cloud sees below the
-    street (a ditch, the ground under a bridge) is darker. Returns higher than
+    surface under the car in the BEV frame), as the observation level (0..255)
+    divided by 255. The street sits at BEV_ROAD_LEVEL (128): the axis reaches
+    BEV_Z_RANGE metres above it and BEV_DOWN_RANGE metres below it, so a step is
+    the same height on either side, and a deeper return reads the floor
+    BEV_MIN_LEVEL (48) instead of the bottom of the scale - the values below it
+    are reserved for markers such as the painted route line. The road surface the
+    point-cloud pass has dropped reads the street level, so whatever stands above
+    it - a curb, a wall, another car - is brighter, and anything the cloud sees
+    below the street (a ditch, the ground under a bridge) is darker. Returns higher than
     BEV_MAX_HEIGHT (above the top of the range: tunnel/overpass ceilings) are
     dropped so they don't read as obstacles. The grid is aligned with the
     travel direction (rotated by the drift angle, damped toward the car's
@@ -304,7 +308,10 @@ def lidar_bev(pc, state, drift, n=BEV_N_RAW, range_m=LIDAR_MAX_DIST, rot=None,
     iy = ((dy + range_m) * n / (2 * range_m)).astype(int)
     m = (ix >= 0) & (iy >= 0) & (ix < n) & (iy < n) & (z <= street_z + BEV_MAX_HEIGHT)
     cell = (n - 1 - iy[m]) * n + ix[m]
-    h = np.clip((z[m] - street_z + BEV_Z_RANGE) / (2 * BEV_Z_RANGE), 0.0, 1.0)
+    # the height as an observation level, floored at BEV_MIN_LEVEL so a LiDAR
+    # reading can never reach the values the route line is painted with
+    h = np.clip((z[m] - street_z + BEV_DOWN_RANGE) * BEV_LEVELS_PER_M
+                + BEV_MIN_LEVEL, BEV_MIN_LEVEL, BEV_LEVELS) / BEV_LEVELS
     # max height per cell in one O(N) pass via an unbuffered ufunc;
     # ~3-4x faster than argsort + unique + reduceat on a full point cloud
     out_flat = np.full(n * n, -np.inf, np.float32)
@@ -402,7 +409,7 @@ def correct_lidar_bev(bev, road):
 # how far a cell's reading can sit from the nominal street level and still be
 # the road itself: a metre either side covers a sloping or banked street, while
 # a wall, a ceiling or the ground under a bridge sits outside it
-_LEVEL_WINDOW = int(1.0 * BEV_LEVELS / (2 * BEV_Z_RANGE))
+_LEVEL_WINDOW = int(BEV_LEVELS_PER_M)
 
 
 @lru_cache(maxsize=None)
