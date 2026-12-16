@@ -49,6 +49,7 @@ import numpy as np
 
 from beamng_tech_env.core.constants import (
     BEV_N,
+    BRAKE_ACCEL,
     CORNER_LAT_ACCEL,
     CORNER_READ_M,
     IDEAL_SPEED_MAX_KPH,
@@ -2315,27 +2316,45 @@ class Route:
         return float(min(180.0, max(-180.0, turn)))
 
     def ideal_speed(self, pos, speed_kph=None, s=None):
-        """The speed (kph) the route asks for at the car's position: the cornering
-        speed of the tightest radius within the lookahead window (see
-        :meth:`turn_radius`), sqrt(CORNER_LAT_ACCEL * radius), clamped to
-        [IDEAL_SPEED_MIN_KPH, IDEAL_SPEED_MAX_KPH] so a straight reads as the
-        ceiling and a hairpin as a floor. ``s`` is the car's progress along the
-        route as already computed for this step (see progress_on_route); without
-        it the nearest centerline sample decides. ``speed_kph`` only sets the
-        lookahead, not the answer: the faster the car, the earlier a bend counts.
-        NaN when the route has no usable centerline.
+        """The speed (kph) the route asks for at the car's position: the slowest
+        bend within the lookahead window (see :meth:`turn_radius`), raised by the
+        speed the car can get to it at. A bend ``d`` metres away whose corner speed
+        is ``v`` asks for ``sqrt(v^2 + 2 * BRAKE_ACCEL * d)`` where the car is:
+        one ahead of it, how fast the car can still be and brake down to the corner
+        in time; one behind, how fast it could have gotten since driving that
+        corner. Clamped to [IDEAL_SPEED_MIN_KPH, IDEAL_SPEED_MAX_KPH], so a
+        straight reads as the ceiling and the hairpin the car is in as the floor,
+        while the target ramps up and down with the distance to a bend instead of
+        snapping when a bend enters or leaves the window. ``s`` is the car's
+        progress along the route as already computed for this step (see
+        progress_on_route); without it the nearest centerline sample decides.
+        ``speed_kph`` only sets how far ahead the window reaches, not the answer:
+        the faster the car, the earlier a bend counts. NaN when the route has no
+        usable centerline.
         """
         cl = self._centerline
         if cl is None or cl.shape[0] < 3:
             return float("nan")
         if s is None or math.isnan(float(s)):
             s = self.progress(pos)
-        radius = self.turn_radius(s, self.lookahead(speed_kph))
-        if math.isinf(radius):
+        s = float(s)
+        span = self.lookahead(speed_kph)
+        # behind the car the reach is fixed: past LOOKAHEAD_MAX_M a bend is far
+        # enough back that even the slowest corner speed has tapered up to the
+        # ceiling by the time the car gets there, so it cannot ask for less
+        lo = max(0.0, s - LOOKAHEAD_MAX_M)
+        radii, _ = self._radius_fits(lo, s + span)
+        if radii.size == 0:
+            return IDEAL_SPEED_MAX_KPH
+        # metres of arc from the car to each fitted point: a bend that is further
+        # away, in front or behind, constrains the speed less
+        reach = np.abs((lo + np.arange(radii.size, dtype=float)) - s)
+        fastest = CORNER_LAT_ACCEL * radii + 2.0 * BRAKE_ACCEL * reach
+        best = float(np.min(fastest))
+        if math.isinf(best):
             return IDEAL_SPEED_MAX_KPH
         return min(IDEAL_SPEED_MAX_KPH,
-                   max(IDEAL_SPEED_MIN_KPH,
-                       math.sqrt(CORNER_LAT_ACCEL * radius) * 3.6))
+                   max(IDEAL_SPEED_MIN_KPH, math.sqrt(max(best, 0.0)) * 3.6))
 
     def tail(self, waypoint_index):
         """A new route starting at waypoint ``waypoint_index`` (0-based):

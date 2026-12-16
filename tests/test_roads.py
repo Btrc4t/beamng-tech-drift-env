@@ -1954,7 +1954,10 @@ def test_ideal_speed_follows_the_corner_radius():
         ideals.append(route.ideal_speed(mid, 60.0, s=s))
         assert route.turn_radius(s, route.lookahead(60.0)) == pytest.approx(radius, rel=1e-3)
     assert ideals[0] < ideals[1] < ideals[2]
-    assert ideals[1] == pytest.approx(math.sqrt(CORNER_LAT_ACCEL * 20.0) * 3.6)
+    # the window is sampled at whole metres of arc, so the nearest sample to the
+    # car is half a metre from where it actually is and the taper adds a little
+    assert ideals[1] == pytest.approx(math.sqrt(CORNER_LAT_ACCEL * 20.0) * 3.6,
+                                      rel=0.02)
     assert ideals[2] < IDEAL_SPEED_MAX_KPH
 
 
@@ -1983,6 +1986,42 @@ def test_ideal_speed_slows_for_a_corner_that_is_still_ahead():
     fast = route.ideal_speed((60.0, 0.0, 0.0), 120.0, s=60.0)
     assert crawling == IDEAL_SPEED_MAX_KPH
     assert fast < crawling
+
+
+def test_ideal_speed_ramps_down_to_a_bend_instead_of_snapping():
+    # a bend is either inside the lookahead window or not, so a target read off
+    # the tightest radius in the window alone jumps to the corner speed the
+    # moment the bend enters it: tens of kph in one step of driving. Read as the
+    # speed the car can still brake down to by the time it gets there, the target
+    # falls metre by metre as the bend closes
+    line = np.vstack([np.array([(x, 0.0, 0.0) for x in range(101)], float),
+                      _circle_line(15.0, 90.0) + (100.0, 0.0, 0.0)])
+    route = Route.from_geometry(None, line)
+    ideals = [route.ideal_speed((float(x), 0.0, 0.0), 80.0, s=float(x))
+              for x in range(55, 121)]
+    assert ideals[0] == IDEAL_SPEED_MAX_KPH
+    assert max(abs(b - a) for a, b in zip(ideals, ideals[1:])) <= 3.0
+    # mid-corner the target is the corner speed itself, floor aside
+    assert ideals[-1] == pytest.approx(math.sqrt(CORNER_LAT_ACCEL * 15.0) * 3.6)
+    assert ideals[0] > ideals[40] > ideals[-1]
+
+
+def test_ideal_speed_ramps_back_up_after_a_corner():
+    # the other side of the same problem: a car that has just come out of a
+    # hairpin cannot be asked to be at the straight's ceiling in the next metre,
+    # so the target rises with the room the car has had to speed up over
+    line = np.vstack([np.array([(x, 0.0, 0.0) for x in range(101)], float),
+                      _circle_line(4.0, 180.0) + (100.0, 0.0, 0.0),
+                      np.array([(x, 8.0, 0.0) for x in range(101, 201)], float)])
+    route = Route.from_geometry(None, line)
+    ideals = [route.ideal_speed((0.0, 0.0, 0.0), 60.0, s=float(s))
+              for s in range(112, 151)]
+    assert ideals[0] == IDEAL_SPEED_MIN_KPH
+    assert max(abs(b - a) for a, b in zip(ideals, ideals[1:])) <= 3.0
+    assert ideals[-1] > ideals[0]
+    # far enough past the hairpin for the car to have gotten up to speed, the
+    # straight is the ceiling again
+    assert route.ideal_speed((0.0, 0.0, 0.0), 60.0, s=190.0) == IDEAL_SPEED_MAX_KPH
 
 
 def test_lookahead_grows_with_speed():

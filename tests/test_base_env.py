@@ -1144,10 +1144,10 @@ def test_speed_matching_pays_for_the_route_speed():
 
 
 def test_ideal_speed_reaches_the_reward_from_the_route():
-    """The env reads the route's ideal speed at the car's pose (the cornering
-    speed of the tightest bend within a lookahead that grows with speed) and
-    hands it to the reward, so a car sitting in a tight bend is asked to go
-    slower than one on the straight leading into it."""
+    """The env reads the route's ideal speed at the car's pose (the speed the car
+    can still brake to by the tightest bend within a lookahead that grows with
+    speed) and hands it to the reward, so a car sitting in a tight bend is asked
+    to go slower than one on the straight leading into it."""
     from beamng_tech_env.core.constants import CORNER_LAT_ACCEL
     from beamng_tech_env.core.roads import Route
 
@@ -1190,7 +1190,7 @@ def test_ideal_speed_reaches_the_reward_from_the_route():
 
         # a faster car reads further ahead, so the same spot on the straight
         # already asks it to slow for the bend
-        assert at(110.0, 0.0, 120.0) < at(110.0, 0.0, 20.0)
+        assert at(116.0, 0.0, 120.0) < at(116.0, 0.0, 20.0)
     finally:
         env.close()
 

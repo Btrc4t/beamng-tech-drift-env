@@ -110,8 +110,10 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
     a crash costs the same wherever it happens. None (no route) means no fade.
     ``airspeed`` and ``ideal_speed`` (kph): the car's airspeed and the speed the
     route asks for where the car is (``core.roads.Route.ideal_speed``: the
-    cornering speed of the tightest bend within a lookahead that grows with
-    speed, so a straight reads as IDEAL_SPEED_MAX_KPH and a corner as less). The
+    slowest bend within a lookahead that grows with speed, raised by what the
+    car can brake or speed up to over the distance to it, so a straight reads as
+    IDEAL_SPEED_MAX_KPH and a corner as less, with the target ramping up to the
+    corner speed as the car closes on it). The
     step pays SPEED_REWARD_MAX when they match and less the further apart they
     are, linearly to 0 at SPEED_TOLERANCE of the ideal speed in either direction
     (see :func:`speed_factor`): driving the speed the route wants is worth more

@@ -813,9 +813,10 @@ class VehicleRig:
 
     def ideal_speed(self, speed_kph=None, s=None):
         """The speed (kph) the route asks for at the car's pose when a route is
-        set (core.roads.Route.ideal_speed): the cornering speed of the tightest
-        bend within a lookahead that grows with speed, so a straight reads as
-        IDEAL_SPEED_MAX_KPH and a corner as less. NaN when there is no route (or
+        set (core.roads.Route.ideal_speed): the slowest bend within a lookahead
+        that grows with speed, raised by what the car can brake or speed up to
+        over the distance to it, so a straight reads as IDEAL_SPEED_MAX_KPH and a
+        corner as less. NaN when there is no route (or
         the vehicle state is unavailable). ``speed_kph`` is the car's airspeed,
         which only sets how far ahead the bend is read; it is read from the state
         when not given. ``s`` is the car's progress along the route as already

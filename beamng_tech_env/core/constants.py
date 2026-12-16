@@ -44,10 +44,10 @@ DRIFT_REWARD_MAX = 0.8  # reward ceiling from drifting in a single step
 # route speed (the pure-pursuit-style term in reward.compute_reward): the route
 # has an ideal speed for where it is - the ceiling on a straight, lower the
 # tighter the corner coming up - and the step pays for matching it rather than
-# for going as fast as possible. The ideal speed is the cornering speed of the
-# tightest radius within the lookahead window, sqrt(CORNER_LAT_ACCEL * radius),
-# clamped to this band so a hairpin never asks for a standstill and a long
-# straight never asks for more than the car can hold
+# for going as fast as possible. The ideal speed is the slowest bend in the
+# lookahead window reached at sqrt(corner speed^2 + 2 * BRAKE_ACCEL * distance to
+# it), clamped to this band so a hairpin never asks
+# for a standstill and a long straight never asks for more than the car can hold
 IDEAL_SPEED_MAX_KPH = 90.0  # kph, the ideal speed of a straight
 IDEAL_SPEED_MIN_KPH = 30.0  # kph, the ideal speed of the tightest corner
 # the lateral acceleration (m/s^2) a corner of a given radius is taken at:
@@ -60,6 +60,12 @@ CORNER_LAT_ACCEL = 8.0
 LOOKAHEAD_MIN_M = 12.0
 LOOKAHEAD_SPEED_FACTOR = 0.3  # metres of lookahead per kph
 LOOKAHEAD_MAX_M = 60.0
+# the acceleration (m/s^2) the car is assumed to have on the approach to, and
+# out of, a bend: a corner d metres away is reached at sqrt(corner speed^2 + 2 *
+# BRAKE_ACCEL * d) - braking in time for one ahead, speeding up since one just
+# driven - so the speed the route asks for ramps with distance instead of
+# snapping to the corner speed the moment a bend enters the window
+BRAKE_ACCEL = 6.0  # (m/s^2)
 # the length of route (metres of arc) a corner is read from: each point in the
 # lookahead window gets its radius fitted to the samples this far on either side
 # of it, which is short enough to read a tight corner as itself instead of
