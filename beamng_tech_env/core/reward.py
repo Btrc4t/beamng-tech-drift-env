@@ -11,6 +11,7 @@ from beamng_tech_env.core.constants import (
     ALIGN_REWARD_RATE,
     CENTERLINE_CORRIDOR,
     DISTANCE_REWARD_MAX_DELTA,
+    DRIFT_CORRIDOR,
     DRIFT_REWARD_MAX,
     DRIFT_REWARD_PCT,
     OFFROAD_REWARD_MULT,
@@ -106,7 +107,10 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
     (see :func:`corridor_factor`): the drift, distance and alignment terms are
     scaled by how far inside CENTERLINE_CORRIDOR it is, so a car that strays off
     the line it was given earns less for the same driving and nothing at all once
-    it is ``CENTERLINE_CORRIDOR`` metres away. The damage penalty is not faded -
+    it is ``CENTERLINE_CORRIDOR`` metres away. The drift term fades across the
+    narrower DRIFT_CORRIDOR instead, so a car sliding with its tail out but still
+    within a few metres of the line earns its drift in full and stops earning any
+    once it is that far off it. The damage penalty is not faded -
     a crash costs the same wherever it happens. None (no route) means no fade.
     ``airspeed`` and ``ideal_speed`` (kph): the car's airspeed and the speed the
     route asks for where the car is (``core.roads.Route.ideal_speed``: the
@@ -159,9 +163,12 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
     speed_reward = SPEED_REWARD_MAX * speed_factor(airspeed, ideal_speed)
 
     # how far the car is from the line it is supposed to be driving along: the
-    # further off it is, the less of the route reward the step earns
+    # further off it is, the less of the route reward the step earns. Drifting is
+    # held to a tighter corridor than the rest, since drifting counts as driving
+    # the route only while the car stays close to it
     corridor = corridor_factor(centerline_dist)
-    drift_reward *= corridor
+    drift_corridor = corridor_factor(centerline_dist, DRIFT_CORRIDOR)
+    drift_reward *= drift_corridor
     distance_reward *= corridor
     align_reward *= corridor
     speed_reward *= corridor
@@ -197,6 +204,7 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
         "centerline_dist": 0.0 if centerline_dist is None or math.isnan(centerline_dist)
         else float(centerline_dist),
         "corridor_factor": corridor,
+        "drift_corridor_factor": drift_corridor,
         "offroad": bool(offroad),
         "reversing": bool(reversing),
         "off_route": bool(off_route),

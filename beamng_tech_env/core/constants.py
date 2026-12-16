@@ -201,6 +201,13 @@ ROUTE_PROGRESS_END_MARGIN = 5.0
 # drift recording that swings wide of the planned route is still a usable
 # recording, so they keep the wider ROUTE_PROGRESS_MAX_DIST
 CENTERLINE_CORRIDOR = 15.0  # (m)
+# the drift term fades across its own, tighter corridor: a car that slides with
+# its tail out but stays within DRIFT_CORRIDOR metres of the centerline is still
+# driving the route, so its drift counts in full, and the drift reward is gone by
+# the time it is that far off the line. The distance, alignment and speed terms
+# keep the wider CENTERLINE_CORRIDOR fade, since making route progress is worth
+# something even a little way off the line
+DRIFT_CORRIDOR = 5.0  # (m)
 # how much of the route's centerline decides which way the spawned car faces
 # (see BeamNGTechEnv._orient_to_route and Route.start_direction). The first
 # waypoint is the spawn itself, and the next one can be a graph node within a

@@ -17,6 +17,7 @@ from beamng_tech_env.core.constants import (
     CENTERLINE_CORRIDOR,
     CHECKPOINT_DAMAGE,
     DAMAGE_HIT_DELTA,
+    DRIFT_CORRIDOR,
     DRIFT_REWARD_MAX,
     IDEAL_SPEED_MAX_KPH,
     OFFROAD_REWARD_MULT,
@@ -1062,7 +1063,10 @@ def test_centerline_corridor_fades_the_reward():
                               centerline_dist=CENTERLINE_CORRIDOR / 2)
     assert comps["centerline_dist"] == pytest.approx(CENTERLINE_CORRIDOR / 2)
     assert comps["corridor_factor"] == pytest.approx(half)
-    assert comps["drift_reward"] == pytest.approx(DRIFT_REWARD_MAX * half)
+    # drifting is held to the tighter DRIFT_CORRIDOR, so half way through the
+    # wider one the car is already too far off the line for its drift to pay
+    assert comps["drift_corridor_factor"] == 0.0
+    assert comps["drift_reward"] == 0.0
     assert comps["distance_reward"] == pytest.approx(WAYPOINT_RATE * 0.5 * half)
     # out of the corridor: nothing but the damage penalty is left
     total, comps = compute_reward(5.0, 200.0, 100.0,
@@ -1072,7 +1076,45 @@ def test_centerline_corridor_fades_the_reward():
     # no centerline measured (no route): the reward is not faded
     total, comps = compute_reward(5.0, 200.0, 0.0)
     assert comps["corridor_factor"] == 1.0
+    assert comps["drift_corridor_factor"] == 1.0
     assert total == pytest.approx(DRIFT_REWARD_MAX)
+
+
+def test_drift_reward_fades_across_its_own_corridor():
+    """Drifting is faded by distance from the centerline on a narrower corridor
+    than the rest of the route reward: full drift reward on the line, half at
+    half the corridor, nothing at DRIFT_CORRIDOR metres - while the car is still
+    inside the wider CENTERLINE_CORRIDOR and so keeps earning distance, alignment
+    and speed reward for the same step."""
+    from beamng_tech_env.core.reward import compute_reward
+
+    half = math.cos(math.pi / 4)
+    _, comps = compute_reward(5.0, 200.0, 0.0, wp_delta=0.5,
+                              centerline_dist=DRIFT_CORRIDOR / 2, ideal_speed=60.0,
+                              airspeed=60.0)
+    assert comps["drift_corridor_factor"] == pytest.approx(half)
+    assert comps["drift_reward"] == pytest.approx(DRIFT_REWARD_MAX * half)
+    assert comps["distance_reward"] > 0.0
+    assert comps["speed_reward"] > 0.0
+
+    _, comps = compute_reward(5.0, 200.0, 0.0, wp_delta=0.5, ideal_speed=60.0,
+                              airspeed=60.0, centerline_dist=DRIFT_CORRIDOR)
+    assert comps["drift_corridor_factor"] == 0.0
+    assert comps["drift_reward"] == 0.0
+    assert comps["corridor_factor"] > 0.0
+    assert comps["distance_reward"] > 0.0
+
+    # a car glued to the centerline earns its drift in full: the fade starts at
+    # the line itself, not before it
+    _, comps = compute_reward(5.0, 200.0, 0.0, centerline_dist=0.0)
+    assert comps["drift_reward"] == pytest.approx(DRIFT_REWARD_MAX)
+
+    # off the route entirely the drift reward is dropped, not faded, even for a
+    # car that is still inside the drift corridor
+    _, comps = compute_reward(5.0, 200.0, 0.0, centerline_dist=3.0,
+                              off_route=True)
+    assert comps["drift_corridor_factor"] > 0.0
+    assert comps["drift_reward"] == 0.0
 
 
 def test_speed_matching_pays_for_the_route_speed():
