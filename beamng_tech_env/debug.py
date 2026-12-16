@@ -666,8 +666,11 @@ class DebugWindowWrapper(gym.Wrapper):
         turn_ahead = None
         rig = getattr(self.env.unwrapped, "rig", None)
         if rig is not None:
-            if bev is None:
-                bev = getattr(rig, "_last_bev", None)
+            # the window shows the whole bird's-eye view even when the policy is
+            # looking at only the BEV's forward half (--half-bev), so the car
+            # keeps its place in the middle of the grid it was drawn for
+            if bev is None or bev.shape[-2:] != (BEV_N, BEV_N):
+                bev = getattr(rig, "_last_bev", bev)
             fn = getattr(rig, "road_surface_outlines", None)
             if fn is not None:
                 outlines = fn() or None

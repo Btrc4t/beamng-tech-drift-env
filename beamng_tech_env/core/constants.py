@@ -409,6 +409,10 @@ AIRSPEED_MAX_KPH = 300.0  # kph -> [0, 1]
 BEV_N_RAW = 256  # LiDAR BEV grid size: the grid the point cloud is binned into
 BEV_N = 64       # the BEV the observation uses (BEV_N_RAW downscaled to it)
 BEV_SCALE = BEV_N_RAW // BEV_N  # the downscaling factor between the two grids
+# the BEV is centred on the car, row 0 straight ahead and row BEV_N // 2 the row
+# the car sits in, so its forward half is the first BEV_HALF rows: what a policy
+# sees when it is told to look only where the car is heading
+BEV_HALF = BEV_N // 2  # rows of the BEV's forward half
 # ego body box: drops the car's own LiDAR returns at the point-cloud stage.
 # x/y are enlarged to cover the full LiDAR-visible body (the roof LiDAR
 # catches the spoiler when stopped and the banked front while drifting); the z
