@@ -14,10 +14,13 @@ from beamng_tech_env.core.constants import (
     DRIFT_CORRIDOR,
     DRIFT_REWARD_MAX,
     DRIFT_REWARD_PCT,
+    IDLE_PENALTY,
+    IDLE_THROTTLE_MIN,
     OFFROAD_REWARD_MULT,
     REWARD_DEADBAND,
     SPEED_REWARD_MAX,
     SPEED_TOLERANCE,
+    STATIONARY_SPEED_KPH,
     WAYPOINT_RATE,
 )
 
@@ -63,10 +66,36 @@ def speed_factor(airspeed_kph, ideal_kph, tolerance=SPEED_TOLERANCE):
     return max(0.0, 1.0 - abs(speed - ideal) / (ideal * tolerance))
 
 
+def idle_penalty(airspeed_kph, throttle=None, brake=None, parking_brake=None,
+                 gear=None, limit=STATIONARY_SPEED_KPH, penalty=IDLE_PENALTY,
+                 throttle_min=IDLE_THROTTLE_MIN):
+    """The penalty for a step in which the car stands still without driving.
+
+    A car under ``limit`` kph that is not in reverse is stopped, so if a brake
+    is down (the foot brake or the parking brake) or the throttle is shut (below
+    ``throttle_min``), the step is parking rather than driving and costs
+    ``penalty``. Reverse gear is exempt: a car backing up is scored on the
+    alignment gain, not on route progress, so holding the brake while reversing
+    is not idling. Pedals or a gear a recording never reported (None) are not
+    read as idling - the penalty needs the pedal data, so a replay without it is
+    scored as if it were driving. Returns 0.0 or -``penalty`.
+    """
+    if (airspeed_kph is None or math.isnan(float(airspeed_kph))
+            or float(airspeed_kph) >= limit):
+        return 0.0
+    if gear is not None and int(gear) < 0:
+        return 0.0
+    braking = ((brake is not None and float(brake) > 0.0)
+               or (parking_brake is not None and float(parking_brake) > 0.0))
+    no_throttle = throttle is not None and float(throttle) < throttle_min
+    return -penalty if braking or no_throttle else 0.0
+
+
 def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
                    offroad=False, reversing=False, attack_delta=0.0,
                    off_route=False, distance_cap=DISTANCE_REWARD_MAX_DELTA,
-                   centerline_dist=None, airspeed=None, ideal_speed=None):
+                   centerline_dist=None, airspeed=None, ideal_speed=None,
+                   throttle=None, brake=None, parking_brake=None, gear=None):
     """The reward ``(total, components)`` for one step. All values are floats.
 
     ``distance``: metres travelled this step. ``drift_score``: the drift score
@@ -129,6 +158,12 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
     value missing (no route) gives no speed reward, and a reversing car gets none
     either, since it is not driving the route. Like the other route terms it is
     faded by the corridor and dropped when the car is off the route.
+    ``throttle``, ``brake``, ``parking_brake`` (each 0..1) and ``gear`` (the
+    absolute gear, -1 for reverse): the pedals and the gearbox the car had this
+    step. A stopped car under STATIONARY_SPEED_KPH that is not in reverse and has
+    a brake down or its throttle shut is not driving the route at all, so the
+    step is charged IDLE_PENALTY (see :func:`idle_penalty`). Any of them missing
+    (None) is not read as idling: the penalty needs the pedal data.
 
     The total is rounded to 0.0 whenever its absolute value is below
     REWARD_DEADBAND, in either direction: a step that is barely positive or
@@ -165,6 +200,10 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
     # speed: the car is paid for holding the speed the route asks for at where it
     # is, not for going as fast as it can
     speed_reward = SPEED_REWARD_MAX * speed_factor(airspeed, ideal_speed)
+
+    # idling: a stopped car with a brake down or the throttle shut is parked, not
+    # driving, whatever else the step would have earned
+    idle_reward = idle_penalty(airspeed, throttle, brake, parking_brake, gear)
 
     # how far the car is from the line it is supposed to be driving along: the
     # further off it is, the less of the route reward the step earns. Drifting is
@@ -214,6 +253,7 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
         else float(ideal_speed),
         "speed_factor": speed_factor(airspeed, ideal_speed),
         "speed_reward": speed_reward,
+        "idle_penalty": idle_reward,
         "centerline_dist": 0.0 if centerline_dist is None or math.isnan(centerline_dist)
         else float(centerline_dist),
         "corridor_factor": corridor,
@@ -230,6 +270,10 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
     else:
         total = (drift_reward + distance_reward + speed_reward
                 + dmg_reward) * reward_mult
+    # the idle penalty sits outside the off-road multiplier: a parked car is
+    # parked wherever it parked, and scaling it would make parking off the route
+    # cheaper than parking on it
+    total += idle_reward
     # deadband: a total smaller than REWARD_DEADBAND in magnitude is noise, not
     # a signal, so it is rounded to 0 on both sides
     if abs(total) < REWARD_DEADBAND:

@@ -84,6 +84,15 @@ SPEED_TOLERANCE = 0.5
 # reward), not for slow driving: anything above it is real movement, forward or
 # backward, and has to reach the agent with its sign.
 REWARD_DEADBAND = 0.005
+# a car that is standing still and not being driven is not driving the route:
+# holding the foot brake or the parking brake, or leaving the throttle shut,
+# while stopped in a gear that is not reverse costs this much every step, so an
+# agent cannot bank reward by parking on the route or idling at a spawn
+STATIONARY_SPEED_KPH = 3.0  # (kph) airspeed under which the car counts as stopped
+IDLE_PENALTY = 0.1  # (reward) per step spent stopped without driving
+# the throttle has to be open at least this much for a step to count as driving;
+# a brake pedal is down at all when it is above zero (see reward.idle_penalty)
+IDLE_THROTTLE_MIN = 0.05  # (fraction) throttle below this is a shut pedal
 # waypoint merging: consecutive route waypoints (gates) closer than this are
 # merged at their midpoint (a graph node boundary can land within a couple of
 # metres of a 10 m grid target, and two nearly coincident gates are a

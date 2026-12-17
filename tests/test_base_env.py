@@ -30,9 +30,9 @@ from beamng_tech_env.core.constants import (
 from beamng_tech_env.envs.base import BeamNGBaseEnv
 
 
-def _fake_ego(damage=0.0, pos=(0.0, 0.0, 5.0)):
-    """A stand-in for the ego vehicle: a State sensor snapshot and the
-    Damage sensor, the only two things _update_reward_state reads."""
+def _fake_ego(damage=0.0, pos=(0.0, 0.0, 5.0), electrics=None):
+    """A stand-in for the ego vehicle: a State sensor snapshot, the Damage sensor
+    and optionally the electrics, the sensors _update_reward_state reads."""
     return SimpleNamespace(
         state={
             "pos": list(pos),
@@ -42,7 +42,7 @@ def _fake_ego(damage=0.0, pos=(0.0, 0.0, 5.0)):
             "rotation": [1.0, 0.0, 0.0, 0.0],
             "time": 0.0,
         },
-        sensors={"damage": {"damage": damage}},
+        sensors={"damage": {"damage": damage}, "electrics": electrics},
     )
 
 
@@ -1173,6 +1173,92 @@ def test_any_damage_suppresses_every_other_reward():
     assert comps["damage_suppressed"] is False
     assert comps["dmg_reward"] == 0.0
     assert total == pytest.approx(DRIFT_REWARD_MAX)
+
+
+def test_a_parked_car_pays_for_not_driving():
+    """A car stopped under STATIONARY_SPEED_KPH that is not in reverse and either
+    has a brake down or its throttle shut is parked rather than driving, so the
+    step is charged IDLE_PENALTY. A car that is under way, one backing up in
+    reverse, and one whose pedals the recording never carried are not charged."""
+    from beamng_tech_env.core.constants import IDLE_PENALTY, STATIONARY_SPEED_KPH
+    from beamng_tech_env.core.reward import compute_reward, idle_penalty
+
+    # the foot brake is down and the throttle shut
+    total, comps = compute_reward(0.0, 0.0, 0.0, airspeed=0.0, throttle=0.0,
+                                  brake=1.0, parking_brake=0.0, gear=1)
+    assert comps["idle_penalty"] == pytest.approx(-IDLE_PENALTY)
+    assert total == pytest.approx(-IDLE_PENALTY)
+
+    # no brake at all, but no throttle either: still parked
+    total, comps = compute_reward(0.0, 0.0, 0.0, airspeed=0.0, throttle=0.0,
+                                  brake=0.0, parking_brake=0.0, gear=2)
+    assert total == pytest.approx(-IDLE_PENALTY)
+
+    # the parking brake alone, throttle open
+    assert idle_penalty(0.0, throttle=1.0, brake=0.0, parking_brake=1.0,
+                        gear=0) == -IDLE_PENALTY
+
+    # stopped but being driven: the throttle is open and nothing is braked
+    assert idle_penalty(2.0, throttle=0.8, brake=0.0, parking_brake=0.0,
+                        gear=1) == 0.0
+
+    # reverse gear is exempt: backing up is scored on the alignment gain
+    assert idle_penalty(0.0, throttle=0.0, brake=1.0, parking_brake=0.0,
+                        gear=-1) == 0.0
+
+    # at the threshold and above it the car is moving, not parked
+    assert idle_penalty(STATIONARY_SPEED_KPH, throttle=0.0, brake=1.0,
+                        gear=1) == 0.0
+    assert idle_penalty(20.0, throttle=0.0, brake=1.0, gear=1) == 0.0
+
+    # pedals a recording never reported are not read as idling
+    assert idle_penalty(0.0) == 0.0
+    assert idle_penalty(0.0, throttle=None, brake=None, parking_brake=None,
+                        gear=None) == 0.0
+
+    # the penalty sits outside the off-road multiplier: parking off the road is
+    # not cheaper than parking on it
+    total, comps = compute_reward(0.0, 0.0, 0.0, airspeed=1.0, throttle=0.0,
+                                  gear=1, offroad=True, off_route=True)
+    assert total == pytest.approx(-IDLE_PENALTY)
+
+
+def test_idle_penalty_reads_the_pedals_the_car_has():
+    """The env takes the pedals and the gear off the electrics sensor and feeds
+    them to the reward, so a car parked on the route costs IDLE_PENALTY every step
+    once the spawn grace is over - and a car with the throttle open does not."""
+    from beamng_tech_env.core.constants import IDLE_PENALTY, SPAWN_GRACE_STEPS
+
+    env = BeamNGBaseEnv()
+    try:
+        env.ego = _fake_ego(electrics={"throttle_input": 0.0, "brake_input": 0.5,
+                                      "parkingbrake_input": 0.0, "gear": 2})
+        env._update_reward_state()
+        total, comps = env._compute_reward()
+        # a fresh spawn is stationary by definition, so the grace steps are not
+        # charged for it
+        assert comps["idle_penalty"] == pytest.approx(-IDLE_PENALTY)
+        assert total == 0.0
+
+        env._steps_since_reset = SPAWN_GRACE_STEPS + 1
+        total, comps = env._compute_reward()
+        assert total == pytest.approx(-IDLE_PENALTY)
+
+        # the same stopped car with the throttle open is driving, not parked
+        env.ego.sensors["electrics"]["throttle_input"] = 1.0
+        env.ego.sensors["electrics"]["brake_input"] = 0.0
+        env._update_reward_state()
+        total, comps = env._compute_reward()
+        assert comps["idle_penalty"] == 0.0
+        assert total == 0.0
+
+        # no electrics at all: nothing to read, nothing to charge
+        env.ego = _fake_ego()
+        env._update_reward_state()
+        total, comps = env._compute_reward()
+        assert comps["idle_penalty"] == 0.0
+    finally:
+        env.close()
 
 
 def test_speed_matching_pays_for_the_route_speed():
