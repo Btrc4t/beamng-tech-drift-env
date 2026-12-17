@@ -1384,6 +1384,70 @@ def test_route_tail_drops_leading_segment():
     assert route.tail(route.waypoints.shape[0] - 1) is None
 
 
+def test_route_sub_route_cuts_out_the_stretch_it_spans():
+    # Route.sub_route rebuilds the part of a route between two arc lengths as a
+    # route of its own, starting and ending exactly at the cuts
+    straight = Route.from_geometry(
+        None, np.array([[x, 0.0, 0.0] for x in range(0, 101)]))
+    part = straight.sub_route(20.0, 80.0)
+    assert part is not None
+    assert part.length == pytest.approx(60.0, abs=1e-6)
+    assert np.allclose(part.centerline[0], (20.0, 0.0, 0.0), atol=1e-6)
+    assert np.allclose(part.centerline[-1], (80.0, 0.0, 0.0), atol=1e-6)
+    # progress restarts at the cut
+    assert part.progress((50.0, 0.0, 0.0)) == pytest.approx(30.0, abs=1e-6)
+    assert part.gate_s[0] == pytest.approx(0.0)
+    assert part.gate_s[-1] == pytest.approx(part.length, abs=1e-6)
+    # a span with nothing left in it is not a route
+    assert straight.sub_route(50.0, 50.0) is None
+    assert straight.sub_route(99.0, 100.0).length == pytest.approx(1.0, abs=1e-6)
+
+
+def test_route_trim_cuts_a_fold_off_one_end():
+    # a route that runs out and back over the same ground folds once, and the
+    # fold is gone as soon as one end of the doubled stretch is cut off
+    out_and_back = np.array([[x, 0.0, 0.0] for x in range(0, 101)]
+                            + [[x, 0.0, 0.0] for x in range(99, -1, -1)])
+    route = Route.from_geometry(None, out_and_back)
+    assert len(route.overlaps()) == 1
+    trimmed = route.trim(min_length=60.0)
+    assert trimmed is not None
+    assert trimmed.overlaps() == []
+    # the route is cut where it doubles back: 110 m of the 200 m is left, the
+    # outbound run up to the turnaround plus the short stretch back over ground
+    # the fold check does not count as driven twice
+    assert trimmed.length == pytest.approx(110.0, abs=1e-6)
+    assert np.allclose(trimmed.centerline[0], (0.0, 0.0, 0.0), atol=1e-6)
+    assert np.allclose(trimmed.centerline[-1], (90.0, 0.0, 0.0), atol=1e-6)
+
+
+def test_route_trim_only_cuts_enough_to_keep_the_route_long():
+    # a route whose opening runs backwards before heading forward: cutting the
+    # tail at the fold would leave only the detour, so the front cut (dropping
+    # the detour) is the one that keeps a long enough route
+    detour = np.array([[x, 0.0, 0.0] for x in range(0, -31, -1)]
+                      + [[x, 0.0, 0.0] for x in range(-29, 171)])
+    route = Route.from_geometry(None, detour)
+    assert len(route.overlaps()) == 1
+    trimmed = route.trim(min_length=60.0)
+    assert trimmed is not None
+    assert trimmed.length == pytest.approx(210.0, abs=1e-6)
+    assert np.allclose(trimmed.centerline[0], (-20.0, 0.0, 0.0), atol=1e-6)
+    assert np.allclose(trimmed.centerline[-1], (170.0, 0.0, 0.0), atol=1e-6)
+    assert trimmed.overlaps() == []
+    # when neither end leaves enough route, trimming is no good and the caller
+    # plans for another goal instead
+    assert route.trim(min_length=240.0) is None
+
+
+def test_route_trim_leaves_a_clean_route_alone():
+    straight = Route.from_geometry(
+        None, np.array([[x, 0.0, 0.0] for x in range(0, 101)]))
+    trimmed = straight.trim(min_length=10.0)
+    assert trimmed is not None
+    assert trimmed.length == pytest.approx(straight.length, abs=1e-6)
+
+
 def test_route_from_geometry_keeps_the_recorded_gates():
     # a route rebuilt from the geometry recorded with an episode (the dense
     # centerline + the exact gates) is the same route: the gates and the length

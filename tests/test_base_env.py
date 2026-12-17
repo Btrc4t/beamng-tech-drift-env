@@ -828,10 +828,10 @@ def test_plan_route_plans_one_route_to_one_pin(monkeypatch):
         env.close()
 
 
-def test_plan_route_skips_a_pin_whose_route_doubles_back(monkeypatch):
-    """A route that runs back over ground it already drove is passed over for the
-    next ranked pin, so the rig gets a route the progress anchor can read as one
-    line rather than two."""
+def test_plan_route_trims_a_doubled_route_instead_of_planning_one(monkeypatch):
+    """A route that runs back over ground it already drove is cut down to the
+    stretch of it that does not, so the fold costs a few array operations instead
+    of a whole new pathfinding round trip for the next ranked pin."""
     from beamng_tech_env.core.roads import Route
     from beamng_tech_env.envs import beamng_tech as bt
 
@@ -855,17 +855,24 @@ def test_plan_route_skips_a_pin_whose_route_doubles_back(monkeypatch):
                             lambda bng, refresh=False: _StubNav(3, 2000.0))
         monkeypatch.setattr(bt.time, "sleep", lambda s: None)
         env._plan_route((0.0, 0.0, 0.0))
-        assert calls["n"] == 2
-        assert env._route_goal == (4000.0, 0.0, 0.0)
-        assert env.rig.route.overlaps() == []
+        route = env.rig.route
+        assert calls["n"] == 1
+        assert route.overlaps() == []
+        # the doubled stretch is the 2 km out and back: the route is cut at its
+        # front, keeping the 6010 m that run forward to the goal
+        assert route.length == pytest.approx(6010.0)
+        # the goal moves to the trimmed route's end, so the in-game display
+        # matches the route the rig drives
+        assert env._route_goal == tuple(route.waypoints[-1])
     finally:
         env.close()
 
 
 def test_plan_route_keeps_the_least_doubled_route(monkeypatch):
-    """When no ranked pin gives a route free of doubling, the one that doubles back
-    least is used rather than failing: a route that retraces its own path still
-    drives, the episode just has an ambiguous stretch in it."""
+    """When no ranked pin gives a route that trimming can make both clean and long
+    enough, the one that doubles back least is used rather than failing: a route
+    that retraces its own path still drives, the episode just has an ambiguous
+    stretch in it."""
     from beamng_tech_env.core.roads import Route
     from beamng_tech_env.envs import beamng_tech as bt
 
@@ -882,12 +889,15 @@ def test_plan_route_keeps_the_least_doubled_route(monkeypatch):
 
         monkeypatch.setattr(bt, "plan_route_game", fake_plan)
         monkeypatch.setattr(bt, "get_navigraph",
-                            lambda bng, refresh=False: _StubNav(3, 1000.0))
+                            lambda bng, refresh=False: _StubNav(2, 800.0))
         monkeypatch.setattr(bt.time, "sleep", lambda s: None)
         env._plan_route((0.0, 0.0, 0.0))
+        # both routes fold over their whole length, so cutting either end leaves
+        # less than ROUTE_MIN_LENGTH and neither can be trimmed
+        assert calls["n"] == 2
         assert env.rig.route.overlaps()
-        assert env._route_goal == (3000.0, 0.0, 0.0)
-        assert env.rig.route.length == pytest.approx(6000.0)
+        assert env._route_goal == (1600.0, 0.0, 0.0)
+        assert env.rig.route.length == pytest.approx(3200.0)
     finally:
         env.close()
 

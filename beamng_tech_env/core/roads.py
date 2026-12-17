@@ -76,6 +76,7 @@ from beamng_tech_env.core.constants import (
     ROUTE_HOP_LEG_LIMIT,
     ROUTE_LEG_LIMIT,
     ROUTE_MIN_LEG_ARC,
+    ROUTE_MIN_LENGTH,
     ROUTE_ORIENT_DIST,
     ROUTE_PROGRESS_END_MARGIN,
     ROUTE_PROGRESS_MAX_DIST,
@@ -2770,20 +2771,80 @@ class Route:
         if not 0 <= waypoint_index < self._waypoints.shape[0]:
             return None
         s = float(self._gate_s[waypoint_index])
-        cum = self._cum
-        if s >= float(cum[-1]) - 1e-6:
+        if s >= float(self._cum[-1]) - 1e-6:
             return None
-        pts = self._pts
-        i = int(np.searchsorted(cum, s, side="right")) - 1
-        i = min(max(i, 0), pts.shape[0] - 2)
-        span = cum[i + 1] - cum[i]
-        f = 0.0 if span <= 1e-12 else (s - cum[i]) / span
-        cut = pts[i] + f * (pts[i + 1] - pts[i])
-        tail_pts = np.vstack((cut, pts[i + 1:]))
-        if tail_pts.shape[0] < 2:
+        return self.sub_route(s, self.length)
+
+    def sub_route(self, start_s, end_s):
+        """The stretch of this route between two arc lengths, as a route of its
+        own: ``start_s`` and ``end_s`` are metres of arc along this route, and the
+        cut points are interpolated on the centerline, so the new route starts and
+        ends exactly there. Its centerline, gates, road widths and length are the
+        kept stretch's, so every route query works on it. None when the span is
+        too short to be a route."""
+        start_s = float(start_s)
+        end_s = float(end_s)
+        if not 0.0 <= start_s < end_s <= self.length:
             return None
-        return Route.from_points(self._nav, tail_pts[0], tail_pts,
-                                 tail_pts[-1])
+        cl = self._centerline
+        cum = self._centerline_arclength()
+        # the centerline samples strictly between the two cuts
+        i = int(np.searchsorted(cum, start_s, side="right"))
+        j = int(np.searchsorted(cum, end_s, side="left"))
+        i = min(max(i, 1), cl.shape[0] - 1)
+        j = max(j, i)
+        pts = np.vstack((self._point_at(start_s), cl[i:j],
+                         self._point_at(end_s)))
+        if pts.shape[0] < 2:
+            return None
+        last = cl.shape[0] - 1
+        widths = np.concatenate((
+            [self._half_width[min(i - 1, last)]],
+            self._half_width[i:j],
+            [self._half_width[min(j - 1, last)]],
+        ))
+        gate_s = self._gate_s
+        keep = (gate_s >= start_s - 1e-6) & (gate_s <= end_s + 1e-6)
+        return Route.from_geometry(self._nav, pts, self._waypoints[keep],
+                                   gate_s[keep] - start_s, widths)
+
+    def trim(self, min_length=ROUTE_MIN_LENGTH, max_cuts=3, folds=None):
+        """The longest stretch of this route that does not run back over ground it
+        has already driven, reached by cutting only from its ends.
+
+        A route that folds once does not need a whole new search: each fold is a
+        pair of stretches on the same ground, so it disappears as soon as the route
+        stops where it doubles back (a cut at its end) or starts where the doubled
+        stretch begins (a cut at its front). Each candidate cut is first tested
+        against ``min_length`` - the cheap filter, since a cut leaving less than
+        that is unusable however clean - and only then checked for folds, longest
+        stretch first. Cuts repeat while folds remain. ``folds`` is the route's
+        folds as already found by :meth:`overlaps` (recomputed when not given).
+        None when no combination of end cuts leaves a fold-free stretch of at
+        least ``min_length``."""
+        route = self
+        remaining = route.overlaps() if folds is None else folds
+        for _ in range(max_cuts):
+            if not remaining:
+                break
+            cuts = []
+            for _a_start, a_end, b_start, _b_end in remaining:
+                if b_start >= min_length:
+                    cuts.append((b_start, 0.0, b_start))
+                if route.length - a_end >= min_length:
+                    cuts.append((route.length - a_end, a_end, route.length))
+            cuts.sort(key=lambda cut: -cut[0])
+            for _kept, s0, s1 in cuts:
+                cut = route.sub_route(s0, s1)
+                if cut is None:
+                    continue
+                found = cut.overlaps()
+                if not found:
+                    route, remaining = cut, found
+                    break
+            else:
+                return None
+        return route if route.length >= min_length and not remaining else None
 
     def extend(self, other):
         """This route followed by ``other``, as one route: the two dense

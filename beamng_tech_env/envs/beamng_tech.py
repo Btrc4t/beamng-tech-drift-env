@@ -409,9 +409,13 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         with route_random, so routes stay long and every episode's differs. A goal
         whose route is shorter than ROUTE_MIN_LENGTH (measured on the tail the car
         drives after the start skip, see _apply_route_skip) or doubles back is
-        passed over for the next ranked pin; after ROUTE_PLAN_ATTEMPTS pins the
-        least doubled, longest route found is kept (a short route still works, the
-        episode just ends at the goal). The navigraph is fetched once and cached
+        passed over for the next ranked pin - but a doubled-back route is tried
+        trimmed first: cutting it at the end where it doubles back, or at the front
+        where the doubled stretch begins, usually leaves a clean stretch long
+        enough to drive (core.roads.Route.trim), which costs a few array operations
+        instead of another pathfinding round trip. After ROUTE_PLAN_ATTEMPTS pins
+        the least doubled, longest route found is kept (a short route still works,
+        the episode just ends at the goal). The navigraph is fetched once and cached
         (core.roads.get_navigraph) for the route's geometry. If every attempt
         fails, raise _RoutePlanningFailed so the reset re-runs once (the worst
         case) before giving up - the rig then has no route (no centerline, NaN
@@ -450,8 +454,24 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                 failed = True
                 continue
             folds = route.overlaps()
-            tail = route.tail(ROUTE_SKIP_WAYPOINTS)
-            drive_len = tail.length if tail is not None else route.length
+            if folds:
+                # a fold is a pair of stretches on the same ground, so cutting
+                # the route at one of its ends removes it - far cheaper than
+                # planning a whole new route to another pin (see Route.trim)
+                trimmed = route.trim(ROUTE_MIN_LENGTH, folds=folds)
+                if trimmed is not None:
+                    _dbg(f"reset: route to {goal} doubles back "
+                        f"{len(folds)} time(s) over {route.length:.0f} m; "
+                        f"trimmed to a clean {trimmed.length:.0f} m instead "
+                        "of searching for another route")
+                    route = trimmed
+                    goal = tuple(route.waypoints[-1])
+                    folds = []
+            # the car drives the route from where the start skip cuts it, so the
+            # length that matters is what is left of it after that cut
+            detour = self._leading_detour(route, ROUTE_SKIP_WAYPOINTS, folds)
+            drive_len = route.length if detour is None else (
+                route.length - float(route.gate_s[detour]))
             short = drive_len < ROUTE_MIN_LENGTH
             if not folds and not short:
                 best = (0, 0, -route.length, route, goal)
@@ -491,12 +511,13 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         cos = float(np.clip(np.dot(a, b) / (na * nb), -1.0, 1.0))
         return float(np.degrees(np.arccos(cos)))
 
-    def _leading_detour(self, route, limit):
+    def _leading_detour(self, route, limit, folds=None):
         """The waypoint where the route's opening detour ends: the first waypoint
         (of at most ``limit``) at which the route either turns more than
         ROUTE_SKIP_TURN_ANGLE, or returns to a stretch of ground it has already
-        driven (core.roads.Route.overlaps). None when the route's opening stretch
-        is driven forward from the spawn. Used by _apply_route_skip."""
+        driven (core.roads.Route.overlaps). ``folds`` is the route's folds as
+        already found (recomputed when not given). None when the route's opening
+        stretch is driven forward from the spawn. Used by _apply_route_skip."""
         wps = route.waypoints
         m = wps.shape[0]
         if m < 3:
@@ -506,7 +527,8 @@ class BeamNGTechEnv(BeamNGBaseEnv):
             if self._differential_angle(wps, i) > ROUTE_SKIP_TURN_ANGLE:
                 return i
         gate_s = route.gate_s
-        for fold in sorted(route.overlaps(max_dist=ROUTE_DOUBLE_DIST)):
+        for fold in sorted(route.overlaps(max_dist=ROUTE_DOUBLE_DIST)
+                          if folds is None else folds):
             if fold[0] > float(gate_s[limit]):
                 continue
             # the cut is where the route comes back over the ground it drove
