@@ -28,6 +28,7 @@ from beamng_tech_env.debug import (
     TRACE_LEN,
     DebugWindow,
     DebugWindowWrapper,
+    _full_bev,
     _payload_from,
     _render_frame,
     enqueue_latest,
@@ -226,6 +227,39 @@ def test_render_frame_route_extras():
                                        turn_ahead=turn),
                               make_traces(), L)
         assert frame.shape == (L.height, L.width, 3)
+
+
+def test_full_bev_pads_a_half_image():
+    # a policy that reads only the BEV's forward half (--half-bev) still gets the
+    # whole bird's-eye view in the window: the rows behind the car are padded
+    # empty rather than the image being stretched
+    half = np.full((1, BEV_N // 2, BEV_N), 128, np.uint8)
+    full = _full_bev(half)
+    assert full.shape == (1, BEV_N, BEV_N)
+    assert np.all(full[0, :BEV_N // 2] == 128)
+    assert np.all(full[0, BEV_N // 2:] == 0)
+    assert _full_bev(None) is None
+    assert _full_bev(np.zeros((BEV_N, BEV_N), np.uint8)).shape == (BEV_N, BEV_N)
+    assert _full_bev(np.zeros((4, 1, BEV_N // 2, BEV_N))).shape == (4, 1, BEV_N, BEV_N)
+
+
+def test_render_frame_survives_a_half_bev():
+    """The display thread used to die on a half-BEV observation: the beam rays are
+    derived from a BEV_N grid, so a (1, BEV_N // 2, BEV_N) image raised and the
+    window closed. The payload image is padded out, and a grid the rays cannot be
+    derived from draws the image without the overlay instead of failing the frame.
+    """
+    L = make_layout(960)
+    half = np.full((1, BEV_N // 2, BEV_N), 128, np.uint8)
+    payload = _payload_from(_obs(bev=half), None, 0.0, None)
+    assert payload["bev"].shape == (1, BEV_N, BEV_N)
+    assert payload["bev"][0, BEV_N // 2:].sum() == 0
+    frame = _render_frame(cv2, payload, make_traces(), L)
+    assert frame.shape == (L.height, L.width, 3)
+    # a payload built without the padding still renders: the rays are the only
+    # part that needs the full grid, so they are dropped rather than raising
+    frame = _render_frame(cv2, _payload(bev=half), make_traces(), L)
+    assert frame.shape == (L.height, L.width, 3)
 
 
 def test_update_never_blocks():

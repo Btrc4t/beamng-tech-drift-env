@@ -121,6 +121,28 @@ def enqueue_latest(q, payload):
         q.put_nowait(payload)
 
 
+def _full_bev(bev):
+    """The BEV as the window draws it: always the full (BEV_N, BEV_N) grid.
+
+    A policy handed only the BEV's forward half (--half-bev) still gets the whole
+    bird's-eye view in the window - the env renders it and the rig keeps it (see
+    DebugWindowWrapper._extras). When neither is available (a dummy env, a
+    dataset recorded on the half image), the missing rows behind the car are
+    padded empty: the road outlines, the route and the beams are all keyed on the
+    full grid, so a short image would be stretched and every overlay would land
+    in the wrong place.
+    """
+    if bev is None:
+        return None
+    grid = np.asarray(bev)
+    missing = BEV_N - grid.shape[-2]
+    if missing <= 0:
+        return grid
+    pad = [(0, 0)] * grid.ndim
+    pad[-2] = (0, missing)
+    return np.pad(grid, pad)
+
+
 def _map_window(cv2, title):
     """Make the cv2 window visible so it actually shows.
 
@@ -423,8 +445,14 @@ def _render_frame(cv2, p, traces, L):
         # handed when the observation carries them (--beams), otherwise the
         # LiDAR BEV's own
         beams = p.get("beams")
-        dists = (np.asarray(beams, float) * LIDAR_MAX_DIST if beams is not None
-                 else bev_to_beams(p["bev"]) * LIDAR_MAX_DIST)
+        if beams is not None:
+            dists = np.asarray(beams, float) * LIDAR_MAX_DIST
+        elif p["bev"].shape[-2:] == (BEV_N, BEV_N):
+            dists = bev_to_beams(p["bev"]) * LIDAR_MAX_DIST
+        else:
+            # a BEV the window has no grid to trace rays on: draw the image
+            # without the overlay rather than failing the frame
+            dists = []
         _draw_bev(cv2, frame, p["bev"], dists, L, 0, p.get("road_outlines"),
                   p.get("centerline"), p.get("waypoints"), p.get("road_surface"))
         _label(cv2, frame, "LiDAR BEV", 0, L)
@@ -463,7 +491,7 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
     if bev is None:
         bev = obs.get("bev")
     return {
-        "bev": bev.copy() if bev is not None else None,
+        "bev": _full_bev(bev).copy() if bev is not None else None,
         "road_outlines": (
             [((np.asarray(o[0], float), bool(o[1])) if isinstance(o, (tuple, list))
               else (np.asarray(o, float), True)) for o in outlines]
