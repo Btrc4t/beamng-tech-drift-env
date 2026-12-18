@@ -497,6 +497,19 @@ def obstacle_cells(bev, n=BEV_N_RAW):
     return raised
 
 
+def road_surface_cells(bev):
+    """The cells the route's road is rasterized on, as a boolean grid in the
+    BEV's (row = forward, col = the car's left) convention.
+
+    These are the cells stamped with the corridor band (BEV_CORRIDOR_MIN to
+    BEV_CORRIDOR_MAX), so the surface the beams are measured against is the same
+    road the corridor shows and the on-road test believes in. A frame with no
+    corridor painted at all (no route planned) has no rasterized road, and reads
+    all False: there is then nothing for a beam to stop at."""
+    grid = bev_grid(np.asarray(bev))
+    return (grid >= BEV_CORRIDOR_MIN) & (grid <= BEV_CORRIDOR_MAX)
+
+
 def reset_is_eval():
     """True when reset() runs inside SB3's evaluate_policy: the eval callback
     reuses this env, so those resets interrupt the training episode and are

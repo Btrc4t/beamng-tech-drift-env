@@ -6,13 +6,19 @@ from gymnasium import spaces
 from beamng_tech_env.core.constants import (
     BEAM_FRONT,
     BEAM_REAR,
+    BEV_CORRIDOR_MIN,
     BEV_CURB_LEVEL,
     BEV_N,
     BEV_ROAD_LEVEL,
     LIDAR_MAX_DIST,
     N_BEAMS,
 )
-from beamng_tech_env.core.obs import correct_lidar_bev, downscale_bev, road_levels
+from beamng_tech_env.core.obs import (
+    correct_lidar_bev,
+    downscale_bev,
+    road_levels,
+    road_surface_cells,
+)
 from beamng_tech_env.wrappers import (
     BEAM_ANGLES,
     BeamsWrapper,
@@ -48,6 +54,41 @@ def test_all_road_reads_full_range():
     beams = bev_to_beams(_bev())
     assert beams.shape == (N_BEAMS,)
     assert np.all(beams == 1.0)
+
+
+def test_a_beam_stops_where_the_road_raster_ends():
+    # the corridor the route's road is rasterized with is how far a beam can
+    # stretch: a bearing that runs off that road reports its edge, not the range
+    bev = _bev()
+    bev[0, 24:41, 30:35] = BEV_CORRIDOR_MIN     # the road, ending 11 rows ahead
+    beams = bev_to_beams(bev)
+    assert beams[AHEAD] == _cell_dist(23) / LIDAR_MAX_DIST
+    assert beams[AHEAD] < 1.0
+    # a beam leaving the side of the road stops at that edge too
+    assert 0.0 < beams[5] < 1.0
+    # every bearing is cut, none reads the full range once it is off the road
+    assert (beams < 1.0).all()
+
+
+def test_an_obstacle_on_the_road_beats_the_road_edge():
+    bev = _bev()
+    bev[0, 24:41, 30:35] = BEV_CORRIDOR_MIN
+    edge = bev_to_beams(bev)[AHEAD]
+    row, col = _ahead(5.0)                      # a wall 5 m ahead, on the road
+    bev[0, row, col] = 255
+    beams = bev_to_beams(bev)
+    assert beams[AHEAD] < edge
+    assert beams[AHEAD] > 0.1
+
+
+def test_a_frame_without_a_road_raster_reads_full_range():
+    # no route, no corridor: there is no road raster for the beams to stop at
+    bev = _bev()
+    bev[0, 10:20, 10:20] = BEV_CORRIDOR_MIN     # the corner only
+    assert road_surface_cells(bev).any()
+    frames = np.stack([_bev(), bev])
+    assert np.all(bev_to_beams(frames)[0] == 1.0)
+    assert np.all(bev_to_beams(frames)[1] < 1.0)
 
 
 def test_forward_wall_distance():

@@ -105,7 +105,8 @@ observation (the wrapped env is untouched):
   radial distances (see the module docstring), the first raised LiDAR return
   along each of the 20 bearings, measured on the raw 256x256 grid the point
   cloud is binned into so an edge lands on a boundary 0.3125 m apart. A bearing
-  whose ray meets nothing at all reads 0.
+  whose ray meets nothing reads the full range, and one that runs off the
+  route's road is cut at the edge of that road.
 
 The training commands use `RouteObsWrapper` by default (the BEV image plus
 the route channels); `--beams` swaps the BEV for the beams, and

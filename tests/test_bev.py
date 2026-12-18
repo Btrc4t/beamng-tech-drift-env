@@ -748,7 +748,10 @@ def test_the_corridor_is_never_read_as_an_obstacle():
     bev = draw_route_corridor(
         np.full((1, BEV_N, BEV_N), BEV_ROAD_LEVEL, np.uint8), _corridor())
     assert not obstacle_cells(bev, BEV_N).any()
-    assert np.all(bev_to_beams(bev) == 1.0)
+    # the corridor is not an obstacle, but it is the road the beams run on, so a
+    # bearing that leaves it stops at its edge instead of reading the full range
+    beams = bev_to_beams(bev)
+    assert (0.0 < beams).all() and (beams < 1.0).all()
     # the street level the beams use is still the road, not the painted corridor
     assert road_levels(bev)[0] == BEV_ROAD_LEVEL
 

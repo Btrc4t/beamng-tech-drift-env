@@ -6,7 +6,7 @@ observations from the env:
 - **beams** (BeamsWrapper): 20 radial distances sweeping the whole circle -
   15 above the BEV's horizon row (the half the car is driving into, 12 degrees
   apart) and 5 behind it (36 degrees apart), from the BEV center to the first
-  obstacle. The car is not painted in the BEV (its own body returns are dropped
+  obstacle, cut short where the road the route runs on ends. The car is not painted in the BEV (its own body returns are dropped
   at the point-cloud stage, see obs.lidar_bev), so no car mask is subtracted:
   a return in the car's region is a real obstacle (a wall right at the car's
   edge). A reading is the first return along the beam's centre ray: the grid
@@ -49,7 +49,7 @@ from beamng_tech_env.core.constants import (
     ROUTE_ANGLE_MAX,
     SPEED_TOLERANCE,
 )
-from beamng_tech_env.core.obs import obstacle_cells
+from beamng_tech_env.core.obs import obstacle_cells, road_surface_cells
 
 _CELL = 2.0 * LIDAR_MAX_DIST / BEV_N
 
@@ -95,6 +95,12 @@ def bev_to_beams(bev) -> np.ndarray:
     region is a real obstacle. The beam ignores the cell it lands on (the
     grid center, where the car is) and looks for the next obstacle. A beam
     that hits nothing reads as the full range.
+    A beam only stretches as far as the road it is drawn on: its reading is cut
+    at the distance where its ray leaves the corridor band the route's road is
+    rasterized with (core.obs.road_surface_cells), so a bearing that runs off
+    that road reports the edge of it instead of the full range. A frame with no
+    corridor at all (no route planned) has no road raster to stop at and reads
+    as before.
     """
     bev = np.asarray(bev)
     if bev.shape[-2:] != (BEV_N, BEV_N):
@@ -107,7 +113,15 @@ def bev_to_beams(bev) -> np.ndarray:
     hit[..., _CENTER] = False
     first = hit.argmax(axis=-1)                       # (..., 20)
     ranges = np.where(hit.any(axis=-1), _RADII[first], np.inf)
-    dist = np.where(np.isfinite(ranges), ranges, LIDAR_MAX_DIST)
+
+    surface = road_surface_cells(bev)
+    on = surface[..., _ROWS, _COLS] & _VALID
+    on[..., _CENTER] = True                           # the ray starts under the car
+    off = _VALID & ~on
+    edge = np.where(off.any(axis=-1), _RADII[off.argmax(axis=-1)], LIDAR_MAX_DIST)
+    # no corridor on this frame means no road raster, so nothing cuts the beam
+    edge = np.where(surface.any(axis=(-2, -1))[..., None], edge, LIDAR_MAX_DIST)
+    dist = np.minimum(ranges, edge)
     return (dist / LIDAR_MAX_DIST).astype(np.float32)
 
 
