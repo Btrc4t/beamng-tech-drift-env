@@ -23,6 +23,7 @@ from beamng_tech_env.core.constants import (
     BEV_N,
     BEV_N_RAW,
     BEV_ROAD_LEVEL,
+    BEV_ROAD_LIDAR_MAX,
     BEV_ROAD_Z_HALF,
     BEV_Z_RANGE,
     CAR_LEN,
@@ -698,14 +699,32 @@ def test_the_corridor_is_painted_on_clear_road():
     assert out[0, 20, 29] == BEV_ROAD_LEVEL   # off the road, untouched
 
 
-def test_the_corridor_keeps_a_cell_above_the_street_level():
-    # something standing on the route (a curb, a wall, another car) wins over
-    # the painted corridor: only a cell at or below the street level is stamped
+def test_the_corridor_overrides_a_lidar_reading_below_its_ceiling():
+    """Where the LiDAR and the rasterized road disagree the road wins up to
+    BEV_ROAD_LIDAR_MAX (0.3 m above the street): a curb, a stray return or a
+    road-surface leftover over the street is flattened to the corridor, and only
+    a reading above that keeps its own value."""
     bev = np.full((1, BEV_N, BEV_N), BEV_ROAD_LEVEL, np.uint8)
-    bev[0, 30, 32] = BEV_ROAD_LEVEL + BEV_CURB_LEVEL
+    bev[0, 30, 32] = BEV_ROAD_LEVEL + BEV_CURB_LEVEL   # a 15 cm curb
+    bev[0, 30, 31] = BEV_ROAD_LIDAR_MAX                # right at the ceiling
+    bev[0, 29, 31] = BEV_ROAD_LIDAR_MAX + 1            # just above it
+    bev[0, 31, 31] = round(BEV_ROAD_LEVEL + 0.5 * BEV_LEVELS_PER_M)  # a 50 cm kerb
     out = draw_route_corridor(bev, _corridor())
-    assert out[0, 30, 32] == BEV_ROAD_LEVEL + BEV_CURB_LEVEL
-    assert out[0, 29, 32] == BEV_CORRIDOR_MIN
+    assert out[0, 30, 32] == BEV_CORRIDOR_MIN
+    assert out[0, 30, 31] == 20
+    assert out[0, 29, 31] == BEV_ROAD_LIDAR_MAX + 1
+    assert out[0, 31, 31] == round(BEV_ROAD_LEVEL + 0.5 * BEV_LEVELS_PER_M)
+    assert out[0, 29, 32] == BEV_CORRIDOR_MIN          # clear road beside it
+
+
+def test_the_corridor_keeps_a_reading_above_the_ceiling_as_an_obstacle():
+    from beamng_tech_env.core.obs import obstacle_cells
+
+    bev = np.full((1, BEV_N, BEV_N), BEV_ROAD_LEVEL, np.uint8)
+    bev[0, 30, 32] = BEV_ROAD_LIDAR_MAX + 1
+    out = draw_route_corridor(bev, _corridor())
+    assert obstacle_cells(out, BEV_N)[30, 32]
+    assert not obstacle_cells(out, BEV_N)[29, 32]
 
 
 def test_the_corridor_stays_inside_the_street_band():

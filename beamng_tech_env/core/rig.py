@@ -1180,9 +1180,10 @@ class VehicleRig:
         # the road the route runs on painted on the BEV as a gradient: the cells
         # the centerline runs through read BEV_CORRIDOR_MIN and the cells at the
         # edge of that road read BEV_CORRIDOR_MAX, so the policy sees the line it
-        # is meant to follow and how close the edge of the road is. A cell reading
-        # above the street level - a curb, a wall, another car on the route -
-        # keeps its LiDAR value, so the corridor never hides an obstacle
+        # is meant to follow and how close the edge of the road is. Where the
+        # LiDAR and that raster disagree the raster wins up to BEV_ROAD_LIDAR_MAX
+        # (140, about 0.3 m above the street): only a reading above it keeps its
+        # value, so the corridor still shows what stands higher than a curb
         corridor = self._route_corridor(self.vehicle.state, angle)
         if corridor is not None:
             bev = draw_route_corridor(bev, corridor)

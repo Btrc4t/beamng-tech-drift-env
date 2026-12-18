@@ -36,6 +36,7 @@ from beamng_tech_env.core.constants import (
     ROUTE_PLAN_ATTEMPTS,
     ROUTE_SKIP_TURN_ANGLE,
     ROUTE_SKIP_WAYPOINTS,
+    SPAWN_ROUTE_OFFSET_M,
     STEERING_AXES,
     STEP_TIMEOUT,
     TCOM_PORT,
@@ -209,16 +210,17 @@ class BeamNGTechEnv(BeamNGBaseEnv):
             spawn_pos, spawn_quat, spawn_desc = self._spawn_pose(nav)
         # plan the route before spawning, skip its leading segment (the game's
         # pathfinding can start by running back over ground the route already
-        # covered, see _apply_route_skip), then re-orient the spawn to face the
-        # direction of the tail's first stretch of centerline (see
-        # _orient_to_route): the car sits on the first route point (the route
-        # starts at the spawn) and faces along the route, whatever the
+        # covered, see _apply_route_skip), move the car a metre down the route
+        # (see _spawn_on_route) and re-orient the spawn to face the direction of
+        # the tail's first stretch of centerline (see _orient_to_route): the car
+        # sits at the route's start and faces along the route, whatever the
         # checkpoint/waypoint's own orientation was. A missing route keeps the
         # (already add_vehicle-convention) pose.
         self._plan_route(spawn_pos)
         spawn_pos, route_skipped = self._apply_route_skip(spawn_pos)
         if route_skipped:
             spawn_desc += f" +route{self._route_skip_count}"
+        spawn_pos = self._spawn_on_route(spawn_pos)
         spawn_quat = self._orient_to_route(spawn_pos, spawn_quat)
         # remember where this episode spawned from, for the TB callback
         self._reset_spawn = spawn_desc
@@ -295,8 +297,9 @@ class BeamNGTechEnv(BeamNGBaseEnv):
 
     def _orient_to_route(self, spawn_pos, spawn_quat):
         """A spawn quaternion (add_vehicle convention) facing along the route:
-        the car is placed on the first route point (the route starts at the
-        spawn) and turned to the direction of the route's first stretch, read
+        the car is placed at the route's start (a metre down it, see
+        _spawn_on_route) and turned to the direction of the route's first
+        stretch, read
         off the centerline (Route.start_direction, ROUTE_ORIENT_DIST metres of
         it) rather than off the second waypoint - waypoints are a few metres
         apart plus one at every planned graph node, so the next one can sit
@@ -608,6 +611,27 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         _dbg(f"reset: route skip: {skipped} waypoints "
             f"treated as passed (route {route.length:.0f} m)")
         return tuple(route.waypoints[0]), True
+
+    def _spawn_on_route(self, spawn_pos):
+        """The spawn moved ``SPAWN_ROUTE_OFFSET_M`` metres down the route.
+
+        The spawn pose is the route's first point, and the route's road surface -
+        the raster the on-road test reads (see core.roads.Route.road_surface) -
+        starts there, so a car dropped exactly on it has no road behind it: on a
+        banked or sloping pin gravity alone slides it past that edge in a single
+        step and the episode is reset before the car has done anything (see
+        _off_road_steps). One centerline step further along puts road on both
+        sides of the car. Only the plan moves: the centerline points sit on the
+        road surface while add_vehicle places the vehicle's reference point above
+        it, so the spawn's own height is kept. A spawn with no route, or a route
+        too short to step along, stays where it is."""
+        route = self.rig.route
+        if route is None:
+            return spawn_pos
+        point = route.point_at(SPAWN_ROUTE_OFFSET_M)
+        if point is None:
+            return spawn_pos
+        return (float(point[0]), float(point[1]), float(spawn_pos[2]))
 
     def _show_route_in_game(self):
         """Show the planned route in-game with the game's own navigation

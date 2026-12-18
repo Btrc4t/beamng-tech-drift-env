@@ -120,6 +120,15 @@ WAYPOINT_DEBUG_MAX_DIST = 100.0  # (m of route)
 ROUTE_SKIP_WAYPOINTS = 29
 # the waypoint turn (deg) that counts as the end of the backwards segment
 ROUTE_SKIP_TURN_ANGLE = 90.0
+# how far (metres of route) down the route the car is placed at the start of an
+# episode. The spawn pose is the route's first point, and the route's road
+# surface - the raster the on-road test reads (see Route.road_surface) - starts
+# there, so a car dropped exactly on it has nothing behind it: on a banked or
+# sloping pin gravity alone slides it past that edge in a single step and the
+# episode is reset before the car has done anything (see
+# OFFROAD_TERMINATION_STEPS). A metre down the centerline puts road on both
+# sides of the car (see BeamNGTechEnv._spawn_on_route)
+SPAWN_ROUTE_OFFSET_M = 1.0  # (m of route)
 # how close (metres) two stretches of the same route have to be for the route to
 # be counted as running back over ground it already ran through. The car's BEV
 # scan reaches LIDAR_MAX_DIST metres in every direction, so stretches further
@@ -291,9 +300,12 @@ REWARD_MIN_PER_STEP = 0.05  # mean reward per step below which the episode ends
 # respawning to. 0 always resumes at the pose the episode ended in, 1 always
 # starts the next episode on a fresh pin of the road network
 IDLE_SPAWN_CHANGE_CHANCE = 0.05  # probability, per idle-truncated episode
-# off-road: the total reward is scaled down while the car is off the road (the
-# env's on_road determination is False).
-OFFROAD_REWARD_MULT = 0.2
+# off-road: a step taken while the car is off the road the route runs on (the
+# env's on_road determination is False) pays nothing at all - the route terms,
+# the driving bonus and the damage penalty are all multiplied by this, and 0
+# makes an off-road step worth nothing. Raising it above 0 gives an off-road
+# step back some of its reward
+OFFROAD_REWARD_MULT = 0.0
 # reversing (the drift data's ``reversing`` flag) replaces the reward instead of
 # scaling it: a car moving backwards can't make route progress, so its reward is
 # how much the attack angle on the centerline closed this step (see
@@ -474,6 +486,13 @@ BEV_CORRIDOR_MAX = 32  # uint8: the edge of the route's road
 # cell above it is a curb, a wall or another car, and neither is the street.
 BEV_ROAD_Z_BAND = 1.0  # (m)
 BEV_ROAD_Z_HALF = round(BEV_ROAD_Z_BAND / 2.0 * BEV_LEVELS_PER_M)  # levels
+# when the LiDAR and the rasterized road disagree, the road wins up to this
+# reading (0-255 scale): a cell the route corridor is painted on keeps its own
+# LiDAR value only above it, so a stray return, a low curb or a road-surface
+# leftover over the street is flattened to the road while anything taller still
+# shows. 140 is about 0.3 m above the street, so a return has to stand higher
+# than a curb to be taken as a real obstacle
+BEV_ROAD_LIDAR_MAX = 140  # uint8: the highest reading the road raster covers
 # a return this far above the street level is a real obstacle rather than a
 # road-surface leftover: a curb (10-20 cm), a wall's base, a tree branch. The
 # road correction flattens road cells below it and keeps everything at or above
@@ -554,7 +573,7 @@ ROUTE_SURFACE_MERGE = 0.5  # (m)
 ROUTE_SURFACE_DEFAULT_HALF_WIDTH = 3.0  # (m)
 # an agent-driven episode ends when the car has been off the road the route runs
 # on for this many steps in a row: it is no longer driving the road it was given,
-# and its reward is already multiplied down by OFFROAD_REWARD_MULT while it is.
+# and its reward is already 0 while it is.
 # The few steps of grace keep a single frame at a road edge, or a joint where the
 # rasterized surface is narrower than the real road, from ending an episode.
 OFFROAD_TERMINATION_STEPS = 4  # steps (0.2 s at FPS)

@@ -2404,7 +2404,7 @@ class Route:
         pos = np.asarray(pos, float)[:2]
         return float(polyline_distances(self._centerline[:, :2], [pos])[0])
 
-    def _point_at(self, s):
+    def point_at(self, s):
         """The point on the route's polyline ``s`` metres of arc from its start,
         clamped to the route's ends."""
         pts = self._pts
@@ -2453,7 +2453,7 @@ class Route:
         # ahead of it is the one it is really driving along
         span = min(ROUTE_ORIENT_DIST, float(cum[-1]) - s)
         if span > 0.0:
-            ahead = self._point_at(s + span) - self._point_at(s)
+            ahead = self.point_at(s + span) - self.point_at(s)
             n = float(np.linalg.norm(ahead))
             if n >= 1e-9:
                 return ahead / n
@@ -2483,7 +2483,7 @@ class Route:
         if pts.shape[0] < 2:
             return None
         target = min(float(dist), float(cum[-1]))
-        d = self._point_at(target) - pts[0]
+        d = self.point_at(target) - pts[0]
         n = float(np.linalg.norm(d))
         if n < 1e-6:
             return self.tangent(pts[0], target)
@@ -2793,8 +2793,8 @@ class Route:
         j = int(np.searchsorted(cum, end_s, side="left"))
         i = min(max(i, 1), cl.shape[0] - 1)
         j = max(j, i)
-        pts = np.vstack((self._point_at(start_s), cl[i:j],
-                         self._point_at(end_s)))
+        pts = np.vstack((self.point_at(start_s), cl[i:j],
+                         self.point_at(end_s)))
         if pts.shape[0] < 2:
             return None
         last = cl.shape[0] - 1

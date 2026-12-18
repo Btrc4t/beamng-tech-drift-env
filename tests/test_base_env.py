@@ -222,6 +222,37 @@ def test_a_human_driving_off_the_road_is_not_cut_off():
         env.close()
 
 
+def test_the_spawn_sits_a_metre_down_the_route():
+    """The spawn is moved a metre along the route rather than dropped on its
+    first point: the route's road surface starts there, so a car exactly on it
+    has nothing behind it and gravity alone can slide it off the edge in one
+    step, resetting the episode before the car has done anything."""
+    from beamng_tech_env.core.constants import SPAWN_ROUTE_OFFSET_M
+    from beamng_tech_env.core.rig import VehicleRig
+    from beamng_tech_env.core.roads import Route
+    from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
+
+    rig = VehicleRig()
+    rig.set_route(Route.from_geometry(
+        None, [(x, 0.0, 0.0) for x in range(21)]))
+    env = object.__new__(BeamNGTechEnv)
+    env.rig = rig
+
+    spawn = env._spawn_on_route((0.0, 0.0, 0.6))
+    assert spawn[0] == pytest.approx(SPAWN_ROUTE_OFFSET_M)
+    assert spawn[1] == pytest.approx(0.0)
+    assert spawn[2] == 0.6  # the car's own height, not the road's
+
+    surface = rig.route.road_surface()
+    assert not surface.contains((-1.0, 0.0, 0.0))     # behind the route's start
+    assert surface.contains((spawn[0] - 0.5, 0.0, 0.0))  # road to slide back onto
+
+    # with no route there is nothing to move along: the pose is kept
+    bare = object.__new__(BeamNGTechEnv)
+    bare.rig = VehicleRig()
+    assert bare._spawn_on_route((3.0, 4.0, 5.0)) == (3.0, 4.0, 5.0)
+
+
 def _drift_state(angle_deg, kph=50.0, time=0.0, pos=(0.0, 0.0, 0.5)):
     """A State snapshot drifting ``angle_deg`` off the heading: the heading is
     +X and the velocity is rotated by the angle, so drift_from_state reports it."""
@@ -1206,9 +1237,10 @@ def test_any_damage_suppresses_every_other_reward():
     assert comps["wp_delta"] == pytest.approx(0.5)
     assert comps["speed_factor"] == 1.0
 
-    # a hit off the road is still scaled down like any other step
+    # a hit off the road pays nothing at all
     total, comps = compute_reward(5.0, 200.0, 100.0, offroad=True)
-    assert total == pytest.approx(-0.5 * OFFROAD_REWARD_MULT)
+    assert comps["dmg_reward"] == pytest.approx(-0.5)
+    assert total == 0.0
 
     # the smallest damage still counts as a hit
     total, comps = compute_reward(5.0, 200.0, 0.01, wp_delta=0.5)
@@ -1252,13 +1284,13 @@ def test_a_step_under_way_gets_the_fixed_driving_bonus():
     assert comps["drive_reward"] == pytest.approx(DRIVING_REWARD)
     assert total == pytest.approx(DRIVING_REWARD)
 
-    # it rides on top of the route terms and is not scaled by being off the road
+    # off-road the step pays nothing, driving bonus included
     total, comps = compute_reward(5.0, 200.0, 0.0, wp_delta=0.5, airspeed=60.0,
                                   ideal_speed=60.0, throttle=1.0, gear=4,
                                   offroad=True)
-    route_total = (comps["drift_reward"] + comps["distance_reward"]
-                   + comps["speed_reward"]) * comps["reward_mult"]
-    assert total == pytest.approx(route_total + DRIVING_REWARD)
+    assert comps["drive_reward"] == pytest.approx(DRIVING_REWARD)
+    assert comps["reward_mult"] == OFFROAD_REWARD_MULT == 0.0
+    assert total == 0.0
 
     # in neutral, or with the pedal shut, the step earns nothing
     total, comps = compute_reward(0.0, 0.0, 0.0, airspeed=0.5, throttle=0.0, gear=1)
@@ -1596,9 +1628,10 @@ def test_reversing_reward_is_the_alignment_gain():
         total, comps = step(120.0, 80.0, reversing=True, dmg_delta=-2000.0)
         assert comps["dmg_reward"] == 0.0
         assert total == pytest.approx(ALIGN_REWARD_RATE * 40.0)
-        # off-road reversing scales the alignment gain down
+        # off-road: nothing is paid, reversing included
         total, comps = step(120.0, 80.0, reversing=True, on_road=False)
-        assert total == pytest.approx(ALIGN_REWARD_RATE * 40.0 * OFFROAD_REWARD_MULT)
+        assert comps["align_reward"] == pytest.approx(ALIGN_REWARD_RATE * 40.0)
+        assert total == 0.0
         # no route (NaN attack angle): no alignment reward
         total, comps = step(float("nan"), 70.0, reversing=True)
         assert comps["attack_delta"] == 0.0
