@@ -445,22 +445,41 @@ def roadsensor_to_bev(reading, pos, n=BEV_N, range_m=LIDAR_MAX_DIST,
     return _rasterize_centerline(mids, hws, pos, n, range_m, fwd, left)
 
 
+def _segment_steps(a, b, spacing, max_seglen=None):
+    """The parameters (0..1) at which every segment ``a[i] -> b[i]`` is sampled,
+    about ``spacing`` metres of arc apart.
+
+    Every segment is sampled at the densest rate needed (the ``max_k`` of the
+    longest input segment), so shorter segments are over-sampled (harmless - the
+    rasterizer is accurate to the sampling spacing, well below the cell size) and
+    no per-segment Python loop is needed.
+
+    ``max_seglen`` (metres) is the longest segment's length; None (the default)
+    computes it from the inputs. The per-step callers pass None: the global
+    network max would set the sampling density from the longest road in the whole
+    map (a 460 m highway) and over-sample the short nearby segments 10x+ (3690
+    samples where 360 suffice), and the one sync is far cheaper than that
+    over-sampling."""
+    a = np.asarray(a, float)
+    b = np.asarray(b, float)
+    if a.shape[0] == 0:
+        return np.empty(0, float)
+    if max_seglen is None:
+        max_seglen = float(np.linalg.norm(b - a, axis=1).max())
+    return np.linspace(0.0, 1.0, max(2, int(np.ceil(max_seglen / spacing)) + 1))
+
+
+def _lerp_segments(a, b, t):
+    """The value each per-segment array takes at the parameters ``t``: ``a[i]``
+    at one end of segment ``i``, ``b[i]`` at the other, varied linearly along it.
+    ``a`` and ``b`` are (N, ...) and the result is (N, len(t), ...)."""
+    return a[:, None, :] + t[None, :, None] * (b[:, None, :] - a[:, None, :])
+
+
 def _sample_segments(a, b, ha, hb, spacing, max_seglen=None):
     """Sample each segment (``a[i]`` -> ``b[i]``, half-width ``ha[i]`` ->
     ``hb[i]``) into a dense centerline + local half-width, ~``spacing`` arc
     length between points (the half-width varies linearly along the segment).
-
-    Every segment is sampled at the densest rate needed (the ``max_k`` of the
-    longest input segment), so shorter segments are over-sampled (harmless -
-    the rasterizer is accurate to the sampling spacing, well below the cell
-    size) and no per-segment Python loop is needed.
-
-    ``max_seglen`` (metres) is the longest segment's length; None (the
-    default) computes it from the inputs. The per-step callers
-    pass None: the global network max would set the sampling density from the
-    longest road in the whole map (a 460 m highway) and over-sample the short
-    nearby segments 10x+ (3690 samples where 360 suffice), and the one sync is
-    far cheaper than that over-sampling.
 
     Returns ``(mids (N, 2), hws (N,))`` over all segments."""
     a = np.asarray(a, float)
@@ -469,16 +488,10 @@ def _sample_segments(a, b, ha, hb, spacing, max_seglen=None):
     hb = np.asarray(hb, float)
     if a.shape[0] == 0:
         return np.empty((0, 2), float), np.empty(0, float)
-    if max_seglen is None:
-        seglen = np.linalg.norm(b - a, axis=1)                       # (N,)
-        max_seglen = float(seglen.max())
-    max_k = max(2, int(np.ceil(max_seglen / spacing)) + 1)
-    t = np.linspace(0.0, 1.0, max_k)                             # (max_k,)
-    mids = a[:, None, :2] + t[None, :, None] \
-        * (b[:, None, :2] - a[:, None, :2])                    # (N, max_k, 2)
-    hws = ha[:, None] + t[None, :] * (hb[:, None] - ha[:, None])  # (N, max_k)
-    return mids.reshape(-1, 2), hws.reshape(-1)
-
+    t = _segment_steps(a, b, spacing, max_seglen)
+    mids = _lerp_segments(a[:, :2], b[:, :2], t).reshape(-1, 2)
+    hws = _lerp_segments(ha[:, None], hb[:, None], t).reshape(-1)
+    return mids, hws
 
 def _point_seg_dist_2d(p, a, b):
     """The distance from point ``p`` (2-D) to each segment ``a[i] -> b[i]``
@@ -898,15 +911,10 @@ class Navigraph:
         aa, bb = a[sel], b[sel]
         # the same dense centerline as to_bev, plus each sample's height
         # (linear along the segment)
-        seglen = np.linalg.norm(bb - aa, axis=1)
-        max_k = max(2, int(np.ceil(seglen.max() / spacing)) + 1)
-        t = np.linspace(0.0, 1.0, max_k)
-        mids = (aa[:, None, :2] + t[None, :, None]
-                * (bb[:, None, :2] - aa[:, None, :2])).reshape(-1, 2)
-        hws = (ha[sel][:, None] + t[None, :]
-               * (hb[sel][:, None] - ha[sel][:, None])).reshape(-1)
-        zs = (aa[:, None, 2:3] + t[None, :, None]
-              * (bb[:, None, 2:3] - aa[:, None, 2:3])).reshape(-1)
+        t = _segment_steps(aa, bb, spacing)
+        mids = _lerp_segments(aa[:, :2], bb[:, :2], t).reshape(-1, 2)
+        hws = _lerp_segments(ha[sel][:, None], hb[sel][:, None], t).reshape(-1)
+        zs = _lerp_segments(aa[:, 2:3], bb[:, 2:3], t).reshape(-1)
         cell = 2.0 * range_m / n
         # sample centers in grid units (col 0 = far left, row 0 = forward)
         d = mids - pos[:2]
