@@ -674,6 +674,24 @@ def test_downscale_rejects_a_grid_that_does_not_divide():
         downscale_bev(np.zeros((BEV_N + 1, BEV_N + 1)))
 
 
+def test_binning_at_the_obs_size_matches_pooling_the_raw_grid():
+    """The rig bins the cloud straight onto the observation grid rather than
+    binning it at BEV_N_RAW and pooling it: every raw cell sits inside exactly
+    one observation cell, so the max over a block is the max of the same returns."""
+    state = {"pos": [0.0, 0.0, 0.0], "dir": [1.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0]}
+    drift = {"angle": 0.0, "scoreAdded": 0.0, "reversing": False}
+    rng = np.random.default_rng(1)
+    cloud = np.column_stack([rng.uniform(-39.0, 39.0, 4000),
+                             rng.uniform(-39.0, 39.0, 4000),
+                             rng.uniform(0.0, 2.0, 4000)]).astype(np.float32)
+    pooled = downscale_bev(lidar_bev(cloud, state, drift, n=BEV_N_RAW,
+                                     in_car_frame=True))
+    direct = lidar_bev(cloud, state, drift, n=BEV_N, in_car_frame=True)
+    assert np.allclose(np.nan_to_num(pooled, nan=-1.0),
+                       np.nan_to_num(direct, nan=-1.0))
+    assert int(np.isnan(direct).sum()) == int(np.isnan(pooled).sum())
+
+
 # -- draw_route_corridor (the route's road painted on the BEV) ----------
 
 

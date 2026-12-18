@@ -267,9 +267,11 @@ def lidar_bev(pc, state, drift, n=BEV_N_RAW, range_m=LIDAR_MAX_DIST, rot=None,
     already has this step's angle (the rig caches it per step, the damage
     freeze included); it is derived from ``drift`` and ``gear`` when omitted.
 
-    ``n`` is the grid size: the default is the LiDAR's own BEV_N_RAW grid, and
-    what the policy sees is the downscale of it (downscale_bev, applied by the
-    caller in core.rig.get_obs).
+    ``n`` is the grid size: the default is the LiDAR's own BEV_N_RAW grid. The
+    observation is built by binning the cloud straight at BEV_N (see core.rig
+    and :func:`downscale_bev`): pooling a finer grid takes the highest return in
+    every block, and every finer cell sits inside exactly one coarser cell, so
+    binning at the coarser size gives the same grid without building the fine one.
 
     ``street_z`` is the z of the local street level (the road surface under the
     car) in the BEV frame, metres relative to the car's position; 0 (the
@@ -312,9 +314,12 @@ def lidar_bev(pc, state, drift, n=BEV_N_RAW, range_m=LIDAR_MAX_DIST, rot=None,
     m = (ix >= 0) & (iy >= 0) & (ix < n) & (iy < n) & (z <= street_z + BEV_MAX_HEIGHT)
     cell = (n - 1 - iy[m]) * n + ix[m]
     # the height as an observation level, floored at BEV_MIN_LEVEL so a LiDAR
-    # reading can never reach the values the route line is painted with
+    # reading can never reach the values the route line is painted with. It is
+    # kept in the grid's own dtype: maximum.at only runs its fast loop when the
+    # values match the array it scatters into, and a float64 value into a
+    # float32 array makes it cast element by element
     h = np.clip((z[m] - street_z + BEV_DOWN_RANGE) * BEV_LEVELS_PER_M
-                + BEV_MIN_LEVEL, BEV_MIN_LEVEL, BEV_LEVELS) / BEV_LEVELS
+                + BEV_MIN_LEVEL, BEV_MIN_LEVEL, BEV_LEVELS).astype(np.float32) / BEV_LEVELS
     # max height per cell in one O(N) pass via an unbuffered ufunc;
     # ~3-4x faster than argsort + unique + reduceat on a full point cloud
     out_flat = np.full(n * n, -np.inf, np.float32)
@@ -342,8 +347,10 @@ def downscale_bev(grid, n=BEV_N):
     if k == 1:
         return grid
     blocks = grid.reshape(grid.shape[:-2] + (n, k, n, k))
-    # NaN means "no return", so a block counts only if it holds at least one
-    pooled = np.where(np.isfinite(blocks), blocks, -np.inf).max(axis=(-1, -3))
+    # NaN means "no return", so a block counts only if it holds at least one,
+    # and the fill keeps the grid's dtype so the pooling stays in one pass
+    pooled = np.where(np.isfinite(blocks),
+                      blocks, np.asarray(-np.inf, blocks.dtype)).max(axis=(-1, -3))
     return np.where(np.isfinite(pooled), pooled, np.nan)
 
 

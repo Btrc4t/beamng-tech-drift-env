@@ -15,7 +15,6 @@ from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
     ANGLE_MAX,
     BEV_N,
-    BEV_N_RAW,
     CAR_Z_HI,
     CAR_Z_LO,
     DEFAULT_STEERING_WHEEL_LOCK,
@@ -36,7 +35,6 @@ from beamng_tech_env.core.obs import (
     car_bev_rotation,
     car_body_box,
     derive_imu,
-    downscale_bev,
     draw_route_corridor,
     drift_from_state,
     lidar_bev,
@@ -1169,14 +1167,15 @@ class VehicleRig:
         # car-body mask, and caches the street level in self._street_z, the
         # zero of the BEV's height range
         pc = self._remove_road_surface(self.poll_lidar_points(), rot, drift)
-        # the LiDAR bins its cloud into the 256x256 grid and the observation
-        # is the pooling of that grid down to BEV_N (obs.downscale_bev): the
-        # highest return in every block, so a thin wall covering only part
-        # of a cell still reads as an obstacle
-        raw_bev = lidar_bev(
-            pc, self.vehicle.state, drift, n=BEV_N_RAW, rot=rot,
+        # the LiDAR cloud is binned straight onto the observation grid: pooling
+        # the finer BEV_N_RAW grid down to BEV_N takes the highest return in every
+        # block, and every finer cell falls inside one coarser cell, so binning at
+        # BEV_N gives exactly the same grid without building the fine one - a thin
+        # wall covering only part of a cell still reads as an obstacle
+        bev_grid = lidar_bev(
+            pc, self.vehicle.state, drift, n=BEV_N, rot=rot,
             rotation_angle=angle, in_car_frame=True, street_z=self._street_z)
-        bev = bev_to_obs(downscale_bev(raw_bev))
+        bev = bev_to_obs(bev_grid)
         # the road the route runs on painted on the BEV as a gradient: the cells
         # the centerline runs through read BEV_CORRIDOR_MIN and the cells at the
         # edge of that road read BEV_CORRIDOR_MAX, so the policy sees the line it
