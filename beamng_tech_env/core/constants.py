@@ -467,6 +467,13 @@ BEV_LEVELS_PER_M = (BEV_LEVELS - BEV_MIN_LEVEL) / (BEV_Z_RANGE + BEV_DOWN_RANGE)
 # sees can be mistaken for it
 BEV_CORRIDOR_MIN = 8   # uint8: the route centerline itself
 BEV_CORRIDOR_MAX = 32  # uint8: the edge of the route's road
+# how far off the street a cell can read and still be stamped with the corridor:
+# a route running on an elevated street (a bridge, a ramp) is not the ground
+# under it, so the corridor is rasterized only on the metre of height centred on
+# the street level. A cell below it is a ditch or the ground under a bridge, a
+# cell above it is a curb, a wall or another car, and neither is the street.
+BEV_ROAD_Z_BAND = 1.0  # (m)
+BEV_ROAD_Z_HALF = round(BEV_ROAD_Z_BAND / 2.0 * BEV_LEVELS_PER_M)  # levels
 # a return this far above the street level is a real obstacle rather than a
 # road-surface leftover: a curb (10-20 cm), a wall's base, a tree branch. The
 # road correction flattens road cells below it and keeps everything at or above

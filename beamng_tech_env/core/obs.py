@@ -23,6 +23,7 @@ from beamng_tech_env.core.constants import (
     BEV_N,
     BEV_N_RAW,
     BEV_ROAD_LEVEL,
+    BEV_ROAD_Z_HALF,
     CAR_LEN,
     CAR_MASK_LAG_MAX,
     CAR_MASK_LAG_S,
@@ -455,19 +456,23 @@ def draw_route_corridor(bev, corridor):
 
     ``corridor`` is a uint8 (n, n) grid of levels (roads.RoadSurface.corridor_grid:
     BEV_CORRIDOR_MIN on the centerline, BEV_CORRIDOR_MAX at the edge of the road,
-    0 off it), or a matching batch of them. A cell is painted only where the BEV
-    reads at or below the frame's street level: an empty road, or a return at or
-    under the street. A cell that reads above it is something standing on the
-    route - a curb, a wall, another car - and keeps its LiDAR value, so the
-    corridor never hides an obstacle the beams can see. ``bev`` is a uint8
-    (1, n, n) BEV or a batch of them; the result has the same shape.
+    0 off it), or a matching batch of them. A cell is painted only inside the
+    street's Z band, BEV_ROAD_Z_BAND metres centred on the frame's street level:
+    a route running on an elevated street (a bridge, a ramp) is not the ground
+    under it, so a cell deeper than half that band is not street and keeps its
+    LiDAR value. A cell at or above the curb level is something standing on the
+    route - a curb, a wall, another car - and keeps it too, so the corridor never
+    hides an obstacle the beams can see. ``bev`` is a uint8 (1, n, n) BEV or a
+    batch of them; the result has the same shape.
     """
     bev = np.asarray(bev)
     grid = bev_grid(bev)
     levels = np.asarray(corridor, np.uint8)
     if levels.ndim == 2 and grid.ndim == 3:
         levels = np.broadcast_to(levels, grid.shape)
-    painted = (levels > 0) & (grid <= road_levels(grid)[..., None, None])
+    street = road_levels(grid)[..., None, None]
+    painted = ((levels > 0) & (grid >= street - BEV_ROAD_Z_HALF)
+               & (grid < street + BEV_CURB_LEVEL))
     out = grid.copy()
     out[painted] = levels[painted]
     return out[..., None, :, :] if bev.ndim == 4 else out[None, ...]

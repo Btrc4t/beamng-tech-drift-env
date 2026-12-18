@@ -23,6 +23,7 @@ from beamng_tech_env.core.constants import (
     BEV_N,
     BEV_N_RAW,
     BEV_ROAD_LEVEL,
+    BEV_ROAD_Z_HALF,
     BEV_Z_RANGE,
     CAR_LEN,
     CAR_MASK_LAG_MAX,
@@ -707,12 +708,24 @@ def test_the_corridor_keeps_a_cell_above_the_street_level():
     assert out[0, 29, 32] == BEV_CORRIDOR_MIN
 
 
-def test_the_corridor_covers_a_cell_below_the_street_level():
-    # ground under the road reads below the level, so the corridor still shows there
-    bev = np.full((1, BEV_N, BEV_N), 60, np.uint8)
-    out = draw_route_corridor(bev, _corridor())
-    assert out[0, 30, 32] == BEV_CORRIDOR_MIN
-    assert out[0, 30, 29] == 60
+def test_the_corridor_stays_inside_the_street_band():
+    """A route running on an elevated street is not stamped on the ground under
+    it: only cells inside the street's Z band get the corridor, and a cell deeper
+    than half of BEV_ROAD_Z_BAND below the frame's street level keeps its value."""
+    corridor = np.zeros((BEV_N, BEV_N), np.uint8)
+    corridor[20:24, 30:35] = BEV_CORRIDOR_MIN
+    bev = np.full((1, BEV_N, BEV_N), BEV_ROAD_LEVEL, np.uint8)
+    bev[0, 20:24, 30:35] = BEV_MIN_LEVEL   # the ground under the elevated route
+    out = draw_route_corridor(bev, corridor)
+    assert (out[0, 20:24, 30:35] == BEV_MIN_LEVEL).all()
+    # the edge of the band is still street, one level under it is not
+    inside = BEV_ROAD_LEVEL - BEV_ROAD_Z_HALF
+    bev[0, 22, 32] = inside
+    out = draw_route_corridor(bev, corridor)
+    assert out[0, 22, 32] == BEV_CORRIDOR_MIN
+    assert out[0, 20, 32] == BEV_MIN_LEVEL
+    bev[0, 22, 32] = inside - 1
+    assert draw_route_corridor(bev, corridor)[0, 22, 32] == inside - 1
 
 
 def test_the_corridor_is_below_every_lidar_reading():
@@ -722,7 +735,9 @@ def test_the_corridor_is_below_every_lidar_reading():
     obs = render([[10.0, 0.0, -20.0], [10.0, 5.0, 0.0]])
     assert obs.min() > BEV_CORRIDOR_MAX
     out = draw_route_corridor(obs[None, ...], _corridor())
-    assert (out[0, 20:40, 32] == BEV_CORRIDOR_MIN).all()
+    stamped = out[0, 20:40, 32]
+    assert (stamped[stamped > BEV_CORRIDOR_MAX] == BEV_MIN_LEVEL).all()
+    assert (stamped[stamped <= BEV_CORRIDOR_MAX] == BEV_CORRIDOR_MIN).all()
     assert out[0].min() == BEV_CORRIDOR_MIN
 
 
