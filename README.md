@@ -61,9 +61,9 @@ The constructor takes:
 The action is a flat vector: one `[0, 1]` steering axis per direction (left and
 right), one `[0, 1]` brake pedal, one `[0, 1]` parking-brake pedal, and one
 `[0, 1]` value per allowed gear - reverse and gears 1-4. The larger steering
-axis sets the direction and the difference between the two sets how far, so the
-wheel lands at `(max - min)` times the car's wheel lock towards the winning side
-and an equal pair leaves it centred; the whole range from full left to full right
+axis is the one applied, at its own value, so the wheel lands at `max(left,
+right)` times the car's wheel lock towards the side that has it and an equal
+pair leaves it centred; the whole range from full left to full right
 is reachable in one step. There is no separate throttle pedal: the gear value
 that selects a gear also carries the throttle, with its engaged band from
 `GEAR_ENGAGE` (0.2) up to 1.0 stretched over the whole 0-1 pedal range, so a

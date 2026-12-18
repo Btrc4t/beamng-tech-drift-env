@@ -60,9 +60,9 @@ def make_action_space():
     """The drive action space: [steering, brake, parkingbrake, gears].
 
     Steering is one [0, 1] value per direction (see
-    constants.steering_position_from_action): the larger axis sets the direction
-    and the difference between the two sets how far, so equal values leave the
-    wheel centred. The gears are one [0, 1] value per allowed gear (reverse,
+    constants.steering_position_from_action): the larger axis is the one applied,
+    at its own value, so equal values leave the wheel centred. The gears are one
+    [0, 1] value per allowed gear (reverse,
     1st-4th); the gear with the max value is selected, and all zeros means
     neutral (see constants.action_to_gear). That same gear value is the throttle
     once it reaches GEAR_ENGAGE, with the band [GEAR_ENGAGE, 1.0] spanning the

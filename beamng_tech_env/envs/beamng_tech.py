@@ -919,11 +919,10 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         t_step = time.perf_counter()
         action = np.asarray(action, dtype=np.float32)
         # steering is one [0, 1] value per direction (see
-        # constants.steering_position_from_action): the larger axis sets the
-        # direction and the difference between the two sets how far, so an equal
-        # pair leaves the wheel centred. The resulting angle is sent to the game
-        # normalised by the car's steering wheel lock, the convention tcom
-        # Control uses.
+        # constants.steering_position_from_action): the larger axis is the one
+        # applied, at its own value, so a pair with no winner leaves the wheel
+        # centred. The resulting angle is sent to the game normalised by the
+        # car's steering wheel lock, the convention tcom Control uses.
         lock = self._steering_wheel_lock or DEFAULT_STEERING_WHEEL_LOCK
         wheel_deg = steering_position_from_action(action[:STEERING_AXES], lock)
         steering = wheel_deg / lock

@@ -350,26 +350,36 @@ MAX_GAME_FDS = 900
 DEFAULT_STEERING_WHEEL_LOCK = 450.0  # deg
 
 # Steering is one [0, 1] value per direction (STEERING_AXES: left and right).
-# The bigger value sets the direction and the difference between the two sets how
-# far, so the wheel goes to (max - min) * lock towards the winning side: equal
-# values leave it centred. The whole range (-lock .. +lock) is reachable, and on
-# a 450 deg car full lock is 450 deg.
+# The larger axis wins and its own value is the amount, so the wheel goes to
+# max(left, right) * lock towards the side of the winner: a pair with no winner
+# leaves it centred. The whole range (-lock .. +lock) is reachable, and on a
+# 450 deg car full lock is 450 deg.
 STEERING_AXES = 2  # the steering axes in the action space (left, right)
 
 
 def steering_position_from_action(values, lock: float = DEFAULT_STEERING_WHEEL_LOCK) -> float:
     """The wheel angle (deg) an action's steering pair commands.
 
-    left - right (negated into the wheel's convention: negative = left, positive
-    = right), scaled by the car's wheel lock. The winner is the larger axis and
-    the amount is max - min, so an equal pair cancels to 0 deg.
+    The larger steering axis is the one applied, at its own value and towards
+    its side (negative = left, positive = right in the wheel's convention),
+    scaled by the car's wheel lock. An exact tie has no winner, like an
+    ambiguous gear selection, and leaves the wheel centred.
 
     This is what keeps SB3's clipping harmless: the policy's Gaussian outputs
     saturate at the action bounds, and a policy that drives both axes to 1.0
     nets out to a centred wheel instead of ratcheting to one extreme.
+
+    Recorded data is unaffected by the switch from the difference rule: every
+    action written to a dataset raises at most one steering axis, and for such
+    a pair the max is the difference.
     """
     left, right = (float(value) for value in np.asarray(values, float)[:STEERING_AXES])
-    ratio = max(-1.0, min(1.0, right - left))
+    if right > left:
+        ratio = min(1.0, max(0.0, right))
+    elif left > right:
+        ratio = -min(1.0, max(0.0, left))
+    else:
+        ratio = 0.0
     return lock * ratio
 
 
