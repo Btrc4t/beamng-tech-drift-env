@@ -162,8 +162,6 @@ class BeamNGBaseEnv(gym.Env):
             on_road=None,
             reversing=False,
             throttle=None,
-            brake=None,
-            parking_brake=None,
             gear=None,
         )
 
@@ -180,8 +178,6 @@ class BeamNGBaseEnv(gym.Env):
             on_road=None,
             reversing=False,
             throttle=None,
-            brake=None,
-            parking_brake=None,
             gear=None,
         )
 
@@ -373,12 +369,10 @@ class BeamNGBaseEnv(gym.Env):
         # rasterized (see core.roads.Route.road_surface), not a distance from
         # the centerline
         self.current["on_road"] = self.rig.on_road()
-        # the pedals and the gear this tick, for the idle penalty: a car stopped
-        # under STATIONARY_SPEED_KPH with a brake down or the throttle shut is
-        # parked rather than driving (see core.reward.idle_penalty)
-        (self.current["throttle"], self.current["brake"],
-         self.current["parking_brake"], self.current["gear"]) = (
-            self._read_drive_inputs())
+        # the pedal and the gear this tick, for the driving bonus: a gear selected
+        # with the throttle open is driving whatever its speed (see
+        # core.reward.driving_bonus)
+        self.current["throttle"], self.current["gear"] = self._read_drive_inputs()
         # rolling distance window for the progress timeout: evict the oldest
         # sample once the window is full, then add the current step's distance
         if len(self._dist_window) == self._dist_window.maxlen:
@@ -527,8 +521,6 @@ class BeamNGBaseEnv(gym.Env):
             airspeed=self.current["speed"],
             ideal_speed=self.current["ideal_speed"],
             throttle=self.current["throttle"],
-            brake=self.current["brake"],
-            parking_brake=self.current["parking_brake"],
             gear=self.current["gear"])
         # spawn grace: the route progress jitters as the game settles the car
         # into the spawn pose, so the first steps can read negative without the
@@ -586,27 +578,26 @@ class BeamNGBaseEnv(gym.Env):
         ], dtype=np.float32)
 
     def _read_drive_inputs(self):
-        """The pedals and the gearbox the car has this tick: ``(throttle, brake,
-        parking brake, gear)``.
+        """The throttle and the gearbox the car has this tick: ``(throttle, gear)``.
 
-        Each pedal is 0..1 and the gear is the absolute one (-1 reverse, 0
-        neutral, 1.. forward), so the reward can tell a stopped car that is being
-        driven from one that is parked (see core.reward.idle_penalty). Anything the
-        electrics sensor does not report is None rather than 0.0, so a recording
-        without electrics is never scored as idling.
+        The pedal is 0..1 and the gear is the absolute one (-1 reverse, 0 neutral,
+        1.. forward), so the reward can tell a car that is being driven from one
+        sitting in neutral (see core.reward.driving_bonus). Anything the electrics
+        sensor does not report is None rather than 0.0, so a recording without
+        electrics is never read as driving.
         """
+        # the sensor map is indexed, not a dict: beamngpy's Sensors has no .get,
+        # so a missing sensor raises here rather than returning None
         try:
-            e = self.ego.sensors.get("electrics")
-        except (KeyError, TypeError, AttributeError):
-            e = None
+            e = self.ego.sensors["electrics"]
+        except (KeyError, TypeError):
+            return None, None
         if not isinstance(e, dict):
-            return None, None, None, None
-        pedals = []
-        for field in ("throttle_input", "brake_input", "parkingbrake_input"):
-            value = e.get(field)
-            pedals.append(None if value is None else float(np.clip(value, 0.0, 1.0)))
+            return None, None
+        throttle = e.get("throttle_input")
         gear = e.get("gear")
-        return (*pedals, None if gear is None else int(round(float(gear))))
+        return (None if throttle is None else float(np.clip(throttle, 0.0, 1.0)),
+                None if gear is None else int(round(float(gear))))
 
     def _read_human_action(self):
         """Reconstruct the applied action from the electrics sensor.

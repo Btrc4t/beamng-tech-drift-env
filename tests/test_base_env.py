@@ -1175,88 +1175,106 @@ def test_any_damage_suppresses_every_other_reward():
     assert total == pytest.approx(DRIFT_REWARD_MAX)
 
 
-def test_a_parked_car_pays_for_not_driving():
-    """A car stopped under STATIONARY_SPEED_KPH that is not in reverse and either
-    has a brake down or its throttle shut is parked rather than driving, so the
-    step is charged IDLE_PENALTY. A car that is under way, one backing up in
-    reverse, and one whose pedals the recording never carried are not charged."""
-    from beamng_tech_env.core.constants import IDLE_PENALTY, STATIONARY_SPEED_KPH
-    from beamng_tech_env.core.reward import compute_reward, idle_penalty
+def test_a_step_under_way_gets_the_fixed_driving_bonus():
+    """A gear engaged with the throttle open pays DRIVING_REWARD every step, at
+    any speed: a car crawling out of a hairpin has no route progress and no speed
+    matching left to earn, so this is what credits it for driving. Neutral, a shut
+    pedal or a recording without pedal data earn nothing, and the bonus is not
+    faded by the route terms."""
+    from beamng_tech_env.core.constants import DRIVING_REWARD, DRIVING_THROTTLE_MIN
+    from beamng_tech_env.core.reward import compute_reward, driving_bonus
 
-    # the foot brake is down and the throttle shut
-    total, comps = compute_reward(0.0, 0.0, 0.0, airspeed=0.0, throttle=0.0,
-                                  brake=1.0, parking_brake=0.0, gear=1)
-    assert comps["idle_penalty"] == pytest.approx(-IDLE_PENALTY)
-    assert total == pytest.approx(-IDLE_PENALTY)
+    assert driving_bonus(0.5, 3) == pytest.approx(DRIVING_REWARD)
+    # reverse is driving too, it just is not scored on route progress
+    assert driving_bonus(0.5, -1) == pytest.approx(DRIVING_REWARD)
+    assert driving_bonus(DRIVING_THROTTLE_MIN - 0.01, 3) == 0.0  # pedal barely touched
+    assert driving_bonus(0.5, 0) == 0.0  # neutral: nothing for the throttle to drive
+    assert driving_bonus(0.5, None) == 0.0  # no gearbox data
+    assert driving_bonus(None, 3) == 0.0  # no pedal data
 
-    # no brake at all, but no throttle either: still parked
-    total, comps = compute_reward(0.0, 0.0, 0.0, airspeed=0.0, throttle=0.0,
-                                  brake=0.0, parking_brake=0.0, gear=2)
-    assert total == pytest.approx(-IDLE_PENALTY)
+    # at a crawl the bonus is the whole step
+    total, comps = compute_reward(0.0, 0.0, 0.0, airspeed=1.0, ideal_speed=60.0,
+                                  throttle=0.5, gear=2)
+    assert comps["drive_reward"] == pytest.approx(DRIVING_REWARD)
+    assert total == pytest.approx(DRIVING_REWARD)
 
-    # the parking brake alone, throttle open
-    assert idle_penalty(0.0, throttle=1.0, brake=0.0, parking_brake=1.0,
-                        gear=0) == -IDLE_PENALTY
+    # it rides on top of the route terms and is not scaled by being off the road
+    total, comps = compute_reward(5.0, 200.0, 0.0, wp_delta=0.5, airspeed=60.0,
+                                  ideal_speed=60.0, throttle=1.0, gear=4,
+                                  offroad=True)
+    route_total = (comps["drift_reward"] + comps["distance_reward"]
+                   + comps["speed_reward"]) * comps["reward_mult"]
+    assert total == pytest.approx(route_total + DRIVING_REWARD)
 
-    # stopped but being driven: the throttle is open and nothing is braked
-    assert idle_penalty(2.0, throttle=0.8, brake=0.0, parking_brake=0.0,
-                        gear=1) == 0.0
-
-    # reverse gear is exempt: backing up is scored on the alignment gain
-    assert idle_penalty(0.0, throttle=0.0, brake=1.0, parking_brake=0.0,
-                        gear=-1) == 0.0
-
-    # at the threshold and above it the car is moving, not parked
-    assert idle_penalty(STATIONARY_SPEED_KPH, throttle=0.0, brake=1.0,
-                        gear=1) == 0.0
-    assert idle_penalty(20.0, throttle=0.0, brake=1.0, gear=1) == 0.0
-
-    # pedals a recording never reported are not read as idling
-    assert idle_penalty(0.0) == 0.0
-    assert idle_penalty(0.0, throttle=None, brake=None, parking_brake=None,
-                        gear=None) == 0.0
-
-    # the penalty sits outside the off-road multiplier: parking off the road is
-    # not cheaper than parking on it
-    total, comps = compute_reward(0.0, 0.0, 0.0, airspeed=1.0, throttle=0.0,
-                                  gear=1, offroad=True, off_route=True)
-    assert total == pytest.approx(-IDLE_PENALTY)
+    # in neutral, or with the pedal shut, the step earns nothing
+    total, comps = compute_reward(0.0, 0.0, 0.0, airspeed=0.5, throttle=0.0, gear=1)
+    assert comps["drive_reward"] == 0.0
+    assert total == 0.0
 
 
-def test_idle_penalty_reads_the_pedals_the_car_has():
-    """The env takes the pedals and the gear off the electrics sensor and feeds
-    them to the reward, so a car parked on the route costs IDLE_PENALTY every step
-    once the spawn grace is over - and a car with the throttle open does not."""
-    from beamng_tech_env.core.constants import IDLE_PENALTY, SPAWN_GRACE_STEPS
+def test_driving_bonus_reads_the_pedals_the_car_has():
+    """The env takes the throttle and the gear off the electrics sensor and feeds
+    them to the reward, so a car with the pedal down is paid the driving bonus and
+    one with it shut, or with no electrics at all, is not."""
+    from beamng_tech_env.core.constants import DRIVING_REWARD, SPAWN_GRACE_STEPS
 
     env = BeamNGBaseEnv()
     try:
-        env.ego = _fake_ego(electrics={"throttle_input": 0.0, "brake_input": 0.5,
-                                      "parkingbrake_input": 0.0, "gear": 2})
+        env.ego = _fake_ego(electrics={"throttle_input": 1.0, "gear": 2})
         env._update_reward_state()
         total, comps = env._compute_reward()
-        # a fresh spawn is stationary by definition, so the grace steps are not
-        # charged for it
-        assert comps["idle_penalty"] == pytest.approx(-IDLE_PENALTY)
-        assert total == 0.0
+        assert comps["drive_reward"] == pytest.approx(DRIVING_REWARD)
+        assert total == pytest.approx(DRIVING_REWARD)
 
+        # the spawn grace only floors a negative total, so a paid step still pays
         env._steps_since_reset = SPAWN_GRACE_STEPS + 1
         total, comps = env._compute_reward()
-        assert total == pytest.approx(-IDLE_PENALTY)
+        assert total == pytest.approx(DRIVING_REWARD)
 
-        # the same stopped car with the throttle open is driving, not parked
-        env.ego.sensors["electrics"]["throttle_input"] = 1.0
-        env.ego.sensors["electrics"]["brake_input"] = 0.0
+        # the pedal shut: nothing earned
+        env.ego.sensors["electrics"]["throttle_input"] = 0.0
         env._update_reward_state()
         total, comps = env._compute_reward()
-        assert comps["idle_penalty"] == 0.0
+        assert comps["drive_reward"] == 0.0
         assert total == 0.0
 
-        # no electrics at all: nothing to read, nothing to charge
+        # no electrics at all: nothing to read, nothing to pay
         env.ego = _fake_ego()
         env._update_reward_state()
         total, comps = env._compute_reward()
-        assert comps["idle_penalty"] == 0.0
+        assert comps["drive_reward"] == 0.0
+    finally:
+        env.close()
+
+
+def test_drive_inputs_read_from_a_sensor_map_without_get():
+    """The throttle and the gear come from the electrics sensor looked up by name,
+    not with ``.get``: the live ego's sensor map is beamngpy's Sensors object,
+    which is indexed but has no ``get``, so a ``.get`` there would silently read
+    nothing and the driving bonus would never fire in the game."""
+    from beamng_tech_env.core.constants import DRIVING_REWARD
+
+    class SensorMap:
+        """beamngpy's Sensors: indexable by name, no ``get``."""
+
+        def __init__(self, sensors):
+            self._sensors = dict(sensors)
+
+        def __getitem__(self, key):
+            return self._sensors[key]
+
+    ego = _fake_ego(electrics={"throttle_input": 0.6, "brake_input": 0.4,
+                               "parkingbrake_input": 1.0, "gear": 3})
+    ego.sensors = SensorMap(ego.sensors)
+
+    env = BeamNGBaseEnv()
+    try:
+        env.ego = ego
+        env._update_reward_state()
+        total, comps = env._compute_reward()
+        assert comps["drive_reward"] == pytest.approx(DRIVING_REWARD)
+        assert total == pytest.approx(DRIVING_REWARD)
+        assert (env.current["throttle"], env.current["gear"]) == (0.6, 3)
     finally:
         env.close()
 
