@@ -552,6 +552,12 @@ ROUTE_SURFACE_MERGE = 0.5  # (m)
 # half-width used when a route carries no road widths at all (a recording made
 # before they were stored, and no navigraph to read them from)
 ROUTE_SURFACE_DEFAULT_HALF_WIDTH = 3.0  # (m)
+# an agent-driven episode ends when the car has been off the road the route runs
+# on for this many steps in a row: it is no longer driving the road it was given,
+# and its reward is already multiplied down by OFFROAD_REWARD_MULT while it is.
+# The few steps of grace keep a single frame at a road edge, or a joint where the
+# rasterized surface is narrower than the real road, from ending an episode.
+OFFROAD_TERMINATION_STEPS = 4  # steps (0.2 s at FPS)
 
 DRIFT_CARS_6SPEED = [
     {"model": "bx", "part_config": "pro_drift_M"},

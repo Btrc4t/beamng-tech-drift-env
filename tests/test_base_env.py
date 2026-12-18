@@ -168,6 +168,60 @@ def test_off_route_pose_is_not_a_resume_point():
         env.close()
 
 
+def test_an_agent_off_the_road_ends_the_episode():
+    """A car that stays off the road it is meant to drive for
+    OFFROAD_TERMINATION_STEPS steps in a row is a failure: the episode ends, and
+    the pose is not kept as a respawn point."""
+    from beamng_tech_env.core.constants import OFFROAD_TERMINATION_STEPS
+    from beamng_tech_env.core.roads import Route
+
+    env = BeamNGBaseEnv()
+    try:
+        env.rig.set_route(Route.from_geometry(
+            None, [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0)]))
+        env.ego = _fake_ego(pos=(50.0, 8.0, 5.0))   # 8 m past the road's edge
+        env.rig.vehicle = env.ego
+        for _ in range(OFFROAD_TERMINATION_STEPS - 1):
+            env._update_reward_state()
+            assert env._off_road() is False
+        env._update_reward_state()
+        assert env._off_road() is True
+        failed, reason = env._check_failure()
+        assert failed and "off the road" in reason
+        assert env._checkpoint is None
+
+        # a step back on the road clears the streak, so a dip ends nothing
+        env.ego = _fake_ego(pos=(50.0, 1.0, 5.0))
+        env.rig.vehicle = env.ego
+        env._update_reward_state()
+        assert env._off_road() is False
+        assert env._check_failure() == (False, "")
+    finally:
+        env.close()
+
+
+def test_a_human_driving_off_the_road_is_not_cut_off():
+    """Recordings are not held to the road the way a policy is (the same way they
+    are exempt from the centerline corridor), so a human off the road keeps its
+    episode and its respawn pose."""
+    from beamng_tech_env.core.constants import OFFROAD_TERMINATION_STEPS
+    from beamng_tech_env.core.roads import Route
+
+    env = BeamNGBaseEnv(human_mode=True)
+    try:
+        env.rig.set_route(Route.from_geometry(
+            None, [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0)]))
+        env.ego = _fake_ego(pos=(50.0, 8.0, 5.0))
+        env.rig.vehicle = env.ego
+        env._checkpoint = ((50.0, 8.0, 5.0), (1.0, 0.0, 0.0, 0.0))
+        for _ in range(OFFROAD_TERMINATION_STEPS):
+            env._update_reward_state()
+        assert env._off_road() is False
+        assert env._checkpoint is not None
+    finally:
+        env.close()
+
+
 def _drift_state(angle_deg, kph=50.0, time=0.0, pos=(0.0, 0.0, 0.5)):
     """A State snapshot drifting ``angle_deg`` off the heading: the heading is
     +X and the velocity is rotated by the angle, so drift_from_state reports it."""

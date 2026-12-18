@@ -35,6 +35,7 @@ from beamng_tech_env.core.constants import (
     FPS_FACTOR,
     IDLE_SPAWN_CHANGE_CHANCE,
     MAX_GAME_FDS,
+    OFFROAD_TERMINATION_STEPS,
     PROGRESS_WINDOW_SECONDS,
     RESET_TIMEOUT,
     REWARD_MIN_PER_STEP,
@@ -219,6 +220,9 @@ class BeamNGBaseEnv(gym.Env):
         self._resume_pose = None
         # steps since the last reset (spawn), for the spawn damage check
         self._steps_since_reset = 0
+        # consecutive steps the car has been off the road it is meant to drive,
+        # for the off-road termination (see OFFROAD_TERMINATION_STEPS)
+        self._off_road_steps = 0
         # last step's is_shifting flag and the last gear we sent; while the
         # gearbox is mid-shift the game needs a quiet period (no throttle, no
         # new gear request) to complete the shift, so step() holds these
@@ -369,6 +373,11 @@ class BeamNGBaseEnv(gym.Env):
         # rasterized (see core.roads.Route.road_surface), not a distance from
         # the centerline
         self.current["on_road"] = self.rig.on_road()
+        # how long the car has been off the road in a row: the count is only
+        # raised by a definite "off the road" reading, and a read that fails
+        # (None) or puts the car back on the road clears it
+        self._off_road_steps = (self._off_road_steps + 1
+                               if self.current["on_road"] is False else 0)
         # the pedal and the gear this tick, for the driving bonus: a gear selected
         # with the throttle open is driving whatever its speed (see
         # core.reward.driving_bonus)
@@ -391,13 +400,15 @@ class BeamNGBaseEnv(gym.Env):
         # reason this one did
         off_route = self._off_route()
         off_centerline = self._off_centerline()
+        off_road = self._off_road()
         if ((self._steps_since_reset <= SPAWN_DAMAGE_STEPS
-                and self.current["damage"] > 0.0) or off_route or off_centerline):
+                and self.current["damage"] > 0.0)
+                or off_route or off_centerline or off_road):
             self._checkpoint = None
             self._resume_pose = None
         # checkpoint: remember the last undamaged pose so reset can respawn there
         if (self.current["damage"] < CHECKPOINT_DAMAGE and not off_route
-                and not off_centerline):
+                and not off_centerline and not off_road):
             if pos[2] < 1.0:
                 # the car fell into the water: don't respawn here, drop the
                 # saved spawn (None makes reset pick a fresh pin)
@@ -425,6 +436,8 @@ class BeamNGBaseEnv(gym.Env):
         if self._off_centerline():
             return True, (f"off the route centerline "
                           f"({self.current['centerline_dist']:.1f} m)")
+        if self._off_road():
+            return True, (f"off the road for {self._off_road_steps} steps")
         return False, ""
 
     def _off_route(self):
@@ -447,6 +460,18 @@ class BeamNGBaseEnv(gym.Env):
             return False
         dist = self.current["centerline_dist"]
         return not math.isnan(dist) and dist > CENTERLINE_CORRIDOR
+
+    def _off_road(self) -> bool:
+        """True when an agent-driven car has been off the road it is meant to
+        drive (``rig.on_road()``: the route's road surface, or any nearby road
+        when there is no route) for OFFROAD_TERMINATION_STEPS steps in a row.
+        The car is no longer driving on a road, so the episode ends there. Human
+        and built-in-AI runs are not held to it, the same way they are exempt from
+        the centerline corridor: a recording that dips off the road is still a
+        recording, and a step whose read failed (``None``) never counts as off-road.
+        """
+        return (self.agent_driven
+                and self._off_road_steps >= OFFROAD_TERMINATION_STEPS)
 
     def _low_reward(self) -> bool:
         """True when the mean reward per step over the whole rolling window is
@@ -733,6 +758,8 @@ class BeamNGBaseEnv(gym.Env):
         self._progress_s = 0.0
         # reset the spawn damage counter for the new episode
         self._steps_since_reset = 0
+        # so does the off-road streak: the new episode starts on the road
+        self._off_road_steps = 0
 
         obs = self.rig.get_obs()
         # keep the reset bird's-eye view so the callback can log the start state
