@@ -2424,17 +2424,9 @@ class Route:
     def point_at(self, s):
         """The point on the route's polyline ``s`` metres of arc from its start,
         clamped to the route's ends."""
-        pts = self._pts
-        cum = self._cum
-        if pts.shape[0] < 2:
+        if self._pts.shape[0] < 2:
             return None
-        s = float(min(max(float(s), 0.0), float(cum[-1])))
-        i = int(np.searchsorted(cum, s, side="right")) - 1
-        i = min(max(i, 0), pts.shape[0] - 2)
-        span = cum[i + 1] - cum[i]
-        f = 0.0 if span <= 1e-12 else (s - cum[i]) / span
-        return pts[i] + f * (pts[i + 1] - pts[i])
-
+        return self._arc_point(self._pts, self._cum, s)[0]
 
     def tangent(self, pos, s=None):
         """The unit direction (3D) of the route at the point nearest world
@@ -2632,6 +2624,18 @@ class Route:
             self._centerline_s = cached
         return cached
 
+
+    @staticmethod
+    def _arc_point(pts, cum, s):
+        """The point (or points, when ``s`` is an array) ``s`` metres of arc along
+        the polyline ``pts``, whose segment lengths accumulate in ``cum``: each
+        ``s`` is clamped to the polyline's ends and interpolated between the
+        samples around it. The result is always (len(s), dim)."""
+        s = np.atleast_1d(np.clip(np.asarray(s, float), 0.0, float(cum[-1])))
+        i = np.clip(np.searchsorted(cum, s, side="right") - 1, 0, pts.shape[0] - 2)
+        seg = cum[i + 1] - cum[i]
+        t = np.where(seg > 0.0, (s - cum[i]) / np.maximum(seg, 1e-9), 0.0)
+        return pts[i] + t[:, None] * (pts[i + 1] - pts[i])
     def lookahead(self, speed_kph=None):
         """How far ahead of the car (metres) the route is read for the corner it
         has to slow for: LOOKAHEAD_MIN_M of slack plus the distance a car needs to
@@ -2699,16 +2703,10 @@ class Route:
         radii = np.where(np.abs(cross) <= 1e-9, math.inf, radii)
         return radii, np.sign(cross)
 
-    def _point_at(self, s):
-        """The centerline positions (3D) at the arc lengths ``s`` (a scalar or an
-        array of metres), each interpolated between the samples around it."""
-        cl = self._centerline
-        cs = self._centerline_arclength()
-        s = np.atleast_1d(np.clip(np.asarray(s, float), 0.0, float(cs[-1])))
-        i = np.clip(np.searchsorted(cs, s, side="right") - 1, 0, cl.shape[0] - 2)
-        seg = cs[i + 1] - cs[i]
-        t = np.where(seg > 0.0, (s - cs[i]) / np.maximum(seg, 1e-9), 0.0)
-        return cl[i] + t[:, None] * (cl[i + 1] - cl[i])
+    def _centerline_at(self, s):
+        """The dense centerline positions (3D) at the arc lengths ``s`` (a scalar
+        or an array of metres)."""
+        return self._arc_point(self._centerline, self._centerline_arclength(), s)
 
     def _heading_degrees(self, s):
         """The directions (degrees) the centerline points at each arc length in
@@ -2720,12 +2718,13 @@ class Route:
         cl = self._centerline
         if cl is None or cl.shape[0] < 2:
             return np.full(np.size(s), float("nan"))
-        total = float(self._centerline_arclength()[-1])
+        cs = self._centerline_arclength()
+        total = float(cs[-1])
         if total <= 0.0:
             return np.full(np.size(s), float("nan"))
         s = np.atleast_1d(np.asarray(s, float))
-        a = self._point_at(s - 1.0)
-        b = self._point_at(s + 1.0)
+        a = self._centerline_at(s - 1.0)
+        b = self._centerline_at(s + 1.0)
         start = s <= 0.0
         end = s >= total
         a = np.where(start[:, None], cl[0], a)
@@ -2756,8 +2755,9 @@ class Route:
         span = float(span)
         if span <= 0.0:
             return 0.0
-        start = min(max(float(s), 0.0), float(self._centerline_arclength()[-1]))
-        end = min(start + span, float(self._centerline_arclength()[-1]))
+        cs = self._centerline_arclength()
+        start = min(max(float(s), 0.0), float(cs[-1]))
+        end = min(start + span, float(cs[-1]))
         if end <= start:
             return 0.0
         marks = np.linspace(start, end, int(math.ceil(end - start)) + 1)
