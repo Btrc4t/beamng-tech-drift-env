@@ -60,7 +60,6 @@ from beamng_tech_env.core.constants import (
     LIDAR_MAX_DIST,
     LOOKAHEAD_MAX_M,
     LOOKAHEAD_MIN_M,
-    LOOKAHEAD_SPEED_FACTOR,
     ON_ROAD_TOL,
     PIN_MIN_SEGMENT,
     PIN_SPACING,
@@ -1589,6 +1588,8 @@ class RoadSurface:
     only per-step work is :meth:`contains` and the BEV raster.
     """
 
+    _KEY_SCALE = 1 << 32  # room for the column of a run below the row
+
     def __init__(self, centerline, half_widths, cell=ROUTE_SURFACE_CELL,
                  merge=ROUTE_SURFACE_MERGE):
         pts = np.asarray(centerline, float)[:, :2]
@@ -1633,6 +1634,26 @@ class RoadSurface:
                               .astype(np.float32))
         self.num_cells = sum(int((ends - starts).sum())
                              for starts, ends, _, _, _ in self.rows.values())
+        # every run of every row in one array ordered by (row, start), so a BEV
+        # cell's run is one bisect over a flat key instead of a walk down the
+        # row dict: the row and the column are packed into a single int64, the
+        # row in the high bits, and a key lands inside a run only when it is at
+        # most ``run length`` past that run's start
+        ordered = sorted(self.rows)
+        keys, lengths, metres, distances = [], [], [], []
+        for row in ordered:
+            row_starts, row_ends, _, row_metres, row_distances = self.rows[row]
+            keys.append(row * self._KEY_SCALE + row_starts)
+            lengths.append(row_ends - row_starts)
+            # the row's per-cell metres and distances are already in run order,
+            # so the runs stay contiguous in the flattened arrays
+            metres.append(row_metres)
+            distances.append(row_distances)
+        self._flat_keys = np.concatenate(keys)
+        self._flat_lengths = np.concatenate(lengths)
+        self._flat_offsets = np.cumsum(self._flat_lengths) - self._flat_lengths
+        self._flat_metres = np.concatenate(metres)
+        self._flat_dists = np.concatenate(distances)
 
     def _fill(self):
         """Scanline-fill the ribbon at the sideways distance ``self.wide`` from
@@ -1805,7 +1826,10 @@ class RoadSurface:
         Each cell is sampled at its middle and at the corner nearest the line,
         so the corridor's ends are exact whatever way the grid falls: a cell the
         centerline runs through reads 0 and the outermost cell touching the road
-        reads 1."""
+        reads 1. Of the two samples, the one nearer the line is the cell's
+        distance, and both are looked up in a single bisect pass each over the
+        flattened runs, so the whole raster is a handful of array operations.
+        """
         cell = 2.0 * range_m / n
         half = cell / 2.0
         forward = range_m - (np.arange(n) + 0.5) * cell
@@ -1813,63 +1837,48 @@ class RoadSurface:
         # the middle of every cell, then its corner closest to the centerline
         df = np.vstack((np.zeros(n), -np.sign(forward) * half))
         ds = np.vstack((np.zeros(n), -np.sign(side) * half))
-        xs = (pos[0] + (df[:, :, None] + forward[None, :, None]) * fwd[0]
-             + (ds[:, None, :] + side[None, None, :]) * left[0])
-        ys = (pos[1] + (df[:, :, None] + forward[None, :, None]) * fwd[1]
-             + (ds[:, None, :] + side[None, None, :]) * left[1])
-        centre_x = pos[0] + forward[:, None] * fwd[0] + side[None, :] * left[0]
-        centre_y = pos[1] + forward[:, None] * fwd[1] + side[None, :] * left[1]
-        samples = df.shape[0]
-        cell_of_sample = np.tile(np.arange(n * n), samples)
-        mid_x = np.tile(centre_x.ravel(), samples)
-        mid_y = np.tile(centre_y.ravel(), samples)
-        rows = ((ys.ravel() - self.y0) // self.cell).astype(np.int64)
-        cols = ((xs.ravel() - self.x0) // self.cell).astype(np.int64)
+        mid_x = (pos[0] + forward[:, None] * fwd[0] + side[None, :] * left[0]).ravel()
+        mid_y = (pos[1] + forward[:, None] * fwd[1] + side[None, :] * left[1]).ravel()
+        keys = self._flat_keys
+        last = keys.shape[0] - 1
         near = np.full(n * n, np.inf, np.float32)
         metre = np.full(n * n, -1, np.int32)
-        order = np.argsort(rows)
-        group_rows, group_start = np.unique(rows[order], return_index=True)
-        for k, row in enumerate(group_rows):
-            entry = self.rows.get(int(row))
-            if entry is None:
+        for k in (0, 1):
+            xs = (pos[0] + (forward + df[k])[:, None] * fwd[0]
+                  + (side + ds[k])[None, :] * left[0]).ravel()
+            ys = (pos[1] + (forward + df[k])[:, None] * fwd[1]
+                  + (side + ds[k])[None, :] * left[1]).ravel()
+            rows = np.floor((ys - self.y0) / self.cell).astype(np.int64)
+            cols = np.floor((xs - self.x0) / self.cell).astype(np.int64)
+            key = rows * self._KEY_SCALE + cols
+            i = np.clip(np.searchsorted(keys, key, side="right") - 1, 0, last)
+            # the run found starts at or before the column and reaches it: a run
+            # of another row is a whole row's worth of keys away, so it can never
+            # pass this, and each run's cells sit back to back in one array from
+            # its offset, so a cell ``gap`` columns in is that far into it
+            gap = key - keys[i]
+            cells = np.nonzero((gap >= 0) & (gap < self._flat_lengths[i]))[0]
+            if not cells.size:
                 continue
-            stop = (group_start[k + 1] if k + 1 < group_start.size
-                    else order.size)
-            hits = order[group_start[k]:stop]
-            starts, ends, offsets, metres, distances = entry
-            col = cols[hits]
-            i = np.searchsorted(starts, col, side="right") - 1
-            inside = (i >= 0) & (col < ends[i])
-            if not inside.any():
-                continue
-            picked = hits[inside]
-            in_run = offsets[i[inside]] + col[inside] - starts[i[inside]]
-            j = metres[in_run]
+            in_run = self._flat_offsets[i[cells]] + gap[cells]
+            j = self._flat_metres[in_run]
             nrm = self.normal[j]
-            # the sample's distance, carried to the middle of the BEV cell
-            away = np.abs(distances[in_run]
-                          + (mid_x[picked]
-                             - (self.x0 + (col[inside] + 0.5) * self.cell)) * nrm[:, 0]
-                          + (mid_y[picked]
-                             - (self.y0 + (row + 0.5) * self.cell)) * nrm[:, 1])
-            cells = cell_of_sample[picked]
+            # the cell's middle, measured from the surface cell the sample fell in
+            away = np.abs(self._flat_dists[in_run]
+                          + (mid_x[cells] - (self.x0 + (cols[cells] + 0.5) * self.cell)) * nrm[:, 0]
+                          + (mid_y[cells] - (self.y0 + (rows[cells] + 0.5) * self.cell)) * nrm[:, 1])
             closer = away < near[cells]
-            near[cells] = away
-            metre[cells[closer]] = j[closer]
-        mask = np.zeros(n * n, bool)
+            hit = cells[closer]
+            near[hit] = away[closer]
+            metre[hit] = j[closer]
+        limit = self.half[metre] + self.merge / 2.0
+        # the cell reaches the road when its side nearest the line is within the
+        # surface's reach
+        mask = (metre >= 0) & (near - half <= limit)
+        span = np.maximum(limit - 2.0 * half, half)
         offset = np.zeros(n * n, np.float32)
-        on = np.nonzero(metre >= 0)[0]
-        if on.size:
-            j = metre[on]
-            limit = self.half[j] + self.merge / 2.0
-            # the cell reaches the road when its side nearest the line is
-            # within the surface's reach
-            inside = near[on] - half <= limit
-            cells = on[inside]
-            mask[cells] = True
-            offset[cells] = self._fraction(near[cells], limit[inside], cell)
+        offset[mask] = np.clip((near[mask] - half) / span[mask], 0.0, 1.0)
         return mask.reshape(n, n), offset.reshape(n, n)
-
     def corridor_grid(self, pos, fwd=None, left=None, n=BEV_N,
                       range_m=LIDAR_MAX_DIST):
         """The route's road as an (n, n) uint8 gradient on the road BEV grid
@@ -2617,14 +2626,24 @@ class Route:
 
     def lookahead(self, speed_kph=None):
         """How far ahead of the car (metres) the route is read for the corner it
-        has to slow for: like a pure-pursuit lookahead, it grows with speed, so
-        a car approaching a bend starts seeing it earlier than one crawling at
-        it. LOOKAHEAD_MIN_M + kph * LOOKAHEAD_SPEED_FACTOR, capped at
-        LOOKAHEAD_MAX_M; with no speed given the minimum applies."""
+        has to slow for: LOOKAHEAD_MIN_M of slack plus the distance a car needs to
+        brake from its speed down to the slowest speed the route ever asks for
+        (IDEAL_SPEED_MIN_KPH) at BRAKE_ACCEL, capped at LOOKAHEAD_MAX_M. A bend
+        further away than that cannot be reached too fast anyway, so the window
+        only has to reach as far as the car can still get to it in time. The
+        distance never falls below what a car at the ceiling (IDEAL_SPEED_MAX_KPH)
+        would need: a window that shrank as the car slowed would drop the target
+        back to the ceiling the moment the car had braked, asking it to speed up
+        again on the approach to the corner it is slowing for. With no speed given
+        the ceiling applies."""
         if speed_kph is None or math.isnan(float(speed_kph)):
-            return LOOKAHEAD_MIN_M
-        return min(LOOKAHEAD_MAX_M,
-                   LOOKAHEAD_MIN_M + max(0.0, float(speed_kph)) * LOOKAHEAD_SPEED_FACTOR)
+            speed = IDEAL_SPEED_MAX_KPH
+        else:
+            speed = max(float(speed_kph), IDEAL_SPEED_MAX_KPH)
+        v = max(0.0, speed) / 3.6
+        floor = IDEAL_SPEED_MIN_KPH / 3.6
+        brake_dist = max(0.0, (v * v - floor * floor) / (2.0 * BRAKE_ACCEL))
+        return min(LOOKAHEAD_MAX_M, LOOKAHEAD_MIN_M + brake_dist)
 
     def _radius_fits(self, lo, hi):
         """(radii, signs) of the turn of the centerline at each metre of arc
@@ -2692,29 +2711,73 @@ class Route:
         radius = float(np.min(radii))
         return math.inf if math.isinf(radius) else max(radius, 1.0)
 
+    def _point_at(self, s):
+        """The centerline positions (3D) at the arc lengths ``s`` (a scalar or an
+        array of metres), each interpolated between the samples around it."""
+        cl = self._centerline
+        cs = self._centerline_arclength()
+        s = np.atleast_1d(np.clip(np.asarray(s, float), 0.0, float(cs[-1])))
+        i = np.clip(np.searchsorted(cs, s, side="right") - 1, 0, cl.shape[0] - 2)
+        seg = cs[i + 1] - cs[i]
+        t = np.where(seg > 0.0, (s - cs[i]) / np.maximum(seg, 1e-9), 0.0)
+        return cl[i] + t[:, None] * (cl[i + 1] - cl[i])
+
+    def _heading_degrees(self, s):
+        """The directions (degrees) the centerline points at each arc length in
+        ``s``, read off the chord a metre on either side of it: on a circular arc
+        that chord points along the tangent at exactly that arc length. Where the
+        route ends and one side of the chord does not exist, the direction of the
+        first or last segment is used. NaN for a degenerate (zero length) chord.
+        """
+        cl = self._centerline
+        if cl is None or cl.shape[0] < 2:
+            return np.full(np.size(s), float("nan"))
+        total = float(self._centerline_arclength()[-1])
+        if total <= 0.0:
+            return np.full(np.size(s), float("nan"))
+        s = np.atleast_1d(np.asarray(s, float))
+        a = self._point_at(s - 1.0)
+        b = self._point_at(s + 1.0)
+        start = s <= 0.0
+        end = s >= total
+        a = np.where(start[:, None], cl[0], a)
+        b = np.where(start[:, None], cl[1], b)
+        a = np.where(end[:, None], cl[-2], a)
+        b = np.where(end[:, None], cl[-1], b)
+        t = b - a
+        headings = np.degrees(np.arctan2(t[:, 1], t[:, 0]))
+        headings[np.linalg.norm(t[:, :2], axis=1) < 1e-9] = float("nan")
+        return headings
+
     def turn_ahead(self, pos, span=TURN_AHEAD_M, s=None):
-        """How sharply the route bends over the ``span`` metres of centerline
-        ahead of the car, in signed degrees (positive = a left turn), read
-        exactly off the dense centerline instead of off the gates: the tightest
-        radius fitted within that stretch (see :meth:`_radius_fits`) is held over
-        the whole ``span``, so a straight reads 0, a 20 m radius reads ~29 deg
-        over 10 m, and a hairpin saturates at 180. NaN when the route has no
-        usable centerline. ``s`` is the car's progress along the route as already
-        computed for this step; without it the nearest centerline sample decides.
-        This is the ``turn`` observation channel (see wrappers.route_channels).
+        """How much the route's heading actually turns over the ``span`` metres of
+        centerline ahead of the car, in signed degrees (positive = a left turn),
+        accumulated metre by metre so a turn wider than a half circle is counted
+        whole and then stopped at 180. A corner the span only reaches part of is
+        counted for that part, so a 90 deg turn never reads more than 90 deg
+        however tight its radius is, and a straight reads 0. NaN when the route
+        has no usable centerline. ``s`` is the car's progress along the route as
+        already computed for this step; without it, the nearest centerline sample
+        decides. This is the ``turn`` observation channel (see
+        wrappers.route_channels).
         """
         if self._centerline is None or self._centerline.shape[0] < 3:
             return float("nan")
         if s is None or math.isnan(float(s)):
             s = self.progress(pos)
-        radii, signs = self._radius_fits(float(s), float(s) + float(span))
-        if radii.size == 0:
-            return float("nan")
-        k = int(np.argmin(radii))
-        radius = float(radii[k])
-        if math.isinf(radius):
+        span = float(span)
+        if span <= 0.0:
             return 0.0
-        turn = math.degrees(float(span) / max(radius, 1.0)) * float(signs[k])
+        start = min(max(float(s), 0.0), float(self._centerline_arclength()[-1]))
+        end = min(start + span, float(self._centerline_arclength()[-1]))
+        if end <= start:
+            return 0.0
+        marks = np.linspace(start, end, int(math.ceil(end - start)) + 1)
+        headings = self._heading_degrees(marks)
+        if np.isnan(headings).any():
+            return float("nan")
+        delta = np.radians(np.diff(headings))
+        turn = float(np.degrees(np.arctan2(np.sin(delta), np.cos(delta))).sum())
         return float(min(180.0, max(-180.0, turn)))
 
     def ideal_speed(self, pos, speed_kph=None, s=None):
@@ -2731,7 +2794,8 @@ class Route:
         progress along the route as already computed for this step (see
         progress_on_route); without it the nearest centerline sample decides.
         ``speed_kph`` only sets how far ahead the window reaches, not the answer:
-        the faster the car, the earlier a bend counts. NaN when the route has no
+        a car over the ceiling reads further ahead than one at it, while a slower
+        one still reads the corners it is braking for. NaN when the route has no
         usable centerline.
         """
         cl = self._centerline

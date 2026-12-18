@@ -917,15 +917,16 @@ class VehicleRig:
         except Exception:
             return float("nan")
     def route_turn_ahead(self, span=TURN_AHEAD_M, s=None):
-        """How sharply the route bends over the ``span`` metres of centerline
-        ahead of the car, in signed degrees (positive = a left turn), read off
-        the route's own dense centerline (core.roads.Route.turn_ahead) rather
-        than off its gates: the tightest radius fitted within that stretch held
-        over the whole span, so a straight reads 0 and a hairpin saturates at
-        180. NaN when there is no route (or the vehicle state is unavailable).
-        ``s`` is the car's progress along the route as computed for this step;
-        without it the nearest centerline sample decides. This and the attack
-        angle are the route channels the observation carries."""
+        """How much the route's heading turns over the ``span`` metres of
+        centerline ahead of the car, in signed degrees (positive = a left turn),
+        read off the route's own dense centerline (core.roads.Route.turn_ahead)
+        rather than off its gates: the heading gained metre by metre across that
+        stretch, so a straight reads 0, a corner the span only reaches part of
+        reads that part, and a hairpin saturates at 180. NaN when there is no
+        route (or the vehicle state is unavailable). ``s`` is the car's progress
+        along the route as computed for this step; without it the nearest
+        centerline sample decides. This and the attack angle are the route
+        channels the observation carries."""
         try:
             if self.vehicle is None or self._route is None:
                 return float("nan")

@@ -339,9 +339,10 @@ def route_channels(route, pos, fwd, s=None, airspeed=None,
 
     "attack" is the attack angle on the route centerline / ROUTE_ANGLE_MAX,
     "turn" the signed turn of the next TURN_AHEAD_M metres of centerline /
-    ROUTE_ANGLE_MAX (positive = a left turn; the tightest radius fitted in that
-    stretch held over the whole span, so it reads the road just in front of the
-    car rather than the route over the next few gates), "speed" how far the
+    ROUTE_ANGLE_MAX (positive = a left turn; the heading the road gains across
+    that stretch, metre by metre, so it reads the road just in front of the car
+    rather than the route over the next few gates, and a corner counts only for
+    the part the span reaches), "speed" how far the
     car's ``airspeed`` (kph) is from the speed the route asks for there (see
     :func:`_speed_channel`), "target_speed" that speed itself,
     "centerline_dist" how far the pose is from the centerline, and "on_road"

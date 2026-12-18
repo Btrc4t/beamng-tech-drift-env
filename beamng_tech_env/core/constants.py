@@ -54,18 +54,22 @@ IDEAL_SPEED_MIN_KPH = 30.0  # kph, the ideal speed of the tightest corner
 # 8 m/s^2 puts a 20 m corner at ~45 kph and a 40 m one at ~64 kph, and a long
 # straight (radius in the hundreds of metres) at the ceiling
 CORNER_LAT_ACCEL = 8.0
-# how far ahead of the car the route is read for its tightest corner, growing
-# with speed like a pure-pursuit lookahead (MIN + kph * FACTOR metres, capped at
-# MAX): the car has to start slowing for a corner while it is still ahead of it
-LOOKAHEAD_MIN_M = 12.0
-LOOKAHEAD_SPEED_FACTOR = 0.3  # metres of lookahead per kph
-LOOKAHEAD_MAX_M = 60.0
+# how far ahead of the car the route is read for its tightest corner: the window
+# reaches at least the distance a car at the ceiling speed needs to brake down to
+# the slowest corner speed the route can ask for, plus LOOKAHEAD_MIN_M of slack,
+# capped at LOOKAHEAD_MAX_M - a corner is in view as soon as slowing for it stops
+# being possible, not when it is already in front of the car
+LOOKAHEAD_MIN_M = 12.0  # (m)
+LOOKAHEAD_MAX_M = 100.0  # (m)
 # the acceleration (m/s^2) the car is assumed to have on the approach to, and
 # out of, a bend: a corner d metres away is reached at sqrt(corner speed^2 + 2 *
 # BRAKE_ACCEL * d) - braking in time for one ahead, speeding up since one just
 # driven - so the speed the route asks for ramps with distance instead of
-# snapping to the corner speed the moment a bend enters the window
-BRAKE_ACCEL = 6.0  # (m/s^2)
+# snapping to the corner speed the moment a bend enters the window. 3.5 m/s^2 is
+# close to what the recorded human driving actually manages: the median step
+# that slows the car decelerates 2.3 m/s^2, and only one in seven brakes as hard
+# as 6
+BRAKE_ACCEL = 3.5  # (m/s^2)
 # the length of route (metres of arc) a corner is read from: each point in the
 # lookahead window gets its radius fitted to the samples this far on either side
 # of it, which is short enough to read a tight corner as itself instead of

@@ -704,8 +704,8 @@ def test_rig_turn_ahead_and_ideal_speed_read_the_route():
         assert env.rig.route_turn_ahead() == 0.0
         assert env.rig.ideal_speed() == IDEAL_SPEED_MAX_KPH
 
-        # a 20 m radius quarter turn: the 10 m ahead of the car bend by
-        # 10 / 20 rad, and the corner asks for its cornering speed
+        # a 20 m radius quarter turn: the road turns by 10 / 20 rad over the
+        # 10 m ahead of the car, and the corner asks for its cornering speed
         th = math.radians(90.0)
         t = np.linspace(0.0, th, 200)
         arc = np.column_stack([20.0 * np.sin(t), 20.0 * (1.0 - np.cos(t)),
@@ -713,13 +713,13 @@ def test_rig_turn_ahead_and_ideal_speed_read_the_route():
         env.rig.set_route(Route.from_geometry(None, arc))
         env.rig.vehicle = _fake_ego(pos=tuple(arc[0]))
         assert env.rig.route_turn_ahead() == pytest.approx(
-            math.degrees(TURN_AHEAD_M / 20.0))
+            math.degrees(TURN_AHEAD_M / 20.0), abs=0.5)
         # the mirrored arc bends the other way, so the turn is negative
         env.rig.set_route(Route.from_geometry(
             None, np.column_stack([arc[:, 0], -arc[:, 1], arc[:, 2]])))
         env.rig.vehicle = _fake_ego(pos=(0.0, 0.0, 0.0))
         assert env.rig.route_turn_ahead() == pytest.approx(
-            -math.degrees(TURN_AHEAD_M / 20.0))
+            -math.degrees(TURN_AHEAD_M / 20.0), abs=0.5)
         # no route: nothing to read
         env.rig.set_route(None)
         assert math.isnan(env.rig.route_turn_ahead())
@@ -1435,9 +1435,10 @@ def test_speed_matching_pays_for_the_route_speed():
 
 def test_ideal_speed_reaches_the_reward_from_the_route():
     """The env reads the route's ideal speed at the car's pose (the speed the car
-    can still brake to by the tightest bend within a lookahead that grows with
-    speed) and hands it to the reward, so a car sitting in a tight bend is asked
-    to go slower than one on the straight leading into it."""
+    can still brake to by the tightest bend in a window that reaches as far ahead
+    as braking from the ceiling needs) and hands it to the reward, so a car
+    sitting in a tight bend is asked to go slower than one on the straight
+    leading into it."""
     from beamng_tech_env.core.constants import CORNER_LAT_ACCEL
     from beamng_tech_env.core.roads import Route
 
@@ -1478,9 +1479,9 @@ def test_ideal_speed_reaches_the_reward_from_the_route():
         assert comps["ideal_speed_kph"] == pytest.approx(ideal)
         assert comps["speed_reward"] == pytest.approx(SPEED_REWARD_MAX)
 
-        # a faster car reads further ahead, so the same spot on the straight
-        # already asks it to slow for the bend
-        assert at(116.0, 0.0, 120.0) < at(116.0, 0.0, 20.0)
+        # the target ramps down as the car closes on the bend instead of only
+        # once the car is in it
+        assert at(110.0, 0.0, 60.0) > at(130.0, 0.0, 60.0) > corner
     finally:
         env.close()
 

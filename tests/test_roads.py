@@ -14,13 +14,13 @@ from beamng_tech_env.core.constants import (
     BEV_CORRIDOR_MAX,
     BEV_CORRIDOR_MIN,
     BEV_N,
+    BRAKE_ACCEL,
     CORNER_LAT_ACCEL,
     IDEAL_SPEED_MAX_KPH,
     IDEAL_SPEED_MIN_KPH,
     LIDAR_MAX_DIST,
     LOOKAHEAD_MAX_M,
     LOOKAHEAD_MIN_M,
-    LOOKAHEAD_SPEED_FACTOR,
     ROUTE_DIVERGENCE_MAX,
     ROUTE_PROGRESS_MAX_DIST,
     TRAVEL_ALIGN_MIN_KPH,
@@ -2154,17 +2154,35 @@ def test_ideal_speed_slows_for_a_corner_that_is_still_ahead():
     line = np.vstack([np.array([(x, 0.0, 0.0) for x in range(101)], float),
                       _circle_line(10.0, 90.0) + (100.0, 0.0, 0.0)])
     route = Route.from_geometry(None, line)
-    far = route.ideal_speed((40.0, 0.0, 0.0), 60.0, s=40.0)
+    # the corner is out of the window at all: the straight is the ceiling
+    far = route.ideal_speed((5.0, 0.0, 0.0), 60.0, s=5.0)
+    # 90 m ahead it is in the window, and the target is already coming down
     near = route.ideal_speed((95.0, 0.0, 0.0), 60.0, s=95.0)
     assert far == IDEAL_SPEED_MAX_KPH
     assert near < far
 
-    # the same spot, read by a faster car: its longer lookahead already reaches
-    # the corner, so it is asked to slow while a slower one is not
-    crawling = route.ideal_speed((60.0, 0.0, 0.0), 20.0, s=60.0)
-    fast = route.ideal_speed((60.0, 0.0, 0.0), 120.0, s=60.0)
-    assert crawling == IDEAL_SPEED_MAX_KPH
-    assert fast < crawling
+    # a car over the ceiling has to be reading further ahead than one at it
+    assert route.lookahead(140.0) > route.lookahead(IDEAL_SPEED_MAX_KPH)
+    assert route.lookahead(140.0) == LOOKAHEAD_MAX_M
+
+
+def test_ideal_speed_starts_dropping_at_the_braking_distance():
+    """A car at the ceiling is asked to slow for a far corner as soon as braking
+    for it stops being possible, not when the bend enters a shorter window."""
+    line = np.vstack([np.array([(x, 0.0, 0.0) for x in range(201)], float),
+                      _circle_line(5.0, 180.0) + (200.0, 0.0, 0.0)])
+    route = Route.from_geometry(None, line)
+    # the hairpin is 80 m ahead of the car at s=120: a car at the ceiling has to
+    # be reading it by then, and the target is already below the ceiling there
+    assert route.lookahead(IDEAL_SPEED_MAX_KPH) > 80.0
+    assert route.ideal_speed((120.0, 0.0, 0.0), IDEAL_SPEED_MAX_KPH, s=120.0) < IDEAL_SPEED_MAX_KPH
+    # far enough back that the car still has room, the ceiling stands
+    assert route.ideal_speed((10.0, 0.0, 0.0), IDEAL_SPEED_MAX_KPH, s=10.0) == IDEAL_SPEED_MAX_KPH
+    # and the target keeps falling as the corner closes, down to the floor
+    targets = [route.ideal_speed((float(x), 0.0, 0.0), IDEAL_SPEED_MAX_KPH, s=float(x))
+               for x in range(120, 200)]
+    assert all(b <= a for a, b in zip(targets, targets[1:]))
+    assert targets[-1] == pytest.approx(IDEAL_SPEED_MIN_KPH, abs=0.5)
 
 
 def test_ideal_speed_ramps_down_to_a_bend_instead_of_snapping():
@@ -2178,7 +2196,9 @@ def test_ideal_speed_ramps_down_to_a_bend_instead_of_snapping():
     route = Route.from_geometry(None, line)
     ideals = [route.ideal_speed((float(x), 0.0, 0.0), 80.0, s=float(x))
               for x in range(55, 121)]
-    assert ideals[0] == IDEAL_SPEED_MAX_KPH
+    # the bend is read from far enough off that the target has already started
+    # coming down before the car reaches it, and it falls smoothly from there
+    assert ideals[0] < IDEAL_SPEED_MAX_KPH
     assert max(abs(b - a) for a, b in zip(ideals, ideals[1:])) <= 3.0
     # mid-corner the target is the corner speed itself, floor aside
     assert ideals[-1] == pytest.approx(math.sqrt(CORNER_LAT_ACCEL * 15.0) * 3.6)
@@ -2199,40 +2219,74 @@ def test_ideal_speed_ramps_back_up_after_a_corner():
     assert max(abs(b - a) for a, b in zip(ideals, ideals[1:])) <= 3.0
     assert ideals[-1] > ideals[0]
     # far enough past the hairpin for the car to have gotten up to speed, the
-    # straight is the ceiling again
-    assert route.ideal_speed((0.0, 0.0, 0.0), 60.0, s=190.0) == IDEAL_SPEED_MAX_KPH
+    # straight is back at the ceiling
+    assert route.ideal_speed((0.0, 0.0, 0.0), 60.0, s=200.0) == pytest.approx(
+        IDEAL_SPEED_MAX_KPH, abs=0.5)
 
 
-def test_lookahead_grows_with_speed():
+def test_lookahead_reaches_the_braking_distance():
+    """The window has to reach as far as the car needs to brake to the slowest
+    corner the route can ask for, so the target starts coming down while the bend
+    is still ahead instead of when the car is on top of it - and it never shrinks
+    below what a car at the ceiling needs, so braking does not make the target
+    snap back up."""
     route = Route.from_geometry(None, np.array([(x, 0.0, 0.0)
-                                                for x in range(201)], float))
-    assert route.lookahead() == LOOKAHEAD_MIN_M
-    assert route.lookahead(0.0) == LOOKAHEAD_MIN_M
-    assert route.lookahead(100.0) == pytest.approx(
-        LOOKAHEAD_MIN_M + 100.0 * LOOKAHEAD_SPEED_FACTOR)
+                                                for x in range(301)], float))
+    v_max = IDEAL_SPEED_MAX_KPH / 3.6
+    v_min = IDEAL_SPEED_MIN_KPH / 3.6
+    ceiling_window = LOOKAHEAD_MIN_M + (v_max * v_max - v_min * v_min) / (2.0 * BRAKE_ACCEL)
+    assert route.lookahead() == pytest.approx(ceiling_window)
+    assert route.lookahead(IDEAL_SPEED_MAX_KPH) == pytest.approx(ceiling_window)
+    # a slower car still reads the corner it is braking for
+    assert route.lookahead(0.0) == pytest.approx(ceiling_window)
+    assert route.lookahead(IDEAL_SPEED_MIN_KPH) == pytest.approx(ceiling_window)
+    # a faster car has to be reading further ahead
+    assert route.lookahead(120.0) > route.lookahead(IDEAL_SPEED_MAX_KPH)
     # past the cap a faster car does not read the whole map ahead of it
     assert route.lookahead(1000.0) == LOOKAHEAD_MAX_M
 
 
-def test_turn_ahead_is_the_curvature_of_the_span_ahead():
-    """The turn channel reads the road just in front of the car, exactly: the
-    tightest radius fitted over the span, held over the whole span, signed by
-    the way the road bends."""
+def test_turn_ahead_is_the_heading_change_over_the_span():
+    """The turn channel reads the road just in front of the car exactly: the
+    heading the centerline gains across the span, metre by metre, so it never
+    claims a turn bigger than the road makes."""
     line = _circle_line(20.0, 90.0)
     route = Route.from_geometry(None, line)
     s = 5.0
     pos = line[int(round(s / route.length * (line.shape[0] - 1)))]
     assert route.turn_ahead(pos, s=s) == pytest.approx(
-        math.degrees(TURN_AHEAD_M / 20.0))
+        math.degrees(TURN_AHEAD_M / 20.0), abs=0.2)
     # the same arc mirrored is a right turn, so the channel is negative
     mirrored = np.column_stack([line[:, 0], -line[:, 1], line[:, 2]])
     right = Route.from_geometry(None, mirrored)
     assert right.turn_ahead((pos[0], -pos[1], 0.0), s=s) == pytest.approx(
-        -math.degrees(TURN_AHEAD_M / 20.0))
-    # a straight has no radius to read: no turn
+        -math.degrees(TURN_AHEAD_M / 20.0), abs=0.2)
+    # a straight has no turn to read
     straight = Route.from_geometry(None, [(x, 0.0, 0.0) for x in range(101)])
     assert straight.turn_ahead((50.0, 0.0, 0.0), s=50.0) == 0.0
-    # a bend tighter than the span is asked to turn more than a half turn,
-    # and the channel stops at one
+    # a bend that turns the road more than a half turn over the span is stopped
+    # at one
     hairpin = Route.from_geometry(None, _circle_line(3.0, 180.0))
-    assert hairpin.turn_ahead(hairpin.centerline[0], s=0.0) == 180.0
+    assert hairpin.turn_ahead(hairpin.centerline[0], s=0.0) == pytest.approx(
+        180.0, abs=1.0)
+
+
+def test_turn_ahead_counts_only_the_corner_the_span_reaches():
+    """A 90 deg turn reads the part of itself the span covers, so nowhere along
+    the approach does the channel report more than the 90 deg the road turns."""
+    straight = np.array([(x, 0.0, 0.0) for x in range(31)], float)
+    corner = _circle_line(6.0, 90.0) + (30.0, 0.0, 0.0)
+    tail = np.array([(36.0, 6.0 + y, 0.0) for y in range(1, 21)], float)
+    route = Route.from_geometry(None, np.vstack([straight, corner, tail]))
+    # a span that ends before the corner starts reads no turn
+    assert route.turn_ahead((15.0, 0.0, 0.0), s=15.0) == 0.0
+    # the span starts 2 m into the corner and runs past it: the heading gains
+    # the 2 / 6 rad it has already made up to the quarter turn
+    assert route.turn_ahead((32.0, 0.0, 0.0), s=32.0) == pytest.approx(
+        90.0 - math.degrees(2.0 / 6.0), abs=0.3)
+    # nowhere along the route does it read more turn than the corner has
+    turns = [route.turn_ahead((float(x), 0.0, 0.0), s=float(x))
+             for x in range(0, 40)]
+    assert max(abs(t) for t in turns) <= 90.0
+    # at the mouth of the corner it is reading the corner, not the straight
+    assert turns[30] > 85.0

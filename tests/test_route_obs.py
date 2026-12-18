@@ -121,18 +121,19 @@ def test_route_channels_scaling():
     for key in ROUTE_KEYS:
         assert obs[key].dtype == np.float32
         assert obs[key].shape == (1,)
-    # turn: the whole 10 m span read at the one radius fitted in it
+    # turn: the heading the road gains across the 10 m span ahead of the car
     route = _arc_route(20.0, 90.0)
     obs = route_channels(route, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], s=0.0)
     np.testing.assert_allclose(
-        obs["turn"], [math.degrees(TURN_AHEAD_M / 20.0) / 180.0])
+        obs["turn"], [math.degrees(TURN_AHEAD_M / 20.0) / 180.0], atol=1e-3)
     # the bend the other way is negative
     mirrored = Route.from_geometry(
         None, np.column_stack([route.centerline[:, 0], -route.centerline[:, 1],
                               route.centerline[:, 2]]))
     obs = route_channels(mirrored, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], s=0.0)
     np.testing.assert_allclose(obs["turn"],
-                               [-math.degrees(TURN_AHEAD_M / 20.0) / 180.0])
+                               [-math.degrees(TURN_AHEAD_M / 20.0) / 180.0],
+                               atol=1e-3)
     # no route at all: the neutral channels
     _assert_neutral(route_channels(None, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]))
 

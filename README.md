@@ -94,8 +94,9 @@ observation (the wrapped env is untouched):
 - `RouteObsWrapper` - the route channels, the debug window's ATTACK / TURN /
   TARGET normalized into `[-1, 1]`: `attack` (the attack angle on the route
   centerline, -180..180 deg -> -1..1), `turn` (the signed turn of the next
-  `TURN_AHEAD_M` (10 m) of route centerline, the tightest radius fitted in that
-  stretch held over the whole span, normalized like `attack`; positive is a
+  `TURN_AHEAD_M` (10 m) of route centerline - the heading the road gains across
+  that stretch, metre by metre, so a corner counts only for the part the span
+  reaches - normalized like `attack`; positive is a
   left turn) and `speed` (the car's airspeed minus the speed the route asks for
   at this pose, divided by that speed times `SPEED_TOLERANCE`, so it is at its
   limit exactly where the speed reward for the mismatch is). With no route they
