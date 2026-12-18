@@ -16,6 +16,7 @@ from beamng_tech_env.core.constants import (
     BEV_N,
     BRAKE_ACCEL,
     CORNER_LAT_ACCEL,
+    CORNER_READ_M,
     IDEAL_SPEED_MAX_KPH,
     IDEAL_SPEED_MIN_KPH,
     LIDAR_MAX_DIST,
@@ -2114,10 +2115,20 @@ def _circle_line(radius, angle_deg, steps=400):
                             np.zeros(steps)])
 
 
+def _tightest_radius(route, s, window):
+    """The tightest radius the route's per-metre corner fitting finds between half
+    a ``CORNER_READ_M`` behind arc length ``s`` and ``window`` metres ahead of it."""
+    radii, _ = route._radius_fits(s - CORNER_READ_M / 2.0, s + window)
+    if radii.size == 0:
+        return math.inf
+    radius = float(np.min(radii))
+    return math.inf if math.isinf(radius) else max(radius, 1.0)
+
+
 def test_ideal_speed_is_the_ceiling_on_a_straight():
     route = Route.from_geometry(None, np.array([(x, 0.0, 0.0)
                                                 for x in range(401)], float))
-    assert math.isinf(route.turn_radius(200.0, 30.0))
+    assert math.isinf(_tightest_radius(route, 200.0, 30.0))
     assert route.ideal_speed((200.0, 0.0, 0.0), 60.0, s=200.0) == IDEAL_SPEED_MAX_KPH
 
 
@@ -2131,7 +2142,8 @@ def test_ideal_speed_follows_the_corner_radius():
         s = radius * math.radians(90.0) / 2.0  # the car mid-corner
         mid = line[int(round(s / route.length * (line.shape[0] - 1)))]
         ideals.append(route.ideal_speed(mid, 60.0, s=s))
-        assert route.turn_radius(s, route.lookahead(60.0)) == pytest.approx(radius, rel=1e-3)
+        assert _tightest_radius(route, s, route.lookahead(60.0)) == pytest.approx(
+            radius, rel=1e-3)
     assert ideals[0] < ideals[1] < ideals[2]
     # the window is sampled at whole metres of arc, so the nearest sample to the
     # car is half a metre from where it actually is and the taper adds a little
@@ -2143,7 +2155,7 @@ def test_ideal_speed_follows_the_corner_radius():
 def test_ideal_speed_floors_at_a_hairpin():
     line = _circle_line(4.0, 180.0)
     route = Route.from_geometry(None, line)
-    assert route.turn_radius(route.length / 2.0, route.lookahead(60.0)) < 5.0
+    assert _tightest_radius(route, route.length / 2.0, route.lookahead(60.0)) < 5.0
     assert route.ideal_speed(line[200], 60.0, s=route.length / 2.0) == IDEAL_SPEED_MIN_KPH
 
 

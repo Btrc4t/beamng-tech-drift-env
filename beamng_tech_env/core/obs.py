@@ -39,7 +39,6 @@ from beamng_tech_env.core.constants import (
     IMU_ACC_MAX,
     IMU_ANGVEL_MAX,
     LIDAR_MAX_DIST,
-    MAX_GEAR,
     TRAVEL_ALIGN_MIN_KPH,
 )
 
@@ -608,8 +607,3 @@ def neutral_obs():
                                          BEV_ROAD_LEVEL / 255.0, np.float32)),
     }
     return {k: v for k, v in obs.items()}
-
-
-def gear_to_obs(gear):
-    """Absolute gear -> the normalised [0, 1] gear observation channel."""
-    return np.array([(float(gear) + 1.0) / (MAX_GEAR + 1.0)], np.float32)

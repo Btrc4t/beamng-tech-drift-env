@@ -302,9 +302,6 @@ class BeamNGBaseEnv(gym.Env):
     def _poll_lidar_points(self):
         return self.rig.poll_lidar_points()
 
-    def _read_ffb(self):
-        return self.rig.read_ffb()
-
     def _send_sensor_request(self):
         return self.rig.send_sensor_request()
 

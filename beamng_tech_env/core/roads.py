@@ -2691,26 +2691,6 @@ class Route:
         radii = np.where(np.abs(cross) <= 1e-9, math.inf, radii)
         return radii, np.sign(cross)
 
-    def turn_radius(self, s, lookahead=None):
-        """The tightest turn radius (metres) of the route within the lookahead
-        window around arc length ``s``: every metre of route from half a
-        ``CORNER_READ_M`` behind the car to ``lookahead`` metres ahead of it gets
-        its radius fitted (see :meth:`_radius_fits`), and the smallest of those
-        is the corner the car is heading into. Reading corners that short is
-        what makes a tight bend read as itself instead of being averaged into the
-        straight leading into it, and a corner ahead of the car is in the window
-        before the car reaches it, which is what makes the ideal speed drop early.
-        Infinity for a straight (or a route with too few samples).
-        """
-        if lookahead is None:
-            lookahead = LOOKAHEAD_MIN_M
-        radii, _ = self._radius_fits(float(s) - CORNER_READ_M / 2.0,
-                                     float(s) + float(lookahead))
-        if radii.size == 0:
-            return math.inf
-        radius = float(np.min(radii))
-        return math.inf if math.isinf(radius) else max(radius, 1.0)
-
     def _point_at(self, s):
         """The centerline positions (3D) at the arc lengths ``s`` (a scalar or an
         array of metres), each interpolated between the samples around it."""
@@ -2782,7 +2762,7 @@ class Route:
 
     def ideal_speed(self, pos, speed_kph=None, s=None):
         """The speed (kph) the route asks for at the car's position: the slowest
-        bend within the lookahead window (see :meth:`turn_radius`), raised by the
+        bend within the lookahead window (see :meth:`lookahead`), raised by the
         speed the car can get to it at. A bend ``d`` metres away whose corner speed
         is ``v`` asks for ``sqrt(v^2 + 2 * BRAKE_ACCEL * d)`` where the car is:
         one ahead of it, how fast the car can still be and brake down to the corner

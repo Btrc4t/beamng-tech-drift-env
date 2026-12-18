@@ -438,9 +438,8 @@ ROUTE_ANGLE_MAX = 180.0  # (deg) attack angle / turn ahead -> [-1, 1]
 # shapes up over the next few gates
 TURN_AHEAD_M = 10.0  # (m)
 AIRSPEED_MAX_KPH = 300.0  # kph -> [0, 1]
-BEV_N_RAW = 256  # LiDAR BEV grid size: the grid the point cloud is binned into
-BEV_N = 64       # the BEV the observation uses (BEV_N_RAW downscaled to it)
-BEV_SCALE = BEV_N_RAW // BEV_N  # the downscaling factor between the two grids
+BEV_N_RAW = 256  # the finer grid a LiDAR cloud could be binned on
+BEV_N = 64       # the BEV the observation uses, binned at directly
 # the BEV is centred on the car, row 0 straight ahead and row BEV_N // 2 the row
 # the car sits in, so its forward half is the first BEV_HALF rows: what a policy
 # sees when it is told to look only where the car is heading

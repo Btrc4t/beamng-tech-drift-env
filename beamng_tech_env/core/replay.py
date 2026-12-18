@@ -69,19 +69,6 @@ class ReplayController:
         """
         return self._lua("return core_replay.getState()")
 
-    def is_playing(self):
-        """True while a replay is in playback."""
-        return self.state() == "playback"
-
-    def is_paused(self):
-        """True while the playback is paused (the sim time is frozen).
-
-        A paused playback still reports state 'playback', so the environment
-        uses this (together with a stalled sim time) to tell a mid-replay pause
-        apart from the replay having finished.
-        """
-        return self._lua("return core_replay.isPaused()")
-
     def status(self):
         """Return ``(position_seconds, state, paused)`` in one round trip.
 

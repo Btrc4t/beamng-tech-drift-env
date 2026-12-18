@@ -395,14 +395,14 @@ class GameDriver:
         wedged game to let go of the tcom port before reconnecting.
         """
         self._hang_count += 1
-        if self._hang_count > MAX_HANG_RECOVERIES:
+        if self.hang_count > MAX_HANG_RECOVERIES:
             raise RuntimeError(
-                f"BeamNG unresponsive {self._hang_count} times in a row, giving up"
+                f"BeamNG unresponsive {self.hang_count} times in a row, giving up"
             ) from err
-        last_attempt = self._hang_count == MAX_HANG_RECOVERIES
+        last_attempt = self.hang_count == MAX_HANG_RECOVERIES
         if self.owns_process or last_attempt:
             _dbg(f"recover: game unresponsive ({type(err).__name__}: {err}); "
-                 f"killing and relaunching (hang #{self._hang_count}"
+                 f"killing and relaunching (hang #{self.hang_count}"
                  f"{', last attempt' if last_attempt else ''})")
             self.kill_game(force=last_attempt)
             self.wait_for_port_free()
@@ -412,7 +412,7 @@ class GameDriver:
                 time.sleep(FINAL_RECOVERY_WAIT)
         else:
             _dbg(f"recover: connected game unresponsive ({type(err).__name__}: {err}); "
-                 f"retrying connection (hang #{self._hang_count})")
+                 f"retrying connection (hang #{self.hang_count})")
         if self.beamng is not None:
             try:
                 self.beamng.disconnect()
