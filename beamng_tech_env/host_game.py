@@ -85,6 +85,14 @@ def main():
                              "road network "
                              "(default 0.05; 0 always resumes where it stopped) "
                              "- the reward is computed here, on the host")
+    parser.add_argument("--no-off-road-termination", action="store_true",
+                        help="do not end an agent's episode once it has been off "
+                             "the road it is meant to drive for "
+                             "OFFROAD_TERMINATION_STEPS steps in a row: the car "
+                             "keeps driving, those steps still pay nothing, and "
+                             "the episode still ends on damage or the route and "
+                             "reward timeouts - the termination is decided here, "
+                             "on the host")
     args = parser.parse_args()
     ip = args.ip
 
@@ -105,7 +113,8 @@ def main():
     zmq_port = args.zmq_port if args.zmq_port is not None else ZMQ_PORT
     server = RemoteGameServer(zmq_port=zmq_port, debug_window=args.debug_window,
                               distance_cap_kmh=args.distance_cap_kmh,
-                              idle_spawn_chance=args.idle_spawn_chance)
+                              idle_spawn_chance=args.idle_spawn_chance,
+                              off_road_termination=not args.no_off_road_termination)
     log(f"serving the env on {ip}:{zmq_port}"
         + (" (debug window on)" if args.debug_window else "")
         + " (Ctrl+C to stop)")

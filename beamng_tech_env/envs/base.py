@@ -110,7 +110,8 @@ class BeamNGBaseEnv(gym.Env):
 
     def __init__(self, render_mode=None, human_mode=False, ai_mode=False,
                  host="localhost", tcom_port=TCOM_PORT, launch=True,
-                 distance_cap_kmh=None, idle_spawn_chance=None):
+                 distance_cap_kmh=None, idle_spawn_chance=None,
+                 off_road_termination=True):
         self.human_mode = human_mode
         # AI (synthetic) mode: the game's built-in AI drives the car instead
         # of a human or an agent (see the drive env's _setup_ai_mode)
@@ -146,6 +147,12 @@ class BeamNGBaseEnv(gym.Env):
         # _change_spawn_on_idle)
         self.idle_spawn_chance = (IDLE_SPAWN_CHANGE_CHANCE if idle_spawn_chance is None
                                   else min(1.0, max(0.0, float(idle_spawn_chance))))
+        # whether an agent-driven episode ends as a failure once the car has been
+        # off the road it is meant to drive for OFFROAD_TERMINATION_STEPS steps in
+        # a row (see _off_road). Off, the car keeps driving after it leaves the
+        # road band: only the reward's off-road penalty still applies to those
+        # steps, and the episode still ends on damage, the route or reward timeouts
+        self.off_road_termination = bool(off_road_termination)
 
         assert render_mode is None or render_mode in self.metadata["render_modes"]
         self.render_mode = render_mode
@@ -433,7 +440,7 @@ class BeamNGBaseEnv(gym.Env):
         if self._off_centerline():
             return True, (f"off the route centerline "
                           f"({self.current['centerline_dist']:.1f} m)")
-        if self._off_road():
+        if self.off_road_termination and self._off_road():
             return True, (f"off the road for {self._off_road_steps} steps")
         return False, ""
 
@@ -462,10 +469,13 @@ class BeamNGBaseEnv(gym.Env):
         """True when an agent-driven car has been off the road it is meant to
         drive (``rig.on_road()``: the route's road surface, or any nearby road
         when there is no route) for OFFROAD_TERMINATION_STEPS steps in a row.
-        The car is no longer driving on a road, so the episode ends there. Human
-        and built-in-AI runs are not held to it, the same way they are exempt from
-        the centerline corridor: a recording that dips off the road is still a
-        recording, and a step whose read failed (``None``) never counts as off-road.
+        The car is no longer driving on a road, so the episode ends there unless
+        the env was built with ``off_road_termination=False``, which keeps this
+        measurement (the reward's off-road penalty and the respawn-pose rules
+        still use it) but lets the episode run on. Human and built-in-AI runs are
+        not held to it, the same way they are exempt from the centerline corridor:
+        a recording that dips off the road is still a recording, and a step whose
+        read failed (``None``) never counts as off-road.
         """
         return (self.agent_driven
                 and self._off_road_steps >= OFFROAD_TERMINATION_STEPS)

@@ -222,6 +222,35 @@ def test_a_human_driving_off_the_road_is_not_cut_off():
         env.close()
 
 
+def test_off_the_road_can_be_tolerated():
+    """With the off-road termination flag off, a car that leaves the road band
+    keeps driving: the episode is not a failure, but the pose is still no good to
+    respawn into and the centerline failure is untouched."""
+    from beamng_tech_env.core.constants import OFFROAD_TERMINATION_STEPS
+    from beamng_tech_env.core.roads import Route
+
+    env = BeamNGBaseEnv(off_road_termination=False)
+    try:
+        env.rig.set_route(Route.from_geometry(
+            None, [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0)]))
+        env.ego = _fake_ego(pos=(50.0, 8.0, 5.0))   # 8 m past the road's edge
+        env.rig.vehicle = env.ego
+        for _ in range(OFFROAD_TERMINATION_STEPS):
+            env._update_reward_state()
+        assert env._off_road() is True
+        assert env._check_failure() == (False, "")
+        assert env._checkpoint is None
+
+        # damage still ends the episode with the flag off
+        env.ego = _fake_ego(pos=(50.0, 8.0, 5.0), damage=12.0)
+        env.rig.vehicle = env.ego
+        env._update_reward_state()
+        failed, reason = env._check_failure()
+        assert failed and "damage" in reason
+    finally:
+        env.close()
+
+
 def test_the_spawn_sits_a_metre_down_the_route():
     """The spawn is moved a metre along the route rather than dropped on its
     first point: the route's road surface starts there, so a car exactly on it

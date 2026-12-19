@@ -92,11 +92,12 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                  ai_speed=None, ai_aggression=0.3, host="localhost",
                  tcom_port=TCOM_PORT, launch=True, level=DEFAULT_LEVEL,
                  distance_cap_kmh=None, route_random=True,
-                 idle_spawn_chance=None):
+                 idle_spawn_chance=None, off_road_termination=True):
         super().__init__(render_mode=render_mode, human_mode=human_mode,
                         ai_mode=ai_mode, host=host, tcom_port=tcom_port,
                         launch=launch, distance_cap_kmh=distance_cap_kmh,
-                        idle_spawn_chance=idle_spawn_chance)
+                        idle_spawn_chance=idle_spawn_chance,
+                        off_road_termination=off_road_termination)
         self.level = level
         # how each episode's route goal is chosen (see _goal_pins)
         self.route_random = bool(route_random)
