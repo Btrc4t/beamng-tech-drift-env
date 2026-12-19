@@ -33,7 +33,9 @@ import numpy as np
 from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
     ALLOWED_GEARS,
+    BEV_HALF,
     BEV_N,
+    BEV_SIDE_CUT,
     LIDAR_MAX_DIST,
     MAX_GEAR,
     SPEED_TOLERANCE,
@@ -78,6 +80,25 @@ _GATE_REVERSED_COLOR = (0, 0, 255)
 _ROUTE_SURFACE_COLOR = (210, 160, 60)
 _ROUTE_SURFACE_EDGE_COLOR = (255, 200, 90)
 _ROUTE_SURFACE_ALPHA = 0.35
+# the cells a --half-bev or --quarter-bev observation drops are shaded red on the
+# window's BEV: the window always shows the whole grid, so the shading is what
+# tells the viewer which part of it the policy is not seeing
+_CROP_COLOR = (0, 0, 220)
+_CROP_EDGE_COLOR = (0, 0, 255)
+_CROP_ALPHA = 0.4
+
+
+def _crop_regions(crop):
+    """The grid rectangles a cut drops, as (row0, row1, col0, col1) in BEV grid
+    units: the rows behind the car for a half, plus the columns out to the sides
+    of the forward half for a quarter. Nothing for an uncut grid."""
+    if crop not in ("half", "quarter"):
+        return []
+    regions = [(BEV_HALF, BEV_N, 0, BEV_N)]
+    if crop == "quarter":
+        regions.append((0, BEV_HALF, 0, BEV_SIDE_CUT))
+        regions.append((0, BEV_HALF, BEV_N - BEV_SIDE_CUT, BEV_N))
+    return regions
 
 
 def make_layout(width=960):
@@ -124,13 +145,14 @@ def enqueue_latest(q, payload):
 def _full_bev(bev):
     """The BEV as the window draws it: always the full (BEV_N, BEV_N) grid.
 
-    A policy handed only the BEV's forward half (--half-bev) still gets the whole
-    bird's-eye view in the window - the env renders it and the rig keeps it (see
-    DebugWindowWrapper._extras). When neither is available (a dummy env, a
-    dataset recorded on the half image), the missing rows behind the car are
-    padded empty: the road outlines, the route and the beams are all keyed on the
-    full grid, so a short image would be stretched and every overlay would land
-    in the wrong place.
+    A policy handed only part of the BEV (--half-bev, --quarter-bev) still gets the
+    whole bird's-eye view in the window - the env renders it and the rig keeps it
+    (see DebugWindowWrapper._extras), and the cells the observation drops are
+    shaded red (see _shade_crop). When neither is available (a dummy env, a
+    dataset recorded on a cut image), the missing rows behind the car are padded
+    empty: the road outlines, the route and the beams are all keyed on the full
+    grid, so a short image would be stretched and every overlay would land in the
+    wrong place.
     """
     if bev is None:
         return None
@@ -166,8 +188,25 @@ def _scalar(value):
     return float(np.asarray(value).reshape(-1)[0])
 
 
+def _shade_crop(cv2, img, crop, L, scale):
+    """Shade the grid cells a --half-bev or --quarter-bev observation drops, in
+    translucent red with a solid edge, so the window still shows the whole bird's
+    eye view while marking the part the policy cannot see."""
+    for row0, row1, col0, col1 in _crop_regions(crop):
+        y0, y1 = int(row0 * scale), int(row1 * scale)
+        x0, x1 = int(col0 * scale), int(col1 * scale)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        region = np.zeros((L.bev_px, L.bev_px), np.float32)
+        region[y0:y1, x0:x1] = _CROP_ALPHA
+        color = np.asarray(_CROP_COLOR, np.float32)
+        img[:] = ((1.0 - region[..., None]) * img
+                  + region[..., None] * color).astype(np.uint8)
+        cv2.rectangle(img, (x0, y0), (x1 - 1, y1 - 1), _CROP_EDGE_COLOR, 1)
+
+
 def _draw_bev(cv2, frame, grid, dists, L, x0, outlines=None, centerline=None,
-              waypoints=None, surface=None):
+              waypoints=None, surface=None, crop=None):
     """One BEV panel at column offset ``x0``: the grid resized to the panel
     (uint8 as-is, float scaled 0..1 -> 0..255) with the route's road surface
     painted translucently over it (``surface``: an (BEV_N, BEV_N) occupancy
@@ -180,7 +219,9 @@ def _draw_bev(cv2, frame, grid, dists, L, x0, outlines=None, centerline=None,
     positions and "state" (0 = not crossed, 1 = passed toward the goal, -1 =
     passed the other way), drawn as arrows pointing in the car's pointing
     direction) and the beam rays (``dists`` in metres, one per
-    beam) drawn from the panel center, red (near) to green (far)."""
+    beam) drawn from the panel center, red (near) to green (far). ``crop`` ("half"
+    or "quarter") shades the grid cells the observation drops, so the whole bird's
+    eye view is still on the panel and the part the policy cannot see is marked."""
     if grid.ndim == 3:
         grid = grid[0]
     if grid.dtype != np.uint8:
@@ -193,6 +234,8 @@ def _draw_bev(cv2, frame, grid, dists, L, x0, outlines=None, centerline=None,
                                   interpolation=cv2.INTER_NEAREST),
                        cv2.COLOR_GRAY2BGR)
     scale = L.bev_px / BEV_N
+    if crop:
+        _shade_crop(cv2, img, crop, L, scale)
     if surface is not None:
         # the route's road goes under everything else on the panel: the fill
         # is translucent so the BEV still reads through it, and the stroke
@@ -454,7 +497,8 @@ def _render_frame(cv2, p, traces, L):
             # without the overlay rather than failing the frame
             dists = []
         _draw_bev(cv2, frame, p["bev"], dists, L, 0, p.get("road_outlines"),
-                  p.get("centerline"), p.get("waypoints"), p.get("road_surface"))
+                  p.get("centerline"), p.get("waypoints"), p.get("road_surface"),
+                  p.get("bev_crop"))
         _label(cv2, frame, "LiDAR BEV", 0, L)
     _draw_panel(cv2, frame, p, traces, L)
     return frame
@@ -463,7 +507,7 @@ def _render_frame(cv2, p, traces, L):
 def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
                   centerline_dist=None, on_road=None, waypoints=None,
                   attack_angle=None, turn_ahead=None, beams=None, pedals=None,
-                  ideal_speed=None, surface=None):
+                  ideal_speed=None, surface=None, crop=None):
     """The frame payload dict for one update (the display thread renders it).
     ``outlines``: the road surface edge outlines in BEV grid (row, col) units,
     as (outline, active) tuples (active = the road surface the car is closest
@@ -504,6 +548,7 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
         "on_road": (bool(on_road) if on_road is not None else None),
         "road_surface": (np.asarray(surface, np.uint8)
                          if surface is not None else None),
+        "bev_crop": crop if crop in ("half", "quarter") else None,
         "waypoints": (
             {"points": np.asarray(waypoints["points"], float),
              "state": np.asarray(waypoints["state"], np.int8)}
@@ -555,7 +600,8 @@ class DebugWindow:
     def update(self, obs, action=None, reward=0.0, bev=None, outlines=None,
                centerline=None, centerline_dist=None, on_road=None,
                waypoints=None, attack_angle=None, turn_ahead=None,
-               beams=None, pedals=None, ideal_speed=None, surface=None):
+               beams=None, pedals=None, ideal_speed=None, surface=None,
+               crop=None):
         """Queue one frame for the display thread (non-blocking, drop-oldest).
 
         obs: the env's Dict observation (missing channels show as 0).
@@ -595,6 +641,8 @@ class DebugWindow:
         ideal_speed: the speed the route asks for at the car's pose, in kph (see
         core.roads.Route.ideal_speed; shown in the telemetry panel as TARGET, the
         speed the reward's speed term is paying for; None when there is no route).
+        crop: how the observation's BEV is cut ("half" or "quarter"); the window
+        still draws the whole grid and shades the cells the policy does not get.
         """
         if self._closed.is_set():
             return
@@ -602,7 +650,7 @@ class DebugWindow:
                        _payload_from(obs, action, reward, bev, outlines,
                                      centerline, centerline_dist, on_road,
                                      waypoints, attack_angle, turn_ahead,
-                                     beams, pedals, ideal_speed, surface))
+                                     beams, pedals, ideal_speed, surface, crop))
 
     def close(self):
         """Stop the display thread and destroy the window (idempotent)."""
@@ -653,14 +701,30 @@ class DebugWindow:
             cv2.destroyAllWindows()
 
 
+def _env_bev_crop(env):
+    """How a wrapped env chain cuts the BEV ("full", "half" or "quarter").
+
+    The cut wrapper can sit anywhere below the debug window, so the chain is
+    walked down to find it; an env that never cuts the BEV gives "full".
+    """
+    node = env
+    while node is not None:
+        crop = getattr(node, "crop", None)
+        if crop in ("half", "quarter"):
+            return crop
+        node = getattr(node, "env", None)
+    return "full"
+
+
 class DebugWindowWrapper(gym.Wrapper):
     """Show the env in a live debug window (see DebugWindow).
 
     Wrap the env anywhere in the chain; the BEV and the road surface
     outlines are found either way (the observation, or the raw env's rig when
-    the obs went through BeamsWrapper). step() and reset() hand the frame to
-    the display thread through a single-slot queue, so the agent loop only
-    pays for a non-blocking put.
+    the obs went through BeamsWrapper). A BEV cut applied anywhere below the
+    window (--half-bev, --quarter-bev) is marked on the panel in red: the
+    window still draws the whole grid, so the shading shows what the policy is
+    not seeing.
 
         env = DebugWindowWrapper(env)
     """
@@ -668,6 +732,7 @@ class DebugWindowWrapper(gym.Wrapper):
     def __init__(self, env, **window_kwargs):
         super().__init__(env)
         self.window = DebugWindow(**window_kwargs)
+        self.crop = _env_bev_crop(env)
 
     def _beams(self, obs):
         """The beams the observation already carries, so the window draws the
@@ -695,7 +760,7 @@ class DebugWindowWrapper(gym.Wrapper):
         rig = getattr(self.env.unwrapped, "rig", None)
         if rig is not None:
             # the window shows the whole bird's-eye view even when the policy is
-            # looking at only the BEV's forward half (--half-bev), so the car
+            # looking at only part of it (--half-bev, --quarter-bev), so the car
             # keeps its place in the middle of the grid it was drawn for
             if bev is None or bev.shape[-2:] != (BEV_N, BEV_N):
                 bev = getattr(rig, "_last_bev", bev)
@@ -736,7 +801,8 @@ class DebugWindowWrapper(gym.Wrapper):
                            centerline=centerline, centerline_dist=centerline_dist,
                            on_road=on_road, waypoints=waypoints,
                            attack_angle=attack_angle, turn_ahead=turn_ahead,
-                           beams=self._beams(obs), surface=surface)
+                           beams=self._beams(obs), surface=surface,
+                           crop=self.crop)
         return obs, info
 
     def step(self, action):
@@ -757,7 +823,7 @@ class DebugWindowWrapper(gym.Wrapper):
                            pedals=info.get("applied_pedals"),
                            ideal_speed=(info.get("reward_components") or {}).get(
                                "ideal_speed_kph"),
-                           surface=surface)
+                           surface=surface, crop=self.crop)
         return obs, reward, terminated, truncated, info
 
     def close(self):

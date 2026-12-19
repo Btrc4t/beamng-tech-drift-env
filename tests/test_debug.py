@@ -15,6 +15,7 @@ import pytest
 
 from beamng_tech_env.core.constants import (
     ALLOWED_GEARS,
+    BEV_HALF,
     BEV_N,
     STEERING_AXES,
     gear_to_action,
@@ -28,9 +29,12 @@ from beamng_tech_env.debug import (
     TRACE_LEN,
     DebugWindow,
     DebugWindowWrapper,
+    _crop_regions,
+    _env_bev_crop,
     _full_bev,
     _payload_from,
     _render_frame,
+    _shade_crop,
     enqueue_latest,
     make_layout,
     make_traces,
@@ -260,6 +264,91 @@ def test_render_frame_survives_a_half_bev():
     # part that needs the full grid, so they are dropped rather than raising
     frame = _render_frame(cv2, _payload(bev=half), make_traces(), L)
     assert frame.shape == (L.height, L.width, 3)
+
+
+def test_crop_regions_name_the_cells_a_cut_drops():
+    assert _crop_regions(None) == []
+    assert _crop_regions("full") == []
+    assert _crop_regions("half") == [(BEV_HALF, BEV_N, 0, BEV_N)]
+    assert _crop_regions("quarter") == [(BEV_HALF, BEV_N, 0, BEV_N),
+                                        (0, BEV_HALF, 0, BEV_N // 4),
+                                        (0, BEV_HALF, BEV_N - BEV_N // 4, BEV_N)]
+
+
+def test_shading_a_cut_bev_washes_the_dropped_cells_red():
+    L = make_layout(960)
+    scale = L.bev_px / BEV_N
+    img = np.zeros((L.bev_px, L.bev_px, 3), np.uint8)
+    _shade_crop(cv2, img, "quarter", L, scale)
+
+    def pixel(row, col):
+        return tuple(img[int((row + 0.5) * scale), int((col + 0.5) * scale)])
+
+    # the top-centre quarter the policy keeps is left alone
+    assert pixel(4, 32) == (0, 0, 0)
+    # the rows behind the car and the columns to the sides are washed red (BGR)
+    for row, col in ((56, 32), (16, 4), (16, 60)):
+        red = pixel(row, col)
+        assert red[2] > 0 and red[2] > red[0], (row, col, red)
+    # an uncut grid is left as it is
+    plain = np.zeros((L.bev_px, L.bev_px, 3), np.uint8)
+    _shade_crop(cv2, plain, "full", L, scale)
+    assert np.all(plain == 0)
+
+
+def test_render_frame_marks_a_cut_bev_without_cropping_the_panel():
+    """--half-bev and --quarter-bev shrink what the policy reads, not what the
+    window draws: the dropped cells are shaded on top of the whole grid, so the
+    part of the bird's eye view the policy is blind to stays visible.
+    """
+    L = make_layout(960)
+    scale = L.bev_px / BEV_N
+    grid = np.full((1, BEV_N, BEV_N), 128, np.uint8)
+    plain = _render_frame(cv2, _payload_from(_obs(bev=grid), None, 0.0, None),
+                          make_traces(), L)
+    marked = _render_frame(cv2,
+                           _payload_from(_obs(bev=grid), None, 0.0, None, crop="quarter"),
+                           make_traces(), L)
+    half = _render_frame(cv2,
+                         _payload_from(_obs(bev=grid), None, 0.0, None, crop="half"),
+                         make_traces(), L)
+
+    # the window keeps drawing the whole grid, never a shrunk copy of it
+    assert marked.shape == plain.shape == half.shape
+
+    def px(frame, row, col):
+        return tuple(frame[int((row + 0.5) * scale), int((col + 0.5) * scale)])
+
+    # the quarter in front of the car is the part the policy keeps, so it is drawn
+    # exactly as an uncut run draws it
+    for row, col in ((4, 32), (28, 20), (8, 44)):
+        assert px(marked, row, col) == px(plain, row, col), (row, col)
+    # the cells a quarter cut drops are shaded, and a half cut drops only the back
+    for row, col in ((56, 32), (16, 4), (16, 60)):
+        assert px(marked, row, col) != px(plain, row, col), (row, col)
+    assert px(half, 16, 4) == px(plain, 16, 4)
+    assert px(half, 56, 32) != px(plain, 56, 32)
+
+
+def test_the_debug_window_reads_the_cut_off_the_env_chain():
+    from beamng_tech_env.wrappers import HalfBEVWrapper, QuarterBEVWrapper
+
+    class _Plain(gym.Env):
+        observation_space = gym.spaces.Dict({
+            "bev": gym.spaces.Box(0, 255, (1, BEV_N, BEV_N), np.uint8)})
+        action_space = gym.spaces.Box(-1.0, 1.0, shape=(3,), dtype=np.float32)
+
+        def reset(self, seed=None, options=None):
+            return {"bev": np.zeros((1, BEV_N, BEV_N), np.uint8)}, {}
+
+        def step(self, action):
+            return self.reset()
+
+    assert _env_bev_crop(_Plain()) == "full"
+    assert _env_bev_crop(HalfBEVWrapper(_Plain())) == "half"
+    assert _env_bev_crop(QuarterBEVWrapper(_Plain())) == "quarter"
+    # the cut is found however deep it sits in the chain
+    assert _env_bev_crop(HalfBEVWrapper(QuarterBEVWrapper(_Plain()))) == "half"
 
 
 def test_update_never_blocks():

@@ -17,9 +17,11 @@ observations from the env:
   debug window's ATTACK / TURN / TARGET - together with that target speed
   itself, the car's distance from the centerline and whether it is on the road
   the route runs on, all normalized (see ROUTE_OBS_KEYS).
-- **the forward half of the BEV** (HalfBEVWrapper): the rows behind the car's
-  own row dropped, so the image the policy reads is the ground it is heading
-  into. The env still builds the whole BEV: only the observation shrinks.
+- **the part of the BEV the policy sees** (BEVCropWrapper, with HalfBEVWrapper
+  for the common case): the rows behind the car's own row dropped (``"half"``),
+  or that half cut to its middle columns (``"quarter"``), so the image the policy
+  reads is the ground it is heading into. The env still builds the whole BEV:
+  only the observation shrinks.
 
 An obstacle (for the beams) is a LiDAR return more than ~15 cm above the
 local street level (curbs and sidewalks count). The street level is the zero
@@ -34,6 +36,7 @@ Usage:
     env = RouteObsWrapper(env)     # obs: + the route channels (ROUTE_OBS_KEYS)
     env = BeamsWrapper(env)        # obs: "bev" swapped for "beams"
     env = HalfBEVWrapper(env)      # obs: "bev" cut to its forward half
+    env = BEVCropWrapper(env, "quarter")  # obs: "bev" cut to a BEV_HALF x BEV_QUARTER
     beams = bev_to_beams(obs["bev"])  # dataset side, (T,1,64,64) -> (T,20)
 """
 import gymnasium as gym
@@ -184,7 +187,48 @@ class BeamsWrapper(gym.Wrapper):
         return self._swap(obs), reward, terminated, truncated, info
 
 
-# -- the forward half of the BEV -------------------------------------------
+# -- how much of the BEV the policy sees ------------------------------------
+def crop_bev(image, crop="full"):
+    """The part of a BEV image the policy reads under a cut: ``"full"`` the whole
+    grid, ``"half"`` its forward half (the rows behind the car dropped), and
+    ``"quarter"`` that half with BEV_SIDE_CUT columns dropped off each side. An
+    unknown cut leaves the image as it is.
+
+    The cut is made on the image axes, so stacked frames of it are cut the same
+    way.
+    """
+    arr = np.asarray(image)
+    if crop not in ("half", "quarter"):
+        return arr
+    rows = arr.shape[-2] // 2
+    if crop == "half":
+        return arr[..., :rows, :]
+    cut = arr.shape[-1] // 4
+    return arr[..., :rows, cut:arr.shape[-1] - cut]
+
+
+def bev_crop_space(obs_space: gym.spaces.Dict, crop="full") -> gym.spaces.Dict:
+    """A Dict observation space whose "bev" image is cut to ``crop`` (see
+    :func:`crop_bev`), or the space unchanged when there is no BEV channel to cut.
+
+    The BEV is centred on the car with row 0 straight ahead and the middle row
+    the row the car sits in, so a cut keeps the ground it is heading into: the
+    env's (1, BEV_N, BEV_N) image becomes (1, BEV_N // 2, BEV_N) for a half and
+    (1, BEV_N // 2, BEV_QUARTER) for a quarter. A grid of any other size is cut
+    the same way. The bounds and dtype are the image's own, so SB3 still runs its
+    CNN feature extractor over it.
+    """
+    image = obs_space.spaces.get("bev")
+    if crop not in ("half", "quarter") or image is None or len(image.shape) != 3:
+        return obs_space
+    kept = crop_bev(np.zeros((1, image.shape[1], image.shape[2]),
+                            dtype=image.dtype), crop)
+    space = dict(obs_space.spaces)
+    space["bev"] = gym.spaces.Box(float(np.min(image.low)), float(np.max(image.high)),
+                                  kept.shape, image.dtype)
+    return gym.spaces.Dict(space)
+
+
 def bev_half_space(obs_space: gym.spaces.Dict, half: bool = True) -> gym.spaces.Dict:
     """A Dict observation space whose "bev" image is the BEV's forward half
     (``half``), or the space unchanged when there is no BEV channel to cut.
@@ -195,36 +239,34 @@ def bev_half_space(obs_space: gym.spaces.Dict, half: bool = True) -> gym.spaces.
     of any other size is cut in half the same way. The bounds and dtype are the
     image's own, so SB3 still runs its CNN feature extractor over it.
     """
-    image = obs_space.spaces.get("bev")
-    if not half or image is None or len(image.shape) != 3:
-        return obs_space
-    space = dict(obs_space.spaces)
-    space["bev"] = gym.spaces.Box(float(np.min(image.low)), float(np.max(image.high)),
-                                  (image.shape[0], image.shape[1] // 2, image.shape[2]),
-                                  image.dtype)
-    return gym.spaces.Dict(space)
+    return bev_crop_space(obs_space, "half" if half else "full")
 
 
-class HalfBEVWrapper(gym.Wrapper):
-    """Hand the policy only the BEV's forward half, dropping the rows behind it.
+class BEVCropWrapper(gym.Wrapper):
+    """Hand the policy only part of the BEV, according to ``crop``: the forward
+    half (``"half"``), that half cut to its middle columns (``"quarter"``), or
+    the whole grid (``"full"``, which cuts nothing).
 
     The wrapped env is untouched: it still renders the whole BEV, road-corrects
     it and paints the route corridor on it, and any channel derived from it
     (the beams) is derived before the cut. Only the image the policy reads gets
-    shorter, which is what makes the CNN input half as wide in height.
+    smaller, which is what makes the CNN input shorter.
     """
 
-    def __init__(self, env: gym.Env):
+    def __init__(self, env: gym.Env, crop="half"):
         super().__init__(env)
-        space = bev_half_space(env.observation_space)
-        self.rows = space.spaces["bev"].shape[1] if "bev" in space.spaces else None
+        self.crop = crop if crop in ("half", "quarter") else "full"
+        space = bev_crop_space(env.observation_space, self.crop)
+        image = space.spaces.get("bev")
+        self.shape = image.shape if image is not None else None
         self.observation_space = space
 
     def _cut(self, obs):
-        if not isinstance(obs, dict) or self.rows is None or "bev" not in obs:
+        if self.crop == "full" or not isinstance(obs, dict) \
+                or self.shape is None or "bev" not in obs:
             return obs
         obs = dict(obs)
-        obs["bev"] = np.asarray(obs["bev"])[..., :self.rows, :]
+        obs["bev"] = crop_bev(obs["bev"], self.crop)
         return obs
 
     def reset(self, seed=None, options=None):
@@ -234,6 +276,28 @@ class HalfBEVWrapper(gym.Wrapper):
     def step(self, action):
         obs, reward, terminated, truncated, info = super().step(action)
         return self._cut(obs), reward, terminated, truncated, info
+
+
+class HalfBEVWrapper(BEVCropWrapper):
+    """Hand the policy only the BEV's forward half, dropping the rows behind it.
+
+    The wrapped env is untouched: it still renders the whole BEV, road-corrects
+    it and paints the route corridor on it, and any channel derived from it
+    (the beams) is derived before the cut. Only the image the policy reads gets
+    shorter, which is what makes the CNN input half as wide in height.
+    """
+
+    def __init__(self, env: gym.Env):
+        super().__init__(env, "half")
+
+
+class QuarterBEVWrapper(BEVCropWrapper):
+    """Hand the policy only the BEV's top-centre quarter: the forward half of the
+    rows, with BEV_SIDE_CUT columns dropped off each side (see BEVCropWrapper).
+    """
+
+    def __init__(self, env: gym.Env):
+        super().__init__(env, "quarter")
 
 
 # -- route channels ----------------------------------------------------------

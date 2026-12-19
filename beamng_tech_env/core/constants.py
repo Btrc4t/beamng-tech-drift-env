@@ -465,6 +465,11 @@ BEV_N = 64       # the BEV the observation uses, binned at directly
 # the car sits in, so its forward half is the first BEV_HALF rows: what a policy
 # sees when it is told to look only where the car is heading
 BEV_HALF = BEV_N // 2  # rows of the BEV's forward half
+# --quarter-bev cuts the sides of that half as well: BEV_SIDE_CUT columns off
+# each side, leaving the BEV_HALF x BEV_HALF square of ground straight in front
+# of the car, a quarter of the grid
+BEV_SIDE_CUT = BEV_N // 4  # columns dropped from each side of the forward half
+BEV_QUARTER = BEV_N - 2 * BEV_SIDE_CUT  # columns of the quarter BEV (32)
 # ego body box: drops the car's own LiDAR returns at the point-cloud stage.
 # x/y are enlarged to cover the full LiDAR-visible body (the roof LiDAR
 # catches the spoiler when stopped and the banked front while drifting); the z
