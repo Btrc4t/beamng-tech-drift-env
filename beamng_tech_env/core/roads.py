@@ -29,7 +29,10 @@ game's own navigation (``core_groundMarkers.setPath``): there is no in-memory
 route planner, the graph the :class:`Navigraph` keeps is only used to rank the
 pins an episode's route is built between by road distance (``road_distances``,
 ``pin_road_distances``): the env drops pins on the network's road centerlines
-(``route_pins``) and the game plans a leg from one to the next. A
+(``route_pins``) and the game plans a leg from one to the next. The one
+exception is a walked route (``walk_route``), which traces connected road
+sections turn by turn over that graph instead of asking the game to pathfind
+between two ends. A
 :class:`Route` carries its dense 3D centerline, its waypoints (evenly spaced
 targets plus one at every planned node), its length, and the distance from a
 world position to the nearest waypoint.
@@ -86,6 +89,11 @@ from beamng_tech_env.core.constants import (
     ROUTE_SURFACE_CELL,
     ROUTE_SURFACE_DEFAULT_HALF_WIDTH,
     ROUTE_SURFACE_MERGE,
+    ROUTE_WALK_ATTEMPTS,
+    ROUTE_WALK_LENGTH,
+    ROUTE_WALK_MAX_SECTIONS,
+    ROUTE_WALK_MAX_TURN_DEG,
+    ROUTE_WALK_STRAIGHT_DEG,
     TURN_AHEAD_M,
     WAYPOINT_DEBUG_MAX_DIST,
     WAYPOINT_MERGE_DIST,
@@ -1378,17 +1386,12 @@ class Navigraph:
         d2 = ((self._route_coords - pos) ** 2).sum(axis=1)
         return int(np.argmin(d2))
 
-    def road_distances(self, start, dir_mult=1.0):
-        """The shortest road distance (metres) from world position ``start``
-        to every graph node, as a (n,) float array (inf where unreachable): a
-        full Dijkstra on the CSR routing graph, with the game's one-way
-        direction penalty (``dir_mult``) on the per-edge cost. ``start`` is
-        snapped to its nearest node. Only used to rank the candidate route pins
-        by how far away they are on the network, so the env plans toward a far
-        pin (a short route is unlikely); the route itself is always planned by
-        the game (see :func:`plan_route_game`)."""
-        if self._route_coords.shape[0] == 0:
-            return np.empty(0, float)
+    def _routing_lists(self):
+        """The routing graph as python lists - adjacency offsets, neighbour node
+        indices, per-edge lengths, one-way flags and in-nodes - built once from
+        the CSR arrays and cached, since list indexing in the per-edge hot path
+        beats numpy scalar indexing (see :meth:`road_distances` and
+        :meth:`walk_route`)."""
         if self._route_lists is None:
             self._route_lists = (
                 self._route_csr_indptr.tolist(),
@@ -1396,7 +1399,163 @@ class Navigraph:
                 self._route_edge_len.tolist(),
                 self._route_edge_oneway.tolist(),
                 self._route_edge_innode.tolist())
-        indptr, indices, lens, oneway, innode = self._route_lists
+        return self._route_lists
+
+    def _walk_choices(self, node, heading, indptr, indices, oneway, innode,
+                      used, straight_deg, max_turn_deg, rng):
+        """The left and right turns open at ``node`` to a walk that came in on
+        ``heading`` (a (x, y) vector, or None for the walk's first step): every
+        edge leading to a junction the walk can still leave by at least two
+        roads comes before one it could only come back out of, so the walk does
+        not walk into a dead end it has to stop at. Within each group the turns
+        are in a random order. Edges already walked, and edges that point the
+        wrong way along a one-way road, are not options at all."""
+        coords = self._route_coords
+        cands = []
+        for k in range(indptr[node], indptr[node + 1]):
+            v = int(indices[k])
+            edge = (min(node, v), max(node, v))
+            if edge in used:
+                continue
+            # a one-way edge can only be walked the way it points
+            if oneway[k] and innode[k] == v:
+                continue
+            dx = float(coords[v][0] - coords[node][0])
+            dy = float(coords[v][1] - coords[node][1])
+            if math.hypot(dx, dy) < 1e-6:
+                continue
+            if heading is None:
+                ang = 0.0
+            else:
+                hx, hy = heading
+                ang = abs(math.degrees(
+                    math.atan2(hx * dy - hy * dx, hx * dx + hy * dy)))
+                # going straight on, or turning back on the road just walked,
+                # is neither a left nor a right turn
+                if ang < straight_deg or ang > max_turn_deg:
+                    continue
+            exits = 0
+            for kk in range(indptr[v], indptr[v + 1]):
+                w = int(indices[kk])
+                other = (min(v, w), max(v, w))
+                if other in used or other == edge:
+                    continue
+                if oneway[kk] and innode[kk] == w:
+                    continue
+                exits += 1
+            cands.append((exits, ang, v, edge))
+        open_turns = [c for c in cands if c[0] > 1]
+        dead_ends = [c for c in cands if c[0] <= 1]
+        rng.shuffle(open_turns)
+        rng.shuffle(dead_ends)
+        return open_turns + dead_ends
+
+    def walk_route(self, start, length=ROUTE_WALK_LENGTH, rng=None,
+                   sections=ROUTE_WALK_MAX_SECTIONS,
+                   straight_deg=ROUTE_WALK_STRAIGHT_DEG,
+                   max_turn_deg=ROUTE_WALK_MAX_TURN_DEG):
+        """Walk connected road sections from world position ``start`` (snapped to
+        the node nearest it), taking a left or a right turn at every junction and
+        never the straight-on continuation, until ``length`` metres of road have
+        been walked.
+
+        Unlike every other route here, this one is built in memory from the
+        navigraph graph instead of planned by the game. At the junction the walk
+        stands on, every edge not walked yet (and not pointing the wrong way
+        along a one-way road) whose heading is between ``straight_deg`` and
+        ``max_turn_deg`` away from the heading the walk came in on is a left or a
+        right turn. The walk takes one of them, and when a junction has none left
+        it steps back to the last junction that does and turns there instead, so
+        it fills in around itself rather than giving up early. It never walks the
+        same road twice, and it stops once ``sections`` sections have been walked.
+        A walk that still runs out of road is retried from the same start with
+        fresh random turn order (``ROUTE_WALK_ATTEMPTS`` times), the longest being
+        the one returned.
+
+        Returns ``(path, arc)``: ``path`` is the ordered world positions walked
+        through (``start`` first, then one per junction), and ``arc[i]`` the metres
+        of road walked to reach ``path[i]`` - the arc lengths at which the sections
+        of a walked route end."""
+        coords = self._route_coords
+        start = tuple(float(c) for c in start)
+        if coords.shape[0] < 2:
+            return [start], [0.0]
+        indptr, indices, _lens, oneway, innode = self._routing_lists()
+        rng = np.random.default_rng() if rng is None else rng
+        start_node = self._nearest_node(start)
+        section_limit = max(1, int(sections))
+        # how many junctions one walk may visit while looking for a long enough
+        # route, so a network with no route of the wanted length is given up on
+        # rather than searched exhaustively
+        try_limit = 8 * section_limit
+        best = None
+        for _ in range(ROUTE_WALK_ATTEMPTS):
+            path, arc = [start], [0.0]
+            used = set()
+            # one level per stretch of road the walk is on: the junction it
+            # stands on, the heading it came in on, and the turns still open
+            # there, tried in the order they were drawn
+            levels = [[start_node, None,
+                       self._walk_choices(start_node, None, indptr, indices,
+                                         oneway, innode, used, straight_deg,
+                                         max_turn_deg, rng)]]
+            walked = []
+            total = 0.0
+            tries = 0
+            longest = None  # the walk's furthest point, before any backtracking
+            while (total < length and len(path) - 1 < section_limit
+                   and tries < try_limit):
+                level = levels[-1]
+                if not level[2]:
+                    # this junction has no turn left: step back one section and
+                    # take a different turn there
+                    if len(levels) == 1:
+                        break
+                    levels.pop()
+                    back = walked.pop()
+                    used.remove(back)
+                    path.pop()
+                    arc.pop()
+                    total = arc[-1]
+                    continue
+                tries += 1
+                _exits, _ang, v, edge = level[2].pop()
+                used.add(edge)
+                walked.append(edge)
+                nxt = (float(coords[v][0]), float(coords[v][1]), float(coords[v][2]))
+                total += math.dist(path[-1], nxt)
+                path.append(nxt)
+                arc.append(total)
+                if longest is None or total > longest[1][-1]:
+                    longest = (list(path), list(arc))
+                heading = (float(coords[v][0] - coords[level[0]][0]),
+                           float(coords[v][1] - coords[level[0]][1]))
+                levels.append([v, heading,
+                               self._walk_choices(v, heading, indptr, indices,
+                                                  oneway, innode, used,
+                                                  straight_deg, max_turn_deg, rng)])
+            if longest is not None and (best is None
+                                        or longest[1][-1] > best[1][-1]):
+                best = longest
+            if longest is not None and longest[1][-1] >= length:
+                break
+        if best is None:
+            return [start], [0.0]
+        return best
+
+    def road_distances(self, start, dir_mult=1.0):
+        """The shortest road distance (metres) from world position ``start``
+        to every graph node, as a (n,) float array (inf where unreachable): a
+        full Dijkstra on the CSR routing graph, with the game's one-way direction
+        penalty (``dir_mult``) on the per-edge cost. ``start`` is snapped to its
+        nearest node. Only used to rank the candidate route pins by how far away
+        they are on the network, so the env plans toward a far pin (a short route
+        is unlikely); the route itself is always planned by the game (see
+        :func:`plan_route_game`), apart from a walked route (see
+        :meth:`walk_route`)."""
+        if self._route_coords.shape[0] == 0:
+            return np.empty(0, float)
+        indptr, indices, lens, oneway, innode = self._routing_lists()
         n = len(indptr) - 1
         s = self._nearest_node(start)
         mult = float(dir_mult) if dir_mult else 1.0

@@ -175,6 +175,27 @@ ROUTE_MIN_LENGTH = (ROUTE_MAX_SPEED / 2) * EPISODE_TIMEOUT  # 1800 m
 # route planning: the max goal pins _plan_route tries before settling for the
 # cleanest, longest route found (or giving up - no route)
 ROUTE_PLAN_ATTEMPTS = 10
+# route walking (--route-walk): instead of a route the game plans between two
+# pins, the episode's route is walked along the network from the spawn: at every
+# junction the walk takes a left or a right turn, never the straight-on
+# continuation, and stops once it has covered ROUTE_WALK_LENGTH metres of road.
+# It never walks the same road twice, and when a junction has no turn left it
+# steps back to the last one that does and turns there instead. A start that
+# still dead-ends before the target length is walked again with fresh random
+# turns, and the longest of those walks is the route.
+ROUTE_WALK_LENGTH = ROUTE_MIN_LENGTH  # 1800 m
+# how far (deg) from the direction the walk came in on still counts as going
+# straight: an option within this angle of the incoming heading is never taken
+ROUTE_WALK_STRAIGHT_DEG = 30.0
+# a turn sharper than this is a U-turn back onto the road just walked, which is
+# neither a left nor a right turn
+ROUTE_WALK_MAX_TURN_DEG = 150.0
+# how many walks a walk start is tried with before the longest one is kept
+ROUTE_WALK_ATTEMPTS = 6
+# the most sections a walked route may be cut into, however short they are: each
+# one is handed to the game's navigation as the car reaches it, so this also caps
+# how many route updates an episode makes
+ROUTE_WALK_MAX_SECTIONS = 120
 # route pins: an episode's route is no longer built from the level's scenario
 # waypoints. The road network is cut into pins - every road segment longer than
 # PIN_MIN_SEGMENT, sampled every PIN_SPACING metres along its centerline - and

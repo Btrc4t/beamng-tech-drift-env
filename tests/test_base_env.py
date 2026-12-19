@@ -561,6 +561,71 @@ def test_apply_route_skip_leaves_a_forward_route_whole():
         env.close()
 
 
+def test_a_walked_route_is_shown_one_section_at_a_time(monkeypatch):
+    """A walked route is handed to the game a section at a time: the car's
+    progress along the route decides which section it has finished, and the end
+    of the next one is what gets displayed."""
+    from test_roads import _grid_nav
+
+    from beamng_tech_env.envs import beamng_tech as env_module
+    from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
+
+    nav = _grid_nav()
+    env = BeamNGTechEnv(route_walk=True)
+    shown = []
+    monkeypatch.setattr(env_module, "display_route_game",
+                        lambda _bng, goal: shown.append(tuple(goal)))
+    try:
+        env._plan_walk_route((0.0, 0.0, 0.0), nav)
+        assert env._route_sections, "a walked route has no sections"
+        assert env._section_shown == 0
+        # the car has not finished the section it started on: nothing new shown
+        env.current = {"route_progress": 10.0}
+        env._advance_route_sections()
+        assert shown == []
+        # the car is past the end of the first section: the second one's end
+        # is what the game is told
+        env.current = {"route_progress": env._route_sections[0][0] + 1.0}
+        env._advance_route_sections()
+        assert env._section_shown == 1
+        assert shown == [env._route_sections[1][1]]
+        # progress the game has not worked out yet leaves the display alone
+        env.current = {"route_progress": float("nan")}
+        env._advance_route_sections()
+        assert env._section_shown == 1
+        assert len(shown) == 1
+        # the last section stays shown once reached, even if the car ran past
+        # several of its ends in one step
+        env.current = {"route_progress": env.rig.route.length}
+        env._advance_route_sections()
+        assert env._section_shown == len(env._route_sections) - 1
+        assert shown[-1] == env._route_sections[-1][1]
+        # a route the game planned has no sections, so nothing is refreshed
+        env._route_sections = []
+        env._section_shown = 0
+        env.current = {"route_progress": 1000.0}
+        env._advance_route_sections()
+        assert len(shown) == 2
+    finally:
+        env.close()
+
+
+def test_a_walked_route_is_driven_whole_from_its_spawn():
+    """The route start skip cuts the opening of a planned route, but a walked
+    route begins at the car, so cutting it would drop the very sections the walk
+    took and the spawn would no longer sit on the route."""
+    from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
+
+    env = BeamNGTechEnv(route_walk=True)
+    env._route_sections = [(50.0, (50.0, 0.0, 0.0)), (100.0, (100.0, 0.0, 0.0))]
+    try:
+        spawn, skipped = env._apply_route_skip((0.0, 0.0, 0.0))
+        assert not skipped
+        assert spawn == (0.0, 0.0, 0.0)
+    finally:
+        env.close()
+
+
 def test_leading_detour_reads_the_whole_route_for_a_double_back():
     """_leading_detour finds a fold anywhere in the route's opening stretch, not
     only between neighbouring gates: an out and back over the same ground is cut

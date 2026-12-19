@@ -93,6 +93,14 @@ def main():
                              "the episode still ends on damage or the route and "
                              "reward timeouts - the termination is decided here, "
                              "on the host")
+    parser.add_argument("--route-walk", action="store_true",
+                        help="build each episode's route by walking connected road "
+                             "sections from the spawn, turning left or right at "
+                             "every junction and never going straight, until "
+                             "ROUTE_WALK_LENGTH (1800 m) of road is covered; the "
+                             "game is shown one section at a time, as the car "
+                             "finishes each one - the route is planned here, on "
+                             "the host")
     args = parser.parse_args()
     ip = args.ip
 
@@ -114,7 +122,8 @@ def main():
     server = RemoteGameServer(zmq_port=zmq_port, debug_window=args.debug_window,
                               distance_cap_kmh=args.distance_cap_kmh,
                               idle_spawn_chance=args.idle_spawn_chance,
-                              off_road_termination=not args.no_off_road_termination)
+                              off_road_termination=not args.no_off_road_termination,
+                              route_walk=args.route_walk)
     log(f"serving the env on {ip}:{zmq_port}"
         + (" (debug window on)" if args.debug_window else "")
         + " (Ctrl+C to stop)")

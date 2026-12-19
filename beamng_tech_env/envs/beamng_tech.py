@@ -12,6 +12,7 @@ The pure observation math lives in :mod:`beamng_tech_env.core.obs` and the
 shared constants in :mod:`beamng_tech_env.core.constants`; both are re-exported
 here so existing imports (``from ...beamng_tech import FPS``) keep working.
 """
+import math
 import time
 
 import numpy as np
@@ -36,6 +37,7 @@ from beamng_tech_env.core.constants import (
     ROUTE_PLAN_ATTEMPTS,
     ROUTE_SKIP_TURN_ANGLE,
     ROUTE_SKIP_WAYPOINTS,
+    ROUTE_WALK_LENGTH,
     SPAWN_ROUTE_OFFSET_M,
     STEERING_AXES,
     STEP_TIMEOUT,
@@ -49,6 +51,7 @@ from beamng_tech_env.core.game import _dbg
 from beamng_tech_env.core.obs import reset_is_eval
 from beamng_tech_env.core.roads import (
     GAME_DIR_MULT,
+    Route,
     display_route_game,
     get_navigraph,
     plan_route_game,
@@ -86,12 +89,19 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         episodes run a different route (see _goal_pins). The draw is weighted by
         how far the pin is, so routes stay long; a goal whose route is too short
         or doubles back on itself is passed over for the next ranked pin.
+    route_walk:
+        Build each episode's route by walking connected road sections from the
+        spawn, turning left or right at every junction and never going straight,
+        until ROUTE_WALK_LENGTH metres of road are covered (see _plan_walk_route
+        and core.roads.Navigraph.walk_route). The game is then shown one section
+        at a time, as the car finishes each one, since the game's own pathfinding
+        would otherwise route along a different road than the walked one.
     """
 
     def __init__(self, render_mode=None, human_mode=False, ai_mode=False,
                  ai_speed=None, ai_aggression=0.3, host="localhost",
                  tcom_port=TCOM_PORT, launch=True, level=DEFAULT_LEVEL,
-                 distance_cap_kmh=None, route_random=True,
+                 distance_cap_kmh=None, route_random=True, route_walk=False,
                  idle_spawn_chance=None, off_road_termination=True):
         super().__init__(render_mode=render_mode, human_mode=human_mode,
                         ai_mode=ai_mode, host=host, tcom_port=tcom_port,
@@ -101,6 +111,13 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         self.level = level
         # how each episode's route goal is chosen (see _goal_pins)
         self.route_random = bool(route_random)
+        # walk the route along connected road sections instead of having the game
+        # plan one between two pins (see _plan_walk_route)
+        self.route_walk = bool(route_walk)
+        # the sections of a walked route as (arc length at its end, its end
+        # position), and which of them the game is currently shown
+        self._route_sections = []
+        self._section_shown = 0
         # AI mode settings (beamngpy's Vehicle.ai): True means the "span"
         # mode (drive the whole road network); a string selects a specific
         # mode ("route" - drive the env's planned route, "random", "traffic",
@@ -393,6 +410,62 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                                             p=weights / weights.sum()))
             return goals[draw:] + goals[:draw]
         return goals
+    def _plan_walk_route(self, spawn_pos, nav):
+        """Build the episode's route by walking connected road sections from the
+        spawn, turning left or right at every junction and never going straight,
+        until ROUTE_WALK_LENGTH metres of road are covered (core.roads.
+        Navigraph.walk_route), and hand it to the rig like any other route: the
+        rig's centerline, road surface, gates and progress queries work the same
+        way, only the in-game display is cut into sections (see
+        _show_route_in_game and _advance_route_sections), because the game's own
+        navigation would pathfind its own way to the end of a walked route instead
+        of along the sections the walk took."""
+        path, arc = nav.walk_route(spawn_pos, ROUTE_WALK_LENGTH,
+                                   rng=self.np_random)
+        route = Route.from_points(nav, path[0], path, path[-1])
+        self.rig.set_route(route)
+        self._route_goal = path[-1]
+        # one section per road walked, each ending at the junction it reaches
+        self._route_sections = [(float(s), tuple(p))
+                                for s, p in zip(arc[1:], path[1:])]
+        self._section_shown = 0
+        _dbg(f"reset: route walked ({route.length:.0f} m, "
+            f"{len(self._route_sections)} sections)")
+
+    def _advance_route_sections(self):
+        """Show the next section of a walked route in-game once the car has
+        finished the one it is on.
+
+        The game's navigation plans a route to a goal rather than drawing a path
+        it was handed, so a walked route shown whole would be displayed as the
+        road the game would have chosen to reach its end, not the sections the
+        walk actually took. The route is therefore fed to it one section at a
+        time: the first is shown at the spawn, and every time the car's progress
+        along the route (core.roads.Route.progress_on_route) reaches the end of
+        the section it is on, the following section's end becomes the displayed
+        route. No-op for a route the game planned, and best-effort: a failed
+        round trip leaves the display as it was, the env's own route being
+        unaffected."""
+        if not self._route_sections:
+            return
+        progress = self.current.get("route_progress")
+        if progress is None or math.isnan(progress):
+            return
+        shown = self._section_shown
+        while (shown + 1 < len(self._route_sections)
+               and progress >= self._route_sections[shown][0]):
+            shown += 1
+        if shown == self._section_shown:
+            return
+        self._section_shown = shown
+        goal = self._route_sections[shown][1]
+        try:
+            display_route_game(self.beamng, goal)
+            _dbg(f"step: route section {shown + 1}/{len(self._route_sections)} "
+                 f"shown at {goal[0]:.0f},{goal[1]:.0f}")
+        except Exception as exc:
+            _dbg(f"step: route section display failed: {exc}")
+
     def _plan_route(self, spawn_pos):
         """Plan the episode's route across the road network from the spawn pin to
         another pin, deferring the pathfinding to the game (core.roads.
@@ -424,6 +497,18 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         fails, raise _RoutePlanningFailed so the reset re-runs once (the worst
         case) before giving up - the rig then has no route (no centerline, NaN
         distance), never a fallback centerline."""
+        self._route_sections = []
+        self._section_shown = 0
+        if self.route_walk:
+            # a walked route needs only the road network, not the game's
+            # pathfinding: the walk is built from the graph the navigraph carries
+            nav = self._navigraph(refresh=self._nav_refresh_pending)
+            self._nav_refresh_pending = False
+            if nav is None:
+                raise _RoutePlanningFailed("route walking needs the road "
+                                          "network, which could not be fetched")
+            self._plan_walk_route(spawn_pos, nav)
+            return
         best = None  # (too short, folds, length, route, goal): the fall-back route
         goals = None
         failed = False
@@ -587,6 +672,12 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         route = self.rig.route
         if route is None:
             return spawn_pos, False
+        if self._route_sections:
+            # a walked route starts at the car: nothing of it runs behind the
+            # spawn, and cutting it would drop the sections the walk took
+            _dbg("reset: route skip: a walked route is driven whole from the "
+                 "spawn")
+            return spawn_pos, False
         skipped = 0
         while skipped < ROUTE_SKIP_WAYPOINTS:
             cut = self._leading_detour(route, ROUTE_SKIP_WAYPOINTS - skipped)
@@ -645,8 +736,13 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         unaffected."""
         if self._route_goal is None:
             return
+        # a walked route is shown section by section, starting with its first:
+        # asked for a route to the end of a walked route, the game's navigation
+        # plans its own way there (see _advance_route_sections)
+        goal = (self._route_sections[self._section_shown][1]
+                if self._route_sections else self._route_goal)
         try:
-            display_route_game(self.beamng, self._route_goal)
+            display_route_game(self.beamng, goal)
             _dbg("reset: route shown in-game")
         except Exception as exc:
             _dbg(f"reset: in-game route display failed: {exc}")
@@ -993,6 +1089,7 @@ class BeamNGTechEnv(BeamNGBaseEnv):
 
         # reward and failure from fresh data, then build the observation
         self._update_reward_state()
+        self._advance_route_sections()
         self._derive_imu(self.ego.state)
         # the agent can stall the engine (e.g. a high gear at low speed);
         # restart it the way a driver would (hold the starter) so the episode

@@ -24,6 +24,8 @@ from beamng_tech_env.core.constants import (
     LOOKAHEAD_MIN_M,
     ROUTE_DIVERGENCE_MAX,
     ROUTE_PROGRESS_MAX_DIST,
+    ROUTE_WALK_MAX_TURN_DEG,
+    ROUTE_WALK_STRAIGHT_DEG,
     TRAVEL_ALIGN_MIN_KPH,
     TURN_AHEAD_M,
     WAYPOINT_DEBUG_MAX_DIST,
@@ -462,6 +464,77 @@ def test_navigraph_pin_road_distances():
     # measured from the far end, the same pins are just as far
     assert np.allclose(nav.pin_road_distances((100, 0, 0))[reachable],
                        [100.0, 75.0, 50.0, 25.0, 0.0])
+
+
+def _grid_nav(n=8, block=50.0):
+    """A grid of roads with a junction at every intersection: n by n nodes,
+    joined east-west and north-south, every block ``block`` metres long."""
+    segs = []
+    for i in range(n):
+        for j in range(n):
+            if i + 1 < n:
+                segs.append(((i * block, j * block, 0.0),
+                            ((i + 1) * block, j * block, 0.0), 4.0,
+                            f"n{i},{j}", f"n{i + 1},{j}"))
+            if j + 1 < n:
+                segs.append(((i * block, j * block, 0.0),
+                            (i * block, (j + 1) * block, 0.0), 4.0,
+                            f"n{i},{j}", f"n{i},{j + 1}"))
+    return Navigraph(_navigraph_data(segs))
+
+
+def test_walk_route_turns_at_every_junction():
+    nav = _grid_nav()
+    path, arc = nav.walk_route((0, 0, 0), 1800.0, rng=np.random.default_rng(7))
+    # the walk keeps going until it has the requested length of road under it
+    assert arc[-1] >= 1800.0
+    assert len(path) == len(arc)
+    # every step after the first is a left or a right turn: the walk never
+    # carries straight on, and never doubles back on itself
+    for i in range(2, len(path)):
+        a = np.subtract(path[i - 1], path[i - 2])
+        b = np.subtract(path[i], path[i - 1])
+        angle = abs(math.degrees(math.atan2(a[0] * b[1] - a[1] * b[0],
+                                           a[0] * b[0] + a[1] * b[1])))
+        assert ROUTE_WALK_STRAIGHT_DEG <= angle <= ROUTE_WALK_MAX_TURN_DEG
+    # the arc length only grows, and no road is walked twice
+    assert all(arc[i] < arc[i + 1] for i in range(len(arc) - 1))
+    edges = {tuple(sorted((tuple(p), tuple(q))))
+            for p, q in zip(path, path[1:])}
+    assert len(edges) == len(path) - 1
+    # each section is one block of the grid
+    assert arc[1] == pytest.approx(50.0)
+
+
+def test_walk_route_stops_at_a_dead_end():
+    # a T with a spur: the walk can turn once, then has nowhere left to go, so
+    # it ends short of the target rather than walking back the road it came in on
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 4.0, "A", "B"),
+        ((100, 0, 0), (200, 0, 0), 4.0, "B", "C"),
+        ((100, 0, 0), (100, 40, 0), 4.0, "B", "D")]))
+    path, arc = nav.walk_route((0, 0, 0), 1800.0, rng=np.random.default_rng(1))
+    assert arc[-1] == pytest.approx(140.0)
+    assert len(path) == 3
+    # going straight on from A to C is not an option, so the walk leaves the
+    # main road at B
+    assert tuple(path[2]) == (100.0, 40.0, 0.0)
+
+
+def test_walk_route_follows_one_way_roads():
+    # A -> B is one-way, so from B the walk cannot take it back
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 4.0, "A", "B", True),
+        ((100, 0, 0), (100, 100, 0), 4.0, "B", "C")]))
+    path, _arc = nav.walk_route((100, 0, 0), 500.0, rng=np.random.default_rng(2))
+    assert all(tuple(p) != (0.0, 0.0, 0.0) for p in path)
+
+
+def test_walk_route_on_an_empty_network():
+    nav = Navigraph(_navigraph_data([]))
+    path, arc = nav.walk_route((0, 0, 0), 1800.0, rng=np.random.default_rng(0))
+    assert path == [(0.0, 0.0, 0.0)]
+    assert arc == [0.0]
 
 
 def test_navigraph_world_span_and_normalize():
