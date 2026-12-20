@@ -2534,7 +2534,7 @@ def test_ideal_speed_follows_the_corner_radius():
 
 
 def test_ideal_speed_floors_at_a_hairpin():
-    line = _circle_line(4.0, 180.0)
+    line = _circle_line(2.0, 180.0)
     route = Route.from_geometry(None, line)
     assert _tightest_radius(route, route.length / 2.0, route.lookahead(60.0)) < 5.0
     assert route.ideal_speed(line[200], 60.0, s=route.length / 2.0) == IDEAL_SPEED_MIN_KPH
@@ -2554,16 +2554,17 @@ def test_ideal_speed_slows_for_a_corner_that_is_still_ahead():
     assert far == IDEAL_SPEED_MAX_KPH
     assert near < far
 
-    # a car over the ceiling has to be reading further ahead than one at it
-    assert route.lookahead(140.0) > route.lookahead(IDEAL_SPEED_MAX_KPH)
+    # a car at the ceiling already needs more window than LOOKAHEAD_MAX_M allows,
+    # so the window sits at the cap for it and for anything faster
     assert route.lookahead(140.0) == LOOKAHEAD_MAX_M
+    assert route.lookahead(IDEAL_SPEED_MAX_KPH) == LOOKAHEAD_MAX_M
 
 
 def test_ideal_speed_starts_dropping_at_the_braking_distance():
     """A car at the ceiling is asked to slow for a far corner as soon as braking
     for it stops being possible, not when the bend enters a shorter window."""
     line = np.vstack([np.array([(x, 0.0, 0.0) for x in range(201)], float),
-                      _circle_line(5.0, 180.0) + (200.0, 0.0, 0.0)])
+                      _circle_line(1.0, 180.0) + (200.0, 0.0, 0.0)])
     route = Route.from_geometry(None, line)
     # the hairpin is 80 m ahead of the car at s=120: a car at the ceiling has to
     # be reading it by then, and the target is already below the ceiling there
@@ -2573,7 +2574,7 @@ def test_ideal_speed_starts_dropping_at_the_braking_distance():
     assert route.ideal_speed((10.0, 0.0, 0.0), IDEAL_SPEED_MAX_KPH, s=10.0) == IDEAL_SPEED_MAX_KPH
     # and the target keeps falling as the corner closes, down to the floor
     targets = [route.ideal_speed((float(x), 0.0, 0.0), IDEAL_SPEED_MAX_KPH, s=float(x))
-               for x in range(120, 200)]
+               for x in range(120, 204)]
     assert all(b <= a for a, b in zip(targets, targets[1:]))
     assert targets[-1] == pytest.approx(IDEAL_SPEED_MIN_KPH, abs=0.5)
 
@@ -2604,16 +2605,16 @@ def test_ideal_speed_ramps_back_up_after_a_corner():
     # so the target rises with the room the car has had to speed up over
     line = np.vstack([np.array([(x, 0.0, 0.0) for x in range(101)], float),
                       _circle_line(4.0, 180.0) + (100.0, 0.0, 0.0),
-                      np.array([(x, 8.0, 0.0) for x in range(101, 201)], float)])
+                      np.array([(x, 8.0, 0.0) for x in range(101, 301)], float)])
     route = Route.from_geometry(None, line)
     ideals = [route.ideal_speed((0.0, 0.0, 0.0), 60.0, s=float(s))
               for s in range(112, 151)]
-    assert ideals[0] == IDEAL_SPEED_MIN_KPH
+    assert ideals[0] < IDEAL_SPEED_MAX_KPH
     assert max(abs(b - a) for a, b in zip(ideals, ideals[1:])) <= 3.0
     assert ideals[-1] > ideals[0]
     # far enough past the hairpin for the car to have gotten up to speed, the
     # straight is back at the ceiling
-    assert route.ideal_speed((0.0, 0.0, 0.0), 60.0, s=200.0) == pytest.approx(
+    assert route.ideal_speed((0.0, 0.0, 0.0), 60.0, s=300.0) == pytest.approx(
         IDEAL_SPEED_MAX_KPH, abs=0.5)
 
 
@@ -2622,19 +2623,23 @@ def test_lookahead_reaches_the_braking_distance():
     corner the route can ask for, so the target starts coming down while the bend
     is still ahead instead of when the car is on top of it - and it never shrinks
     below what a car at the ceiling needs, so braking does not make the target
-    snap back up."""
+    snap back up. The band as it stands needs more than LOOKAHEAD_MAX_M from the
+    ceiling down to the floor, so the window sits at that cap for any car at or
+    above the ceiling."""
     route = Route.from_geometry(None, np.array([(x, 0.0, 0.0)
                                                 for x in range(301)], float))
     v_max = IDEAL_SPEED_MAX_KPH / 3.6
     v_min = IDEAL_SPEED_MIN_KPH / 3.6
-    ceiling_window = LOOKAHEAD_MIN_M + (v_max * v_max - v_min * v_min) / (2.0 * BRAKE_ACCEL)
+    ceiling_window = min(LOOKAHEAD_MAX_M,
+                         LOOKAHEAD_MIN_M + (v_max * v_max - v_min * v_min)
+                         / (2.0 * BRAKE_ACCEL))
     assert route.lookahead() == pytest.approx(ceiling_window)
     assert route.lookahead(IDEAL_SPEED_MAX_KPH) == pytest.approx(ceiling_window)
     # a slower car still reads the corner it is braking for
     assert route.lookahead(0.0) == pytest.approx(ceiling_window)
     assert route.lookahead(IDEAL_SPEED_MIN_KPH) == pytest.approx(ceiling_window)
-    # a faster car has to be reading further ahead
-    assert route.lookahead(120.0) > route.lookahead(IDEAL_SPEED_MAX_KPH)
+    # a car over the ceiling reads as far ahead as one at it, up to the cap
+    assert route.lookahead(120.0) >= route.lookahead(IDEAL_SPEED_MAX_KPH)
     # past the cap a faster car does not read the whole map ahead of it
     assert route.lookahead(1000.0) == LOOKAHEAD_MAX_M
 

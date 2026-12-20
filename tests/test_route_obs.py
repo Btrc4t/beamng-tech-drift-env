@@ -142,10 +142,10 @@ def test_target_speed_channel_is_the_routes_own_target():
     """The channel is the speed the route asks for, scaled by the ceiling a
     straight reads, so a bend shows its share of it and no route reads 0."""
     np.testing.assert_allclose(_target_channel(IDEAL_SPEED_MAX_KPH), [1.0])
-    np.testing.assert_allclose(_target_channel(45.0), [0.5])
+    np.testing.assert_allclose(_target_channel(IDEAL_SPEED_MAX_KPH / 2.0), [0.5])
     # a target above the ceiling (it cannot happen, the reward clamps it) still
     # reads the top of the channel
-    np.testing.assert_allclose(_target_channel(120.0), [1.0])
+    np.testing.assert_allclose(_target_channel(2.0 * IDEAL_SPEED_MAX_KPH), [1.0])
     np.testing.assert_allclose(_target_channel(None), [0.0])
     np.testing.assert_allclose(_target_channel(float("nan")), [0.0])
     # read off the route itself: a straight asks for the ceiling, a tight bend
@@ -217,10 +217,10 @@ def test_route_channels_read_the_target_speed_off_the_route_when_not_given():
     # on a straight the route asks for the ceiling, so a car at that speed
     # matches it and a slower one reads negative
     obs = route_channels(_straight_route(), [50.0, 0.0, 0.0], [1.0, 0.0, 0.0],
-                        s=50.0, airspeed=90.0)
+                        s=50.0, airspeed=IDEAL_SPEED_MAX_KPH)
     np.testing.assert_allclose(obs["speed"], [0.0])
     obs = route_channels(_straight_route(), [50.0, 0.0, 0.0], [1.0, 0.0, 0.0],
-                        s=50.0, airspeed=45.0)
+                        s=50.0, airspeed=IDEAL_SPEED_MAX_KPH / 2.0)
     assert obs["speed"][0] < 0.0
     # in a tight bend the target is low, so the same speed is read as too fast
     obs = route_channels(_arc_route(10.0, 90.0), [0.0, 0.0, 0.0], [1.0, 0.0, 0.0],
@@ -229,9 +229,9 @@ def test_route_channels_read_the_target_speed_off_the_route_when_not_given():
 
 
 def test_route_obs_uses_the_rigs_route_and_pose():
-    # 25 m/s is 90 kph, the speed a straight route asks for: a match reads 0
+    # a car at the speed a straight route asks for: a match reads 0
     rig = _FakeRig(_straight_route(), [5.0, 0.0, 0.0], [0.0, 1.0, 0.0],
-                   vel=[25.0, 0.0, 0.0])
+                   vel=[IDEAL_SPEED_MAX_KPH / 3.6, 0.0, 0.0])
     obs = route_obs(rig)
     np.testing.assert_allclose(obs["attack"], [0.5])
     np.testing.assert_allclose(obs["turn"], [0.0])
@@ -244,7 +244,8 @@ def test_route_obs_uses_the_rigs_route_and_pose():
                    vel=[10.0, 0.0, 0.0], ideal_speed=72.0)
     np.testing.assert_allclose(route_obs(rig)["speed"],
                                [(36.0 - 72.0) / (72.0 * SPEED_TOLERANCE)])
-    np.testing.assert_allclose(route_obs(rig)["target_speed"], [0.8])
+    np.testing.assert_allclose(route_obs(rig)["target_speed"],
+                               [72.0 / IDEAL_SPEED_MAX_KPH])
     # a rig that reports this step's pose instead of reading it off the route
     rig = _FakeRig(_straight_route(), [5.0, 8.0, 0.0], [1.0, 0.0, 0.0])
     rig.road_centerline_dist = lambda: 8.0
