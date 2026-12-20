@@ -561,51 +561,97 @@ def test_apply_route_skip_leaves_a_forward_route_whole():
         env.close()
 
 
-def test_a_walked_route_is_shown_one_section_at_a_time(monkeypatch):
-    """A walked route is handed to the game a section at a time: the car's
-    progress along the route decides which section it has finished, and the end
-    of the next one is what gets displayed."""
+def test_a_walked_route_is_shown_a_stretch_at_a_time(monkeypatch):
+    """A walked route is handed to the game a stretch at a time: the car's
+    progress along the route decides which section it has finished, and the road
+    ahead of it is what gets displayed, pinned to the junctions the walk passed
+    through so the game draws the road walked instead of pathfinding its own.
+    A single section is only a couple of seconds of driving at speed, so the
+    display reaches well ahead of the car."""
     from test_roads import _grid_nav
 
+    from beamng_tech_env.core.constants import ROUTE_DISPLAY_LOOKAHEAD_M
     from beamng_tech_env.envs import beamng_tech as env_module
     from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
 
     nav = _grid_nav()
     env = BeamNGTechEnv(route_walk=True)
     shown = []
-    monkeypatch.setattr(env_module, "display_route_game",
-                        lambda _bng, goal: shown.append(tuple(goal)))
+    monkeypatch.setattr(
+        env_module, "display_route_game",
+        lambda _bng, goal, through=(), decal_distance=None, decal_blend=None:
+        shown.append((tuple(goal), [tuple(p) for p in through])))
     try:
         env._plan_walk_route((0.0, 0.0, 0.0), nav)
-        assert env._route_sections, "a walked route has no sections"
-        assert env._section_shown == 0
+        sections = env._route_sections
+        assert len(sections) > 10, "the grid walk should be cut into sections"
+
+        # at the spawn the stretch ahead is shown, not just the first section
+        env._show_route_in_game()
+        end = max(i for i, (arc, _p) in enumerate(sections)
+                  if arc <= ROUTE_DISPLAY_LOOKAHEAD_M)
+        goal, through = shown[-1]
+        assert goal == sections[end][1]
+        assert through == [p for _arc, p in sections[:end + 1]]
+
         # the car has not finished the section it started on: nothing new shown
         env.current = {"route_progress": 10.0}
         env._advance_route_sections()
-        assert shown == []
-        # the car is past the end of the first section: the second one's end
-        # is what the game is told
-        env.current = {"route_progress": env._route_sections[0][0] + 1.0}
+        assert env._section_shown == 0
+        assert len(shown) == 1
+
+        # the car is past the end of the first section: the stretch ahead of it
+        # is shown, again pinned to the junctions walked
+        env.current = {"route_progress": sections[0][0] + 1.0}
         env._advance_route_sections()
         assert env._section_shown == 1
-        assert shown == [env._route_sections[1][1]]
+        goal, through = shown[-1]
+        assert goal == sections[end + 1][1]
+        assert through == [p for _arc, p in sections[1:end + 2]]
+
         # progress the game has not worked out yet leaves the display alone
         env.current = {"route_progress": float("nan")}
         env._advance_route_sections()
         assert env._section_shown == 1
-        assert len(shown) == 1
-        # the last section stays shown once reached, even if the car ran past
+        assert len(shown) == 2
+
+        # the last stretch stays shown once reached, even if the car ran past
         # several of its ends in one step
         env.current = {"route_progress": env.rig.route.length}
         env._advance_route_sections()
-        assert env._section_shown == len(env._route_sections) - 1
-        assert shown[-1] == env._route_sections[-1][1]
+        assert env._section_shown == len(sections) - 1
+        assert shown[-1][0] == sections[-1][1]
+        assert shown[-1][1] == [sections[-1][1]]
         # a route the game planned has no sections, so nothing is refreshed
         env._route_sections = []
         env._section_shown = 0
         env.current = {"route_progress": 1000.0}
         env._advance_route_sections()
-        assert len(shown) == 2
+        assert len(shown) == 3
+    finally:
+        env.close()
+
+
+def test_a_long_display_stretch_is_thinned_to_workable_junctions():
+    """Roads cut into very short sections would hand the game's route planner a
+    very long chain of pinned junctions; the stretch is thinned instead, keeping
+    its ends."""
+    from beamng_tech_env.core.constants import (
+        ROUTE_DISPLAY_LOOKAHEAD_M,
+        ROUTE_DISPLAY_MAX_WAYPOINTS,
+    )
+    from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
+
+    env = BeamNGTechEnv(route_walk=True)
+    try:
+        env._route_sections = [(10.0 * i, (10.0 * i, 0.0, 0.0))
+                               for i in range(1, 101)]
+        env._section_shown = 0
+        end, points = env._display_window(0.0)
+        assert end == int(ROUTE_DISPLAY_LOOKAHEAD_M / 10.0) - 1
+        assert len(points) <= ROUTE_DISPLAY_MAX_WAYPOINTS
+        assert points[0] == env._route_sections[0][1]
+        assert points[-1] == env._route_sections[end][1]
     finally:
         env.close()
 

@@ -177,15 +177,17 @@ ROUTE_MIN_LENGTH = (ROUTE_MAX_SPEED / 2) * EPISODE_TIMEOUT  # 1800 m
 ROUTE_PLAN_ATTEMPTS = 10
 # route walking (--route-walk): instead of a route the game plans between two
 # pins, the episode's route is walked along the network from the spawn: at every
-# junction the walk takes a left or a right turn, never the straight-on
-# continuation, and stops once it has covered ROUTE_WALK_LENGTH metres of road.
-# It never walks the same road twice, and when a junction has no turn left it
-# steps back to the last one that does and turns there instead. A start that
-# still dead-ends before the target length is walked again with fresh random
-# turns, and the longest of those walks is the route.
+# junction the walk takes a left or a right turn, and where a junction has no
+# turn left it carries straight on along the road it is on, until it has covered
+# ROUTE_WALK_LENGTH metres of road. It never walks the same road twice, and when
+# a junction has no road left to walk it steps back to the last one that does and
+# continues from there. A start that still dead-ends before the target length is
+# walked again with a fresh random order, and the longest of those walks is the
+# route.
 ROUTE_WALK_LENGTH = ROUTE_MIN_LENGTH  # 1800 m
 # how far (deg) from the direction the walk came in on still counts as going
-# straight: an option within this angle of the incoming heading is never taken
+# straight: an option within this angle of the incoming heading is not a turn, so
+# the walk only takes it when the junction has no turn left
 ROUTE_WALK_STRAIGHT_DEG = 30.0
 # a turn sharper than this is a U-turn back onto the road just walked, which is
 # neither a left nor a right turn
@@ -196,6 +198,21 @@ ROUTE_WALK_ATTEMPTS = 6
 # one is handed to the game's navigation as the car reaches it, so this also caps
 # how many route updates an episode makes
 ROUTE_WALK_MAX_SECTIONS = 120
+
+# how much of the route the in-game display shows at a time: every update pins
+# the displayed path to the section ends within this many metres ahead of the
+# car, so the road coming up is visible instead of only the section it is on
+ROUTE_DISPLAY_LOOKAHEAD_M = 400.0
+# the most section ends one display may be pinned to, so the game's route planner
+# is never handed a very long chain of fixed nodes (long stretches are thinned
+# out rather than dropped)
+ROUTE_DISPLAY_MAX_WAYPOINTS = 24
+# how far ahead of the vehicle the game draws the navigation arrow decals; its
+# own default is 120 m, about two seconds of driving at 60 kph
+ROUTE_DISPLAY_DECAL_DISTANCE_M = 300.0
+# how much of that stretch stays solid, the rest fading out: the game's fade
+# starts at 100 m, so a longer stretch asked for without moving it comes out faint
+ROUTE_DISPLAY_DECAL_BLEND_M = 240.0
 # route pins: an episode's route is no longer built from the level's scenario
 # waypoints. The road network is cut into pins - every road segment longer than
 # PIN_MIN_SEGMENT, sampled every PIN_SPACING metres along its centerline - and

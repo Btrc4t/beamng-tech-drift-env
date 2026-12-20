@@ -489,8 +489,8 @@ def test_walk_route_turns_at_every_junction():
     # the walk keeps going until it has the requested length of road under it
     assert arc[-1] >= 1800.0
     assert len(path) == len(arc)
-    # every step after the first is a left or a right turn: the walk never
-    # carries straight on, and never doubles back on itself
+    # every step after the first is a left or a right turn: while a turn is open
+    # the walk never carries straight on, and it never doubles back on itself
     for i in range(2, len(path)):
         a = np.subtract(path[i - 1], path[i - 2])
         b = np.subtract(path[i], path[i - 1])
@@ -506,19 +506,33 @@ def test_walk_route_turns_at_every_junction():
     assert arc[1] == pytest.approx(50.0)
 
 
+def test_walk_route_carries_on_when_no_turn_is_open():
+    # a road built from short sections end to end: at every node along it the
+    # only road still open is the one straight on, and the walk takes it instead
+    # of stopping at the first junction
+    nav = Navigraph(_navigraph_data([
+        ((i * 25.0, 0.0, 0.0), ((i + 1) * 25.0, 0.0, 0.0), 4.0,
+         f"r{i}", f"r{i + 1}") for i in range(8)]))
+    path, arc = nav.walk_route((0, 0, 0), 1800.0, rng=np.random.default_rng(3))
+    assert arc[-1] == pytest.approx(200.0)
+    assert len(path) == 9
+    assert all(abs(p[1]) < 1e-9 for p in path)
+
+
 def test_walk_route_stops_at_a_dead_end():
-    # a T with a spur: the walk can turn once, then has nowhere left to go, so
-    # it ends short of the target rather than walking back the road it came in on
+    # a road ending at a crossroads with a spur: whichever way the walk goes it
+    # then has nowhere left, so it backtracks and ends short of the target rather
+    # than walking back along a road it has already walked
     nav = Navigraph(_navigraph_data([
         ((0, 0, 0), (100, 0, 0), 4.0, "A", "B"),
         ((100, 0, 0), (200, 0, 0), 4.0, "B", "C"),
-        ((100, 0, 0), (100, 40, 0), 4.0, "B", "D")]))
+        ((100, 0, 0), (100, 100, 0), 4.0, "B", "D")]))
     path, arc = nav.walk_route((0, 0, 0), 1800.0, rng=np.random.default_rng(1))
-    assert arc[-1] == pytest.approx(140.0)
+    assert arc[-1] == pytest.approx(200.0)
     assert len(path) == 3
-    # going straight on from A to C is not an option, so the walk leaves the
-    # main road at B
-    assert tuple(path[2]) == (100.0, 40.0, 0.0)
+    # the walk reaches the end of one of the two arms: the straight-on one is a
+    # road it can go on along, so it is tried before the dead-end spur
+    assert tuple(path[2]) in ((200.0, 0.0, 0.0), (100.0, 100.0, 0.0))
 
 
 def test_walk_route_follows_one_way_roads():
@@ -1833,6 +1847,32 @@ def test_display_route_game(monkeypatch):
     assert "core_groundMarkers.setPath" in captured["chunk"]
     assert "vec3(100.0, 90.0, 5.0)" in captured["chunk"]
     assert "1000.0" in captured["chunk"]
+    assert "lockFixedNodes" not in captured["chunk"]
+    assert "decalDrawingDistance" not in captured["chunk"]
+
+
+def test_display_route_game_pins_a_stretch_to_the_junctions_walked(monkeypatch):
+    # a stretch of a walked route is pinned to the junctions it passed through,
+    # so the game draws the road walked rather than pathfinding its own way to
+    # the far end, and the decals reach further ahead than the game's 120 m
+    from beamngpy.connection.comm_base import CommBase
+    captured = {}
+
+    def fake_send_recv(connection, rtype, **kwargs):
+        captured["chunk"] = kwargs["chunk"]
+        return {"resp": "true"}
+
+    monkeypatch.setattr(CommBase, "_send_recv", staticmethod(fake_send_recv))
+    display_route_game(_fake_bng(), (200.0, 0.0, 0.0),
+                       through=[(50.0, 0.0, 0.0), (100.0, 0.0, 0.0),
+                                (150.0, 0.0, 0.0), (200.0, 0.0, 0.0)],
+                       decal_distance=300.0, decal_blend=240.0)
+    chunk = captured["chunk"]
+    assert ("vec3(50.0, 0.0, 0.0), vec3(100.0, 0.0, 0.0), "
+            "vec3(150.0, 0.0, 0.0), vec3(200.0, 0.0, 0.0)") in chunk
+    assert "lockFixedNodes = true" in chunk
+    assert "core_groundMarkers.decalDrawingDistance = 300.0" in chunk
+    assert "core_groundMarkers.decalBlendEnd = 240.0" in chunk
 
 
 def test_rig_route_centerline_and_waypoints():

@@ -1403,15 +1403,23 @@ class Navigraph:
 
     def _walk_choices(self, node, heading, indptr, indices, oneway, innode,
                       used, straight_deg, max_turn_deg, rng):
-        """The left and right turns open at ``node`` to a walk that came in on
-        ``heading`` (a (x, y) vector, or None for the walk's first step): every
-        edge leading to a junction the walk can still leave by at least two
-        roads comes before one it could only come back out of, so the walk does
-        not walk into a dead end it has to stop at. Within each group the turns
-        are in a random order. Edges already walked, and edges that point the
-        wrong way along a one-way road, are not options at all."""
+        """The roads open to a walk standing at ``node``, best first.
+
+        A walk that came in on ``heading`` (a (x, y) vector, or None for the
+        walk's first step) takes a left or a right turn at the junction: an edge
+        whose heading is at least ``straight_deg`` away from the one it came in
+        on (and no sharper than ``max_turn_deg``, which would be a U-turn back
+        along the road just walked). When a junction has no turn left, the walk
+        carries straight on along the road it is on rather than stopping, so a
+        road built from many short sections end to end is still walked whole.
+        Edges already walked, and edges that point the wrong way along a one-way
+        road, are not options at all. A road the walk can go on along from the
+        junction it reaches comes before one that ends there, so the walk does
+        not walk into a dead end it has to stop at; within each group the order
+        is random.
+        """
         coords = self._route_coords
-        cands = []
+        turns, straights, dead_ends = [], [], []
         for k in range(indptr[node], indptr[node + 1]):
             v = int(indices[k])
             edge = (min(node, v), max(node, v))
@@ -1430,10 +1438,12 @@ class Navigraph:
                 hx, hy = heading
                 ang = abs(math.degrees(
                     math.atan2(hx * dy - hy * dx, hx * dx + hy * dy)))
-                # going straight on, or turning back on the road just walked,
-                # is neither a left nor a right turn
-                if ang < straight_deg or ang > max_turn_deg:
+                # a turn this sharp is a U-turn onto the road just walked,
+                # which is neither a left nor a right turn
+                if ang > max_turn_deg:
                     continue
+            # how many roads the walk could go on along from ``v``, the one it
+            # arrived on excluded: none means the road ends there
             exits = 0
             for kk in range(indptr[v], indptr[v + 1]):
                 w = int(indices[kk])
@@ -1443,34 +1453,38 @@ class Navigraph:
                 if oneway[kk] and innode[kk] == w:
                     continue
                 exits += 1
-            cands.append((exits, ang, v, edge))
-        open_turns = [c for c in cands if c[0] > 1]
-        dead_ends = [c for c in cands if c[0] <= 1]
-        rng.shuffle(open_turns)
-        rng.shuffle(dead_ends)
-        return open_turns + dead_ends
+            if exits == 0:
+                dead_ends.append((ang, v, edge))
+            elif heading is None or ang >= straight_deg:
+                turns.append((ang, v, edge))
+            else:
+                straights.append((ang, v, edge))
+        for group in (turns, straights, dead_ends):
+            rng.shuffle(group)
+        return turns + straights + dead_ends
 
     def walk_route(self, start, length=ROUTE_WALK_LENGTH, rng=None,
                    sections=ROUTE_WALK_MAX_SECTIONS,
                    straight_deg=ROUTE_WALK_STRAIGHT_DEG,
                    max_turn_deg=ROUTE_WALK_MAX_TURN_DEG):
         """Walk connected road sections from world position ``start`` (snapped to
-        the node nearest it), taking a left or a right turn at every junction and
-        never the straight-on continuation, until ``length`` metres of road have
-        been walked.
+        the node nearest it), turning left or right at every junction, until
+        ``length`` metres of road have been walked.
 
         Unlike every other route here, this one is built in memory from the
         navigraph graph instead of planned by the game. At the junction the walk
-        stands on, every edge not walked yet (and not pointing the wrong way
-        along a one-way road) whose heading is between ``straight_deg`` and
-        ``max_turn_deg`` away from the heading the walk came in on is a left or a
-        right turn. The walk takes one of them, and when a junction has none left
-        it steps back to the last junction that does and turns there instead, so
-        it fills in around itself rather than giving up early. It never walks the
-        same road twice, and it stops once ``sections`` sections have been walked.
-        A walk that still runs out of road is retried from the same start with
-        fresh random turn order (``ROUTE_WALK_ATTEMPTS`` times), the longest being
-        the one returned.
+        stands on, every edge not walked yet (and not pointing the wrong way along
+        a one-way road) whose heading is at least ``straight_deg`` away from the
+        heading the walk came in on, and no sharper than ``max_turn_deg``, is a
+        left or a right turn, and the walk takes one of them. A junction with no
+        turn left is not a stop: the walk carries straight on along the road it is
+        on, so a road made of many short sections end to end is walked whole. When
+        that road ends too, the walk steps back to the last junction with a road
+        still open and continues from there, so it fills in around itself rather
+        than giving up early. It never walks the same road twice, and it stops once
+        ``sections`` sections have been walked. A walk that still runs out of road
+        is retried from the same start with a fresh random order (``ROUTE_WALK_ATTEMPTS``
+        times), the longest being the one returned.
 
         Returns ``(path, arc)``: ``path`` is the ordered world positions walked
         through (``start`` first, then one per junction), and ``arc[i]`` the metres
@@ -1493,8 +1507,8 @@ class Navigraph:
             path, arc = [start], [0.0]
             used = set()
             # one level per stretch of road the walk is on: the junction it
-            # stands on, the heading it came in on, and the turns still open
-            # there, tried in the order they were drawn
+            # stands on, the heading it came in on, and the roads still open
+            # there, best first
             levels = [[start_node, None,
                        self._walk_choices(start_node, None, indptr, indices,
                                          oneway, innode, used, straight_deg,
@@ -1507,8 +1521,8 @@ class Navigraph:
                    and tries < try_limit):
                 level = levels[-1]
                 if not level[2]:
-                    # this junction has no turn left: step back one section and
-                    # take a different turn there
+                    # this junction has no road left to walk: step back one
+                    # section and continue from the junction behind it
                     if len(levels) == 1:
                         break
                     levels.pop()
@@ -1519,7 +1533,9 @@ class Navigraph:
                     total = arc[-1]
                     continue
                 tries += 1
-                _exits, _ang, v, edge = level[2].pop()
+                # the choices are ordered best first, so the walk takes the front
+                # one: a turn, then the road straight on, then a dead end
+                _ang, v, edge = level[2].pop(0)
                 used.add(edge)
                 walked.append(edge)
                 nxt = (float(coords[v][0]), float(coords[v][1]), float(coords[v][2]))
@@ -3320,23 +3336,45 @@ def recording_route(planner, positions, max_divergence=ROUTE_DIVERGENCE_MAX,
     return None
 
 
-def display_route_game(bng, goal):
+def display_route_game(bng, goal, through=(), decal_distance=None,
+                       decal_blend=None):
     """Show the route to world position ``goal`` in-game using the game's own
     navigation (``core_groundMarkers.setPath``): it plans from the player
     vehicle's current position (the env's spawn) with the game's parameters
     and renders the route as in-world ground decals that track the vehicle
-    (shortening as it progresses, recalculating when it deviates). A single
-    ``QueueLuaCommandGE`` round trip; best-effort - a failure only means no
-    in-game display, the env's own route is unaffected."""
+    (shortening as it progresses, recalculating when it deviates).
+
+    ``through``: world positions, in order, the displayed path is pinned to (the
+    game's fixed nodes), so a stretch of road the game would not have pathfound
+    onto by itself - the sections of a walked route, say - is shown as walked
+    rather than as the road the game would have chosen to reach the goal.
+    ``decal_distance``: how far ahead of the vehicle the arrow decals are drawn;
+    the game's own default is 120 m, only a second or two of driving at speed.
+    ``decal_blend``: how far of that stretch stays solid, the rest fading out;
+    the game fades from 100 m by default, so asking for a longer stretch without
+    moving the fade leaves it faint. A single ``QueueLuaCommandGE`` round trip;
+    best-effort - a failure only means no in-game display, the env's own route is
+    unaffected."""
     from beamngpy.connection.comm_base import CommBase
     gx, gy, gz = (float(c) for c in goal)
-    chunk = (
-        "if not core_groundMarkers then\n"
-        "  extensions.load('core_groundMarkers')\n"
-        "end\n"
-        f"core_groundMarkers.setPath({{vec3({gx}, {gy}, {gz})}}, "
-        f"{{dirMult = {GAME_DIR_MULT}}})\n"
-        "return true\n"
-    )
+    chunk = ["if not core_groundMarkers then",
+             "  extensions.load('core_groundMarkers')",
+             "end"]
+    if decal_distance:
+        chunk.append(
+            f"core_groundMarkers.decalDrawingDistance = {float(decal_distance)}")
+    if decal_blend:
+        chunk.append(
+            f"core_groundMarkers.decalBlendEnd = {float(decal_blend)}")
+    if len(through) > 1:
+        wps = ", ".join(f"vec3({float(x)}, {float(y)}, {float(z)})"
+                        for x, y, z in through)
+        chunk.append(f"core_groundMarkers.setPath({{{wps}}}, "
+                     f"{{dirMult = {GAME_DIR_MULT}, lockFixedNodes = true}})")
+    else:
+        chunk.append(f"core_groundMarkers.setPath({{vec3({gx}, {gy}, {gz})}}, "
+                     f"{{dirMult = {GAME_DIR_MULT}}})")
+    chunk.append("return true")
     CommBase._send_recv(
-        bng.connection, "QueueLuaCommandGE", chunk=chunk, resp=True)
+        bng.connection, "QueueLuaCommandGE", chunk="\n".join(chunk) + "\n",
+        resp=True)

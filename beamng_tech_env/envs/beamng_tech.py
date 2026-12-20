@@ -32,6 +32,10 @@ from beamng_tech_env.core.constants import (
     PROGRESS_MIN_DISTANCE,
     RENDER_FPS,
     RESET_TIMEOUT,
+    ROUTE_DISPLAY_DECAL_BLEND_M,
+    ROUTE_DISPLAY_DECAL_DISTANCE_M,
+    ROUTE_DISPLAY_LOOKAHEAD_M,
+    ROUTE_DISPLAY_MAX_WAYPOINTS,
     ROUTE_DOUBLE_DIST,
     ROUTE_MIN_LENGTH,
     ROUTE_PLAN_ATTEMPTS,
@@ -91,11 +95,12 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         or doubles back on itself is passed over for the next ranked pin.
     route_walk:
         Build each episode's route by walking connected road sections from the
-        spawn, turning left or right at every junction and never going straight,
-        until ROUTE_WALK_LENGTH metres of road are covered (see _plan_walk_route
-        and core.roads.Navigraph.walk_route). The game is then shown one section
-        at a time, as the car finishes each one, since the game's own pathfinding
-        would otherwise route along a different road than the walked one.
+        spawn, turning left or right at every junction and carrying straight on
+        where no turn is open, until ROUTE_WALK_LENGTH metres of road are covered
+        (see _plan_walk_route and core.roads.Navigraph.walk_route). The game is
+        then shown one section at a time, as the car finishes each one, since the
+        game's own pathfinding would otherwise route along a different road than
+        the walked one.
     """
 
     def __init__(self, render_mode=None, human_mode=False, ai_mode=False,
@@ -115,9 +120,11 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         # plan one between two pins (see _plan_walk_route)
         self.route_walk = bool(route_walk)
         # the sections of a walked route as (arc length at its end, its end
-        # position), and which of them the game is currently shown
+        # position), which of them the game is currently shown, and how far the
+        # stretch shown in-game reaches into that list
         self._route_sections = []
         self._section_shown = 0
+        self._displayed_end = -1
         # AI mode settings (beamngpy's Vehicle.ai): True means the "span"
         # mode (drive the whole road network); a string selects a specific
         # mode ("route" - drive the env's planned route, "random", "traffic",
@@ -412,11 +419,12 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         return goals
     def _plan_walk_route(self, spawn_pos, nav):
         """Build the episode's route by walking connected road sections from the
-        spawn, turning left or right at every junction and never going straight,
-        until ROUTE_WALK_LENGTH metres of road are covered (core.roads.
-        Navigraph.walk_route), and hand it to the rig like any other route: the
+        spawn, turning left or right at every junction and carrying straight on
+        along the same road where no turn is open, until ROUTE_WALK_LENGTH metres
+        of road are covered (see core.roads.Navigraph.walk_route), and hand it to
+        the rig like any other route: the
         rig's centerline, road surface, gates and progress queries work the same
-        way, only the in-game display is cut into sections (see
+        way, only the in-game display is fed a stretch of it at a time (see
         _show_route_in_game and _advance_route_sections), because the game's own
         navigation would pathfind its own way to the end of a walked route instead
         of along the sections the walk took."""
@@ -429,23 +437,77 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         self._route_sections = [(float(s), tuple(p))
                                 for s, p in zip(arc[1:], path[1:])]
         self._section_shown = 0
+        self._displayed_end = -1
         _dbg(f"reset: route walked ({route.length:.0f} m, "
             f"{len(self._route_sections)} sections)")
 
+    def _display_window(self, progress):
+        """The stretch of a walked route to show in-game at a given progress: the
+        index of its last section end and the section ends themselves.
+
+        The window reaches ROUTE_DISPLAY_LOOKAHEAD_M metres ahead of the car, so
+        the road coming up is visible rather than only the section the car is on.
+        Its ends are handed to the game as fixed nodes: asked for a route to a far
+        goal, the game's navigation plans its own way there instead of drawing the
+        road the walk took. Long stretches are thinned to at most
+        ROUTE_DISPLAY_MAX_WAYPOINTS junctions, always keeping the far end."""
+        end = self._section_shown
+        limit = progress + ROUTE_DISPLAY_LOOKAHEAD_M
+        while (end + 1 < len(self._route_sections)
+               and self._route_sections[end + 1][0] <= limit):
+            end += 1
+        points = [point for _arc, point
+                  in self._route_sections[self._section_shown:end + 1]]
+        while len(points) > ROUTE_DISPLAY_MAX_WAYPOINTS:
+            step = math.ceil(len(points) / ROUTE_DISPLAY_MAX_WAYPOINTS)
+            thinned = points[::step]
+            if thinned[-1] != points[-1]:
+                thinned.append(points[-1])
+            points = thinned
+        return end, points
+
+    def _show_route_in_game(self, progress=0.0):
+        """Show the planned route in-game with the game's own navigation
+        (core.roads.display_route_game -> core_groundMarkers.setPath): it
+        plans from the player vehicle's position (the spawn) with the
+        game's parameters, matching the route the env planned, and renders
+        it as in-world ground decals that track the vehicle. Called after
+        the spawn (the display needs the player vehicle). Best-effort - a
+        failure only means no in-game display, the env's own route is
+        unaffected."""
+        if self._route_goal is None:
+            return
+        if self._route_sections:
+            # a walked route is shown a stretch at a time, not whole: asked for
+            # a route to the end of a walked route, the game's navigation plans
+            # its own way there, so the stretch ahead is pinned to the section
+            # ends the walk actually took (see _advance_route_sections)
+            end, points = self._display_window(progress)
+            self._displayed_end = end
+        else:
+            points = [self._route_goal]
+        try:
+            display_route_game(self.beamng, points[-1], through=points,
+                               decal_distance=ROUTE_DISPLAY_DECAL_DISTANCE_M,
+                               decal_blend=ROUTE_DISPLAY_DECAL_BLEND_M)
+            _dbg("reset: route shown in-game")
+        except Exception as exc:
+            _dbg(f"reset: in-game route display failed: {exc}")
+
     def _advance_route_sections(self):
-        """Show the next section of a walked route in-game once the car has
-        finished the one it is on.
+        """Show the stretch of a walked route ahead of the car, updating it every
+        time the car moves that stretch forward.
 
         The game's navigation plans a route to a goal rather than drawing a path
         it was handed, so a walked route shown whole would be displayed as the
         road the game would have chosen to reach its end, not the sections the
-        walk actually took. The route is therefore fed to it one section at a
-        time: the first is shown at the spawn, and every time the car's progress
+        walk actually took. The route is therefore fed to it a stretch at a time:
+        the first stretch is shown at the spawn, and every time the car's progress
         along the route (core.roads.Route.progress_on_route) reaches the end of
-        the section it is on, the following section's end becomes the displayed
-        route. No-op for a route the game planned, and best-effort: a failed
-        round trip leaves the display as it was, the env's own route being
-        unaffected."""
+        the section it is on, the display is re-set to the sections ahead, pinned
+        to their ends so the game draws the road walked. No-op for a route the
+        game planned, and best-effort: a failed round trip leaves the display as
+        it was, the env's own route being unaffected."""
         if not self._route_sections:
             return
         progress = self.current.get("route_progress")
@@ -458,13 +520,20 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         if shown == self._section_shown:
             return
         self._section_shown = shown
-        goal = self._route_sections[shown][1]
+        end, points = self._display_window(progress)
+        if end == self._displayed_end:
+            # the whole route ahead of the car is already on screen
+            return
+        self._displayed_end = end
+        goal = points[-1]
         try:
-            display_route_game(self.beamng, goal)
-            _dbg(f"step: route section {shown + 1}/{len(self._route_sections)} "
-                 f"shown at {goal[0]:.0f},{goal[1]:.0f}")
+            display_route_game(self.beamng, goal, through=points,
+                               decal_distance=ROUTE_DISPLAY_DECAL_DISTANCE_M,
+                               decal_blend=ROUTE_DISPLAY_DECAL_BLEND_M)
+            _dbg(f"step: route shown to section {end + 1}/"
+                 f"{len(self._route_sections)} at {goal[0]:.0f},{goal[1]:.0f}")
         except Exception as exc:
-            _dbg(f"step: route section display failed: {exc}")
+            _dbg(f"step: route display failed: {exc}")
 
     def _plan_route(self, spawn_pos):
         """Plan the episode's route across the road network from the spawn pin to
@@ -724,28 +793,6 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         if point is None:
             return spawn_pos
         return (float(point[0]), float(point[1]), float(spawn_pos[2]))
-
-    def _show_route_in_game(self):
-        """Show the planned route in-game with the game's own navigation
-        (core.roads.display_route_game -> core_groundMarkers.setPath): it
-        plans from the player vehicle's position (the spawn) with the
-        game's parameters, matching the route the env planned, and renders
-        it as in-world ground decals that track the vehicle. Called after
-        the spawn (the display needs the player vehicle). Best-effort - a
-        failure only means no in-game display, the env's own route is
-        unaffected."""
-        if self._route_goal is None:
-            return
-        # a walked route is shown section by section, starting with its first:
-        # asked for a route to the end of a walked route, the game's navigation
-        # plans its own way there (see _advance_route_sections)
-        goal = (self._route_sections[self._section_shown][1]
-                if self._route_sections else self._route_goal)
-        try:
-            display_route_game(self.beamng, goal)
-            _dbg("reset: route shown in-game")
-        except Exception as exc:
-            _dbg(f"reset: in-game route display failed: {exc}")
 
     def _save_resume_pose(self):
         """Human mode: remember the end pose so the next reset resumes here.

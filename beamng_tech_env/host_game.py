@@ -96,11 +96,11 @@ def main():
     parser.add_argument("--route-walk", action="store_true",
                         help="build each episode's route by walking connected road "
                              "sections from the spawn, turning left or right at "
-                             "every junction and never going straight, until "
-                             "ROUTE_WALK_LENGTH (1800 m) of road is covered; the "
-                             "game is shown one section at a time, as the car "
-                             "finishes each one - the route is planned here, on "
-                             "the host")
+                             "every junction and going straight on where there is "
+                             "no turn, until ROUTE_WALK_LENGTH (1800 m) of road is "
+                             "covered; the game is shown one section at a time, as "
+                             "the car finishes each one - the route is planned here, "
+                             "on the host")
     args = parser.parse_args()
     ip = args.ip
 
