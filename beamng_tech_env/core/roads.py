@@ -77,6 +77,8 @@ from beamng_tech_env.core.constants import (
     ROUTE_DOUBLE_Z_TOL,
     ROUTE_HOP_LEG_LIMIT,
     ROUTE_LEG_LIMIT,
+    ROUTE_MEMORY_AHEAD_M,
+    ROUTE_MEMORY_BEHIND_M,
     ROUTE_MIN_LEG_ARC,
     ROUTE_MIN_LENGTH,
     ROUTE_ORIENT_DIST,
@@ -89,10 +91,18 @@ from beamng_tech_env.core.constants import (
     ROUTE_SURFACE_CELL,
     ROUTE_SURFACE_DEFAULT_HALF_WIDTH,
     ROUTE_SURFACE_MERGE,
+    ROUTE_WALK_ACROSS_DEG,
     ROUTE_WALK_ATTEMPTS,
+    ROUTE_WALK_CROSSING_NODE_M,
+    ROUTE_WALK_CROSSING_Z_M,
+    ROUTE_WALK_JUNCTION_DEG,
     ROUTE_WALK_LENGTH,
     ROUTE_WALK_MAX_SECTIONS,
     ROUTE_WALK_MAX_TURN_DEG,
+    ROUTE_WALK_MIN_ACCEPT_M,
+    ROUTE_WALK_MIN_TURN_RADIUS_M,
+    ROUTE_WALK_PARALLEL_DEG,
+    ROUTE_WALK_PARALLEL_GAP_M,
     ROUTE_WALK_STRAIGHT_DEG,
     TURN_AHEAD_M,
     WAYPOINT_DEBUG_MAX_DIST,
@@ -517,6 +527,35 @@ def _point_seg_dist_2d(p, a, b):
     return np.hypot(*(p[None, :] - closest).T)          # (N,)
 
 
+def _line_angle(a, b):
+    """The angle (deg) between two lines, 0 when they point the same way and
+    90 when they cross, whichever way each of them is turned."""
+    ang = abs(math.degrees(math.atan2(a[0] * b[1] - a[1] * b[0],
+                                      a[0] * b[0] + a[1] * b[1])))
+    return 180.0 - ang if ang > 90.0 else ang
+
+
+def _segments_cross(a, b, c, d, z_tol):
+    """True when the segment ``a``->``b`` meets ``c``->``d`` strictly inside both,
+    at heights within ``z_tol`` of each other there.
+
+    A meeting at an end of either segment is a shared node or a touching corner,
+    not two surfaces crossing, so only interior crossings count."""
+    d1x, d1y = b[0] - a[0], b[1] - a[1]
+    d2x, d2y = d[0] - c[0], d[1] - c[1]
+    den = d1x * d2y - d1y * d2x
+    if abs(den) < 1e-12:
+        return False
+    ex, ey = c[0] - a[0], c[1] - a[1]
+    t = (ex * d2y - ey * d2x) / den
+    u = (ex * d1y - ey * d1x) / den
+    if not 0.15 < t < 0.85 or not 0.15 < u < 0.85:
+        return False
+    z1 = a[2] + t * (b[2] - a[2])
+    z2 = c[2] + u * (d[2] - c[2])
+    return abs(z1 - z2) <= z_tol
+
+
 def _flat_normals(a, b):
     """The flat (unbanked) surface normal per segment: the cross product of
     the segment direction and the horizontal left (unit, since both are unit
@@ -660,6 +699,13 @@ class Navigraph:
         # the python-list form of the CSR, built lazily by _dijkstra (list
         # indexing in the per-edge hot path beats numpy scalar indexing)
         self._route_lists = None
+        # the edges that cross another road with no node at the crossing, built
+        # once by _crossing_edges when a walk first asks for it
+        self._cross_cache = None
+        # whether each graph edge is a drivable road, remembered once tested: a
+        # walk looks at the same junction over and over as it backtracks, and the
+        # spawn pins are tested against the same edges
+        self._link_cache = {}
 
     @staticmethod
     def _segment_normals(a, b, node_normals):
@@ -1401,8 +1447,322 @@ class Navigraph:
                 self._route_edge_innode.tolist())
         return self._route_lists
 
+    @staticmethod
+    def _road_dir_at(coords, indptr, indices, node, back):
+        """The direction of the road running through ``node``, from its arms (the
+        one back to ``back`` excluded): the bisector of the two arms most in line
+        with each other. None where the node is a junction - there the walk has a
+        choice of roads, so it is not mid-road on one - and None where the node has
+        only one arm left, since the edge being looked at is then that road
+        continuing rather than a link laid between two roads.
+        """
+        arms = []
+        for k in range(indptr[node], indptr[node + 1]):
+            w = int(indices[k])
+            if (min(node, w), max(node, w)) == back:
+                continue
+            dx = float(coords[w][0] - coords[node][0])
+            dy = float(coords[w][1] - coords[node][1])
+            ln = math.hypot(dx, dy)
+            if ln > 1e-6:
+                arms.append((dx / ln, dy / ln))
+        if len(arms) < 2:
+            return None
+        best = None
+        for i in range(len(arms)):
+            for j in range(i + 1, len(arms)):
+                off = _line_angle(arms[i], arms[j])
+                if best is None or off < best[0]:
+                    best = (off, arms[i], arms[j])
+        if best[0] > ROUTE_WALK_JUNCTION_DEG:
+            return None
+        ax, ay = best[1]
+        bx, by = best[2]
+        sx, sy = ax - bx, ay - by
+        ln = math.hypot(sx, sy)
+        return (ax, ay) if ln < 1e-9 else (sx / ln, sy / ln)
+
+    def _is_unreachable_link(self, coords, indptr, indices, node, v, edge):
+        """True when the graph edge between ``node`` and ``v`` is not a road the
+        car can drive on.
+
+        The answer is remembered per edge (``_link_cache``): a walk tests the same
+        junction over and over as it backtracks.
+
+        The navigraph joins roads that lie near each other whether or not anything
+        drivable connects them: the two carriageways of a divided road, a street and
+        the one beside it, a link drawn clean over a road it never meets. A walk
+        that takes one leaves the road it was on for one it cannot reach and the
+        episode is unsolvable from there. Two shapes of edge are dropped:
+
+        * a rung between two roads running side by side - the edge meets both ends
+          mid-road rather than at a junction, the roads there point the same way,
+          the edge runs across the gap instead of along either road, and the roads
+          are further apart than a lane (see :meth:`_road_dir_at`);
+        * an edge that crosses another road at the same height where the graph has
+          no node, so the two surfaces never meet (see :meth:`_crossing_edges`).
+
+        An edge in line with the road at either of its ends is that road continuing,
+        so it is kept however the other end looks."""
+        cache = getattr(self, "_link_cache", None)
+        if cache is None:
+            cache = self._link_cache = {}
+        if edge in cache:
+            return cache[edge]
+        dx = float(coords[v][0] - coords[node][0])
+        dy = float(coords[v][1] - coords[node][1])
+        ln = math.hypot(dx, dy)
+        if ln <= 1e-6:
+            cache[edge] = False
+            return False
+        link = (dx / ln, dy / ln)
+        # an arm in line with the edge at either end is that road continuing, so the
+        # edge is a road rather than a link laid between two roads
+        for end, other in ((node, v), (v, node)):
+            for k in range(indptr[end], indptr[end + 1]):
+                w = int(indices[k])
+                if w == other:
+                    continue
+                ex = float(coords[w][0] - coords[end][0])
+                ey = float(coords[w][1] - coords[end][1])
+                el = math.hypot(ex, ey)
+                if el > 1e-6 and _line_angle(link, (ex / el, ey / el)) \
+                        < ROUTE_WALK_ACROSS_DEG:
+                    cache[edge] = False
+                    return False
+        here = self._road_dir_at(coords, indptr, indices, node, edge)
+        there = self._road_dir_at(coords, indptr, indices, v, edge)
+        if here is not None and there is not None \
+                and _line_angle(here, there) <= ROUTE_WALK_PARALLEL_DEG:
+            # the average keeps the test the same whichever end the walk is
+            # standing at; a rung meets its roads at any angle short of running
+            # along one of them, square on included
+            off = (_line_angle(here, link) + _line_angle(there, link)) / 2.0
+            if off >= ROUTE_WALK_ACROSS_DEG:
+                if (min(abs(dx * here[1] - dy * here[0]),
+                        abs(dx * there[1] - dy * there[0]))
+                        >= ROUTE_WALK_PARALLEL_GAP_M):
+                    cache[edge] = True
+                    return True
+        if edge in self._crossing_edges(coords):
+            cache[edge] = True
+            return True
+        cache[edge] = False
+        return False
+
+    def _node_cells(self, cell=50.0):
+        """The graph nodes bucketed by the grid square they sit in, so the node a
+        pin stands on is a lookup in the squares around it rather than a scan of
+        the whole network."""
+        cells = getattr(self, "_node_cell_grid", None)
+        if cells is None:
+            cells = {}
+            for i, c in enumerate(self._route_coords):
+                cells.setdefault((int(float(c[0]) // cell),
+                                  int(float(c[1]) // cell)), []).append(i)
+            self._node_cell_grid = cells
+        return cells
+
+    def _node_near(self, pos, cell=50.0):
+        """The index of the graph node nearest the world position ``pos``, or -1
+        when there is no node at all.
+
+        A pin dropped on a road segment sits between that segment's two endpoint
+        nodes, so the squares around it normally hold one; the search widens when
+        the pin lies on a segment too long for a node to be near it."""
+        coords = self._route_coords
+        if coords.shape[0] == 0:
+            return -1
+        cells = self._node_cells(cell)
+        gx = int(float(pos[0]) // cell)
+        gy = int(float(pos[1]) // cell)
+        px, py = float(pos[0]), float(pos[1])
+        best, best_d = -1, float("inf")
+        radius = 1
+        while best < 0 and radius <= 12:
+            for dx in range(-radius, radius + 1):
+                for dy in range(-radius, radius + 1):
+                    for i in cells.get((gx + dx, gy + dy), ()):
+                        d = (float(coords[i][0]) - px) ** 2 \
+                            + (float(coords[i][1]) - py) ** 2
+                        if d < best_d:
+                            best_d, best = d, i
+            radius += 1
+        return best
+
+    def _road_reachable_from(self, node, limit):
+        """The metres of road a walk starting at graph node ``node`` could ever
+        cover: the road it can reach along the links it is allowed to take, with a
+        one-way road only walkable the way it points.
+
+        The search stops as soon as ``limit`` metres have been found, so this is a
+        cheap test of whether a spawn has enough road around it rather than a full
+        sweep of the network. Reachable road is not the same as walkable road: a
+        walk never takes an edge twice, so this is the most any walk from ``node``
+        could cover."""
+        coords = self._route_coords
+        indptr, indices = self._route_csr_indptr, self._route_csr_indices
+        oneway, innode = self._route_edge_oneway, self._route_edge_innode
+        walked = set()
+        stack = [node]
+        metres = 0.0
+        while stack and metres < limit:
+            u = stack.pop()
+            for k in range(indptr[u], indptr[u + 1]):
+                v = int(indices[k])
+                if oneway[k] and int(innode[k]) != u:
+                    continue
+                edge = (u, v) if u < v else (v, u)
+                if edge in walked:
+                    continue
+                walked.add(edge)
+                if self._is_unreachable_link(coords, indptr, indices, u, v, edge):
+                    continue
+                metres += math.hypot(coords[v][0] - coords[u][0],
+                                     coords[v][1] - coords[u][1])
+                stack.append(v)
+        return metres
+
+    def walkable_pin_indices(self, min_metres=ROUTE_WALK_MIN_ACCEPT_M):
+        """The indices into :meth:`route_pins` a walked route can start from.
+
+        A pin is dropped when the road it sits on holds too little road the walk is
+        allowed to take: a street the graph only joins to the network by a rung
+        between two carriageways (see :meth:`_is_unreachable_link`), or a stretch
+        the one-way roads only lead into and never out of. Starting there leaves the
+        episode a route a few tens of metres long, so the spawn is drawn from these
+        pins instead. Cached per ``min_metres``; empty when nothing qualifies, in
+        which case the caller uses every pin."""
+        cache = getattr(self, "_walkable_pin_indices", None)
+        if cache is None:
+            cache = self._walkable_pin_indices = {}
+        if min_metres in cache:
+            return cache[min_metres]
+        coords, indptr, indices = (self._route_coords, self._route_csr_indptr,
+                                   self._route_csr_indices)
+        pins = self.route_pins()
+        keep = []
+        for i, pos in enumerate(pins):
+            node = self._node_near(pos)
+            if node < 0:
+                continue
+            # a pin dropped in the middle of a link the walk would never take has
+            # no road under it; one at either end of that link sits on a real road
+            seg = int(self._pin_seg[i])
+            other = self._node_near(self.b[seg])
+            if other >= 0 and other != node and self._is_unreachable_link(
+                    coords, indptr, indices, node, other,
+                    (min(node, other), max(node, other))):
+                near = min(math.hypot(pos[0] - self.a[seg][0],
+                                      pos[1] - self.a[seg][1]),
+                           math.hypot(pos[0] - self.b[seg][0],
+                                      pos[1] - self.b[seg][1]))
+                if near > 0.5:
+                    continue
+            if self._road_reachable_from(node, min_metres) < min_metres:
+                continue
+            keep.append(i)
+        cache[min_metres] = np.array(keep, np.int64)
+        return cache[min_metres]
+
+    def _crossing_edges(self, coords):
+        """The graph edges that cross another road with no graph node at the
+        crossing, cached as a set of ``(lo, hi)`` node pairs.
+
+        Roads that meet do so at a node, so an edge passing over another at the same
+        height with nothing where they cross is the graph joining two roads the car
+        cannot get between. One road going over another is a real road, so a
+        crossing only counts when the two segments are within
+        ``ROUTE_WALK_CROSSING_Z_M`` of each other there. Edges are bucketed by the
+        grid cells their bounding box covers and only pairs sharing a cell are
+        tested, so this is a one-off pass over the network rather than a per-edge
+        scan."""
+        cache = getattr(self, "_cross_cache", None)
+        if cache is not None:
+            return cache
+        indptr, indices = self._route_csr_indptr, self._route_csr_indices
+        cell = ROUTE_WALK_CROSSING_NODE_M * 20.0
+        grid = {}
+        edges = []
+        for n in range(len(indptr) - 1):
+            for k in range(indptr[n], indptr[n + 1]):
+                v = int(indices[k])
+                if v <= n:
+                    continue
+                x1, y1 = float(coords[n][0]), float(coords[n][1])
+                x2, y2 = float(coords[v][0]), float(coords[v][1])
+                edges.append((n, v, x1, y1, x2, y2,
+                              float(coords[n][2]), float(coords[v][2])))
+                i = len(edges) - 1
+                for gx in range(int(min(x1, x2) // cell),
+                                int(max(x1, x2) // cell) + 1):
+                    for gy in range(int(min(y1, y2) // cell),
+                                    int(max(y1, y2) // cell) + 1):
+                        grid.setdefault((gx, gy), []).append(i)
+        found = set()
+        for i, (n, v, x1, y1, x2, y2, z1, z2) in enumerate(edges):
+            d1x, d1y = x2 - x1, y2 - y1
+            gx0 = int(min(x1, x2) // cell)
+            gx1 = int(max(x1, x2) // cell)
+            gy0 = int(min(y1, y2) // cell)
+            gy1 = int(max(y1, y2) // cell)
+            for gx in range(gx0, gx1 + 1):
+                for gy in range(gy0, gy1 + 1):
+                    for j in grid.get((gx, gy), ()):
+                        if j <= i:
+                            continue
+                        n2, v2, x1_, y1_, x2_, y2_, z1_, z2_ = edges[j]
+                        if n2 == n or n2 == v or v2 == n or v2 == v:
+                            continue
+                        d2x, d2y = x2_ - x1_, y2_ - y1_
+                        den = d1x * d2y - d1y * d2x
+                        if abs(den) < 1e-12:
+                            continue
+                        ex, ey = x1_ - x1, y1_ - y1
+                        t = (ex * d2y - ey * d2x) / den
+                        u = (ex * d1y - ey * d1x) / den
+                        # a crossing at an end of either segment is a shared node
+                        # or a touching corner, not two roads that never meet
+                        if not (0.15 < t < 0.85 and 0.15 < u < 0.85):
+                            continue
+                        px, py = x1 + t * d1x, y1 + t * d1y
+                        if abs((z1 + t * (z2 - z1)) - (z1_ + u * (z2_ - z1_))) \
+                                > ROUTE_WALK_CROSSING_Z_M:
+                            continue
+                        near = ((coords[:, 0] - px) ** 2
+                                + (coords[:, 1] - py) ** 2).min()
+                        if math.sqrt(near) > ROUTE_WALK_CROSSING_NODE_M:
+                            found.add((n, v))
+                            found.add((n2, v2))
+        self._cross_cache = found
+        return found
+
+    def _crosses_walked(self, segs, grid, cell, node, v):
+        """True when the edge ``node`` -> ``v`` runs over a stretch of road the
+        walk has already walked.
+
+        The walk never steps onto the same section twice, but its route can still
+        cross itself: a section leaving the junction it stands on may meet one it
+        walked a while back. A route drawn that way has the car drive a line that
+        doubles over ground it has been over, so the walk does not take it.
+        """
+        coords = self._route_coords
+        a = (float(coords[node][0]), float(coords[node][1]),
+             float(coords[node][2]))
+        b = (float(coords[v][0]), float(coords[v][1]), float(coords[v][2]))
+        for gx in range(int(min(a[0], b[0]) // cell),
+                        int(max(a[0], b[0]) // cell) + 1):
+            for gy in range(int(min(a[1], b[1]) // cell),
+                            int(max(a[1], b[1]) // cell) + 1):
+                for i in grid.get((gx, gy), ()):
+                    if _segments_cross(segs[i][0], segs[i][1], a, b,
+                                       ROUTE_WALK_CROSSING_Z_M):
+                        return True
+        return False
+
     def _walk_choices(self, node, heading, indptr, indices, oneway, innode,
-                      used, straight_deg, max_turn_deg, rng):
+                      used, straight_deg, max_turn_deg, rng, in_len=0.0,
+                      segs=None, grid=None, cell=60.0):
         """The roads open to a walk standing at ``node``, best first.
 
         A walk that came in on ``heading`` (a (x, y) vector, or None for the
@@ -1412,11 +1772,16 @@ class Navigraph:
         along the road just walked). When a junction has no turn left, the walk
         carries straight on along the road it is on rather than stopping, so a
         road built from many short sections end to end is still walked whole.
-        Edges already walked, and edges that point the wrong way along a one-way
-        road, are not options at all. A road the walk can go on along from the
-        junction it reaches comes before one that ends there, so the walk does
-        not walk into a dead end it has to stop at; within each group the order
-        is random.
+        A turn needs room to be made: an arc turning ``ang`` degrees at radius r
+        runs r * ang metres of road, so a junction whose sections are shorter than
+        that at ``ROUTE_WALK_MIN_TURN_RADIUS_M`` is a corner cut into too little
+        space, and is not an option either. Edges already walked, edges that point
+        the wrong way along
+        a one-way road, and edges that only link two roads running side by side or
+        cross a road where no node joins the two (see :meth:`_is_unreachable_link`)
+        are not options at all. A road the walk can go on along from the junction it
+        reaches comes before one that ends there, so the walk does not walk into a
+        dead end it has to stop at; within each group the order is random.
         """
         coords = self._route_coords
         turns, straights, dead_ends = [], [], []
@@ -1432,6 +1797,13 @@ class Navigraph:
             dy = float(coords[v][1] - coords[node][1])
             if math.hypot(dx, dy) < 1e-6:
                 continue
+            # the graph also links roads that are not joined, which are no roads
+            if self._is_unreachable_link(coords, indptr, indices, node, v, edge):
+                continue
+            # a section running over one the walk already walked would fold the
+            # route back over ground the car has been over
+            if segs and self._crosses_walked(segs, grid, cell, node, v):
+                continue
             if heading is None:
                 ang = 0.0
             else:
@@ -1442,6 +1814,14 @@ class Navigraph:
                 # which is neither a left nor a right turn
                 if ang > max_turn_deg:
                     continue
+                # a turn is only drivable if the road on either side of the
+                # junction is long enough to carry it: an arc turning ang degrees
+                # at radius r runs r * ang metres of road, so a section shorter
+                # than that is a corner cut into too little space for the car
+                turn_room = ROUTE_WALK_MIN_TURN_RADIUS_M * math.radians(ang)
+                if heading is not None and ang > 0.1 \
+                        and min(in_len, math.hypot(dx, dy)) < turn_room:
+                    continue
             # how many roads the walk could go on along from ``v``, the one it
             # arrived on excluded: none means the road ends there
             exits = 0
@@ -1451,6 +1831,8 @@ class Navigraph:
                 if other in used or other == edge:
                     continue
                 if oneway[kk] and innode[kk] == w:
+                    continue
+                if self._is_unreachable_link(coords, indptr, indices, v, w, other):
                     continue
                 exits += 1
             if exits == 0:
@@ -1481,10 +1863,15 @@ class Navigraph:
         on, so a road made of many short sections end to end is walked whole. When
         that road ends too, the walk steps back to the last junction with a road
         still open and continues from there, so it fills in around itself rather
-        than giving up early. It never walks the same road twice, and it stops once
-        ``sections`` sections have been walked. A walk that still runs out of road
-        is retried from the same start with a fresh random order (``ROUTE_WALK_ATTEMPTS``
-        times), the longest being the one returned.
+        than giving up early. Edges that only link two roads running side by side
+        or cross a road the graph never joins (see :meth:`_is_unreachable_link`) are
+        never walked, since the car cannot get from one road to the other, and
+        neither is one that crosses a section the walk has already walked, or a
+        turn with too little road on either side of the junction to make it. It never
+        walks the same road twice, and it stops once ``sections`` sections have been
+        walked. A walk that still runs out of road is retried from the same start
+        with a fresh random order (``ROUTE_WALK_ATTEMPTS`` times), the longest being
+        the one returned.
 
         Returns ``(path, arc)``: ``path`` is the ordered world positions walked
         through (``start`` first, then one per junction), and ``arc[i]`` the metres
@@ -1506,13 +1893,19 @@ class Navigraph:
         for _ in range(ROUTE_WALK_ATTEMPTS):
             path, arc = [start], [0.0]
             used = set()
+            # the sections walked, and the grid cells their bounding boxes fall
+            # in, so a new one is only tested for crossing the ones near it
+            segs = []
+            cells = {}
+            cell = ROUTE_WALK_CROSSING_NODE_M * 20.0
             # one level per stretch of road the walk is on: the junction it
             # stands on, the heading it came in on, and the roads still open
             # there, best first
             levels = [[start_node, None,
                        self._walk_choices(start_node, None, indptr, indices,
                                          oneway, innode, used, straight_deg,
-                                         max_turn_deg, rng)]]
+                                         max_turn_deg, rng, 0.0, segs, cells,
+                                         cell)]]
             walked = []
             total = 0.0
             tries = 0
@@ -1528,6 +1921,12 @@ class Navigraph:
                     levels.pop()
                     back = walked.pop()
                     used.remove(back)
+                    p0, p1 = segs.pop()
+                    for gx in range(int(min(p0[0], p1[0]) // cell),
+                                    int(max(p0[0], p1[0]) // cell) + 1):
+                        for gy in range(int(min(p0[1], p1[1]) // cell),
+                                        int(max(p0[1], p1[1]) // cell) + 1):
+                            cells[(gx, gy)].pop()
                     path.pop()
                     arc.pop()
                     total = arc[-1]
@@ -1539,9 +1938,17 @@ class Navigraph:
                 used.add(edge)
                 walked.append(edge)
                 nxt = (float(coords[v][0]), float(coords[v][1]), float(coords[v][2]))
-                total += math.dist(path[-1], nxt)
+                prev = path[-1]
+                total += math.dist(prev, nxt)
                 path.append(nxt)
                 arc.append(total)
+                segs.append((prev, nxt))
+                idx = len(segs) - 1
+                for gx in range(int(min(prev[0], nxt[0]) // cell),
+                                int(max(prev[0], nxt[0]) // cell) + 1):
+                    for gy in range(int(min(prev[1], nxt[1]) // cell),
+                                    int(max(prev[1], nxt[1]) // cell) + 1):
+                        cells.setdefault((gx, gy), []).append(idx)
                 if longest is None or total > longest[1][-1]:
                     longest = (list(path), list(arc))
                 heading = (float(coords[v][0] - coords[level[0]][0]),
@@ -1549,7 +1956,9 @@ class Navigraph:
                 levels.append([v, heading,
                                self._walk_choices(v, heading, indptr, indices,
                                                   oneway, innode, used,
-                                                  straight_deg, max_turn_deg, rng)])
+                                                  straight_deg, max_turn_deg, rng,
+                                                  math.hypot(*heading), segs, cells,
+                                                  cell)])
             if longest is not None and (best is None
                                         or longest[1][-1] > best[1][-1]):
                 best = longest
@@ -1716,6 +2125,8 @@ class Navigraph:
             nav._route_nodes = [str(i) for i in range(
                 nav._route_coords.shape[0])]
             nav._route_lists = None
+            nav._cross_cache = None
+            nav._link_cache = {}
             return nav
 
 
@@ -1794,6 +2205,10 @@ class RoadSurface:
         # the unit left normal of every centerline metre: unit, so a half-width
         # is metres of road and not a multiple of the metre's length
         self.pts, self.seg, self.seglen = pts, seg, seglen
+        # the arc length at the start of every centerline metre, so a BEV cell
+        # can be asked which stretch of the route it belongs to
+        self.arc = np.concatenate(([0.0], np.cumsum(seglen)))
+        self.total = float(self.arc[-1])
         self.normal = np.stack([-seg[:, 1], seg[:, 0]], axis=1) / seglen[:, None]
         self.half = half
         # filling the ribbon this much wider than the road is what merges the
@@ -2001,7 +2416,7 @@ class RoadSurface:
         span = np.maximum(limit - 2.0 * half, half)
         return np.clip((away - half) / span, 0.0, 1.0)
 
-    def _grid_offsets(self, pos, fwd, left, n, range_m):
+    def _grid_offsets(self, pos, fwd, left, n, range_m, s=None):
         """The surface on the BEV grid as (mask, offset), both (n, n): mask is
         True where a BEV cell reaches the route's road, offset how far that cell
         sits from the centerline as a fraction of the road's reach.
@@ -2058,37 +2473,52 @@ class RoadSurface:
         # the cell reaches the road when its side nearest the line is within the
         # surface's reach
         mask = (metre >= 0) & (near - half <= limit)
+        if s is not None and math.isfinite(float(s)):
+            # only the stretch of route still in play around the car is rasterized:
+            # a road the route drove past long ago, or reaches much later, is not
+            # the road the car is on, even when it happens to pass by
+            s = min(max(float(s), 0.0), self.total)
+            mask &= ((self.arc[metre] <= s + ROUTE_MEMORY_AHEAD_M)
+                    & (self.arc[metre + 1] >= s - ROUTE_MEMORY_BEHIND_M))
         span = np.maximum(limit - 2.0 * half, half)
         offset = np.zeros(n * n, np.float32)
         offset[mask] = np.clip((near[mask] - half) / span[mask], 0.0, 1.0)
         return mask.reshape(n, n), offset.reshape(n, n)
     def corridor_grid(self, pos, fwd=None, left=None, n=BEV_N,
-                      range_m=LIDAR_MAX_DIST):
+                      range_m=LIDAR_MAX_DIST, s=None):
         """The route's road as an (n, n) uint8 gradient on the road BEV grid
         (row 0 = forward, col 0 = the car's left, ``pos`` at the center):
         BEV_CORRIDOR_MIN on the centerline, BEV_CORRIDOR_MAX at the edge of the
-        road, and 0 where the route's road is not."""
+        road, and 0 where the route's road is not.
+
+        ``s`` is the car's progress along the route: given it, only the stretch
+        within ROUTE_MEMORY_BEHIND_M behind and ROUTE_MEMORY_AHEAD_M ahead of it
+        is drawn."""
         fwd = _WORLD_FWD if fwd is None else np.asarray(fwd, float)
         left = _WORLD_LEFT if left is None else np.asarray(left, float)
         fwd = fwd / np.linalg.norm(fwd)
         left = left / np.linalg.norm(left)
         mask, off = self._grid_offsets(np.asarray(pos, float), fwd, left, n,
-                                       range_m)
+                                       range_m, s)
         span = float(BEV_CORRIDOR_MAX - BEV_CORRIDOR_MIN)
         levels = BEV_CORRIDOR_MIN + span * off
         return np.where(mask, np.round(levels), 0).astype(np.uint8)
 
     def grid_mask(self, pos, fwd=None, left=None, n=BEV_N,
-                  range_m=LIDAR_MAX_DIST):
+                  range_m=LIDAR_MAX_DIST, s=None):
         """The surface as an (n, n) uint8 mask on the road BEV grid (row 0 =
         forward, col 0 = the car's left, ``pos`` at the center) for the debug
-        window to paint: 1 where the route's road covers a cell, 0 elsewhere."""
+        window to paint: 1 where the route's road covers a cell, 0 elsewhere.
+
+        ``s`` is the car's progress along the route: given it, only the stretch
+        within ROUTE_MEMORY_BEHIND_M behind and ROUTE_MEMORY_AHEAD_M ahead of it
+        is painted."""
         fwd = _WORLD_FWD if fwd is None else np.asarray(fwd, float)
         left = _WORLD_LEFT if left is None else np.asarray(left, float)
         fwd = fwd / np.linalg.norm(fwd)
         left = left / np.linalg.norm(left)
         mask, _ = self._grid_offsets(np.asarray(pos, float), fwd, left, n,
-                                     range_m)
+                                     range_m, s)
         return mask.astype(np.uint8)
 
 class Route:
@@ -2584,7 +3014,28 @@ class Route:
             return float("nan")
         return float(polyline_distances(pts, [np.asarray(pos, float)])[0])
 
-    def centerline_distance(self, pos):
+    def centerline_window(self, s):
+        """The part of the dense centerline still in play around route arc
+        length ``s``: ROUTE_MEMORY_BEHIND_M metres behind it and
+        ROUTE_MEMORY_AHEAD_M metres ahead, as (N, 3) points.
+
+        The whole centerline when ``s`` is missing or unusable, so a query with
+        no progress falls back to the whole route.
+        """
+        cl = self._centerline
+        if cl is None or cl.shape[0] <= 2 or s is None \
+                or not math.isfinite(float(s)):
+            return cl
+        cs = self._centerline_arclength()
+        total = float(cs[-1])
+        s = min(max(float(s), 0.0), total)
+        i = int(np.searchsorted(cs, max(0.0, s - ROUTE_MEMORY_BEHIND_M),
+                               side="left"))
+        j = int(np.searchsorted(cs, min(total, s + ROUTE_MEMORY_AHEAD_M),
+                               side="right"))
+        return cl if j - i < 2 else cl[i:j]
+
+    def centerline_distance(self, pos, s=None):
         """The distance (metres) from world position ``pos`` to the route's dense
         centerline: how far the car strays from the line it is meant to drive
         along. This is the corridor the reward fades across (see
@@ -2592,9 +3043,18 @@ class Route:
         rather than the coarser waypoint polyline, and as
         the true distance to that line rather than to its nearest sample. It is a
         ground-plane distance: how far the car is sideways off the line, so riding
-        a slope, a bump or a raised road does not read as leaving it."""
+        a slope, a bump or a raised road does not read as leaving it.
+
+        ``s`` is the car's progress along the route as already computed for this
+        step. Given it, only the stretch of route within ROUTE_MEMORY_BEHIND_M
+        behind the car and ROUTE_MEMORY_AHEAD_M ahead of it counts, so a route
+        that comes back near ground it drove long ago, or near ground it reaches
+        much later, does not read as the line the car is on. Without it, the
+        nearest part of the whole route decides.
+        """
         pos = np.asarray(pos, float)[:2]
-        return float(polyline_distances(self._centerline[:, :2], [pos])[0])
+        cl = self.centerline_window(s)
+        return float(polyline_distances(cl[:, :2], [pos])[0])
 
     def point_at(self, s):
         """The point on the route's polyline ``s`` metres of arc from its start,

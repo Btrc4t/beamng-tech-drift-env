@@ -662,6 +662,7 @@ class VehicleRig:
         distance NaN - there is no fallback to a road-surface centerline).
         The env sets a fresh one per reset (see BeamngTechEnv._plan_route)."""
         self._route = route
+        self._route_s = None
 
     @property
     def route(self):
@@ -675,7 +676,9 @@ class VehicleRig:
 
         Uses this step's grid rotation (``angle``, the same cached value the
         LiDAR BEV is built with), so the corridor sits on the axes the
-        observation is drawn on (see roads.RoadSurface.corridor_grid)."""
+        observation is drawn on (see roads.RoadSurface.corridor_grid). Only the
+        stretch of route the car is on is drawn: the car's progress, cached for
+        the step, sets how far behind and ahead of it the corridor reaches."""
         route = self._route
         if route is None:
             return None
@@ -684,12 +687,13 @@ class VehicleRig:
                 angle = self._bev_rotation_angle()
             fwd, left = car_grid_axes(state, angle=angle)
             return route.road_surface().corridor_grid(
-                np.asarray(state["pos"], float), fwd, left, n=n)
+                np.asarray(state["pos"], float), fwd, left, n=n,
+                s=getattr(self, "_route_s", None))
         except Exception:
             return None
 
     def _route_centerline_grid(self, pos, fwd, left, n=BEV_N,
-                               range_m=LIDAR_MAX_DIST, connected=True):
+                               range_m=LIDAR_MAX_DIST, connected=True, s=None):
         """The route centerline in BEV grid (row, col) units for the car at
         world position ``pos`` with car axes ``fwd`` / ``left`` (see
         car_grid_axes), and the distance from the car to it (metres): pure
@@ -700,12 +704,15 @@ class VehicleRig:
         panel and is joined, sample by sample, to the point nearest the car, so
         the debug window's centerline traces the line the car is driving along
         instead of a return leg or a parallel road that only happens to be within
-        LiDAR range.
+        LiDAR range. ``s`` is the car's progress along the route, which keeps the
+        distance read against the stretch of route still in play rather than a part
+        of it the car has driven past or has not reached yet, and trims the drawn
+        polyline to that same stretch.
         """
         route = self._route
         if route is None:
             return None
-        centerline = route.centerline
+        centerline = route.centerline_window(s)
         if centerline is None:
             return None
         # the route's arrays are numpy; keep the math on the CPU (the grid
@@ -727,7 +734,7 @@ class VehicleRig:
                 while hi + 1 < len(pts) and inside[hi + 1]:
                     hi += 1
                 pts = pts[lo:hi + 1]
-        return (pts, route.centerline_distance(pos))
+        return (pts, route.centerline_distance(pos, s))
 
     def route_waypoints(self, n=BEV_N, range_m=LIDAR_MAX_DIST):
         """The route waypoints (gates) in BEV grid (row, col) units for the
@@ -784,26 +791,32 @@ class VehicleRig:
                 state = self.vehicle.state
                 pos = np.asarray(state["pos"], float)
                 fwd, left = car_grid_axes(state, angle=self._bev_rotation_angle())
-                rc = self._route_centerline_grid(pos, fwd, left)
+                rc = self._route_centerline_grid(pos, fwd, left,
+                                                s=getattr(self, "_route_s", None))
                 if rc is not None:
                     return rc
         except Exception:
             pass
         return [], float("nan")
 
-    def road_centerline_dist(self):
+    def road_centerline_dist(self, s=None):
         """The distance (metres) from the car to the route centerline when a
         route is set (core.roads.Route). NaN when there is no route (or the
         vehicle state is unavailable) - there is no fallback to a
         road-surface centerline. Used by the centerline corridor the agent is
         held to and the debug window; it is not the on-road test (see
-        on_road, which reads the road's edges)."""
+        on_road, which reads the road's edges). ``s`` is the car's progress along
+        the route, which keeps the distance measured against the stretch the car
+        is driving rather than against a part of the route that only happens to
+        pass near it."""
         try:
             if self.vehicle is not None and self._route is not None:
+                if s is None:
+                    s = getattr(self, "_route_s", None)
                 state = self.vehicle.state
                 pos = np.asarray(state["pos"], float)
                 fwd, left = car_grid_axes(state, angle=self._bev_rotation_angle())
-                rc = self._route_centerline_grid(pos, fwd, left)
+                rc = self._route_centerline_grid(pos, fwd, left, s=s)
                 if rc is not None:
                     return float(rc[1])
         except Exception:
@@ -888,9 +901,15 @@ class VehicleRig:
             if self.vehicle is not None and self._route is not None:
                 state = self.vehicle.state
                 pos = np.asarray(state["pos"], float)
-                return float(self._route.progress_on_route(
+                value = float(self._route.progress_on_route(
                     pos, max_dist, near_s=near_s,
                     travel=np.asarray(state.get("vel", [0, 0, 0]), float)))
+                if np.isfinite(value):
+                    # remembered so a caller that asks for the centerline distance
+                    # in the same step measures it against the stretch of route the
+                    # car is on (see road_centerline_dist)
+                    self._route_s = value
+                return value
         except Exception:
             pass
         return float("nan")
@@ -1110,7 +1129,8 @@ class VehicleRig:
             state = self.vehicle.state
             pos = np.asarray(state["pos"], float)
             fwd, left = car_grid_axes(state, angle=self._bev_rotation_angle())
-            return route.road_surface().grid_mask(pos, fwd, left)
+            return route.road_surface().grid_mask(pos, fwd, left,
+                                                 s=getattr(self, "_route_s", None))
         except Exception:
             return None
 

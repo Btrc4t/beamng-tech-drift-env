@@ -23,7 +23,7 @@ FPS_FACTOR = 1
 TCOM_PORT = 25252  # tcom port: connect to a game here, or launch one on it
 # the map the environments drive on, a BeamNG.tech level name; the envs take it
 # as an argument, this is only the default
-DEFAULT_LEVEL = "west_coast_usa"
+DEFAULT_LEVEL = "italy"
 # route progress reward: a signed reward on the change in arc length along the
 # route (the arc length of the route point nearest the car), positive when the
 # car advances forward along the route and negative when it falls back (the
@@ -48,8 +48,8 @@ DRIFT_REWARD_MAX = 0.8  # reward ceiling from drifting in a single step
 # lookahead window reached at sqrt(corner speed^2 + 2 * BRAKE_ACCEL * distance to
 # it), clamped to this band so a hairpin never asks
 # for a standstill and a long straight never asks for more than the car can hold
-IDEAL_SPEED_MAX_KPH = 90.0  # kph, the ideal speed of a straight
-IDEAL_SPEED_MIN_KPH = 30.0  # kph, the ideal speed of the tightest corner
+IDEAL_SPEED_MAX_KPH = 100.0  # kph, the ideal speed of a straight
+IDEAL_SPEED_MIN_KPH = 15.0  # kph, the ideal speed of the tightest corner
 # the lateral acceleration (m/s^2) a corner of a given radius is taken at:
 # 8 m/s^2 puts a 20 m corner at ~45 kph and a 40 m one at ~64 kph, and a long
 # straight (radius in the hundreds of metres) at the ceiling
@@ -182,30 +182,72 @@ ROUTE_PLAN_ATTEMPTS = 10
 # ROUTE_WALK_LENGTH metres of road. It never walks the same road twice, and when
 # a junction has no road left to walk it steps back to the last one that does and
 # continues from there. A start that still dead-ends before the target length is
-# walked again with a fresh random order, and the longest of those walks is the
+# tried again with a fresh random order, and the longest of those walks is the
 # route.
 ROUTE_WALK_LENGTH = ROUTE_MIN_LENGTH  # 1800 m
 # how far (deg) from the direction the walk came in on still counts as going
 # straight: an option within this angle of the incoming heading is not a turn, so
 # the walk only takes it when the junction has no turn left
 ROUTE_WALK_STRAIGHT_DEG = 30.0
-# a turn sharper than this is a U-turn back onto the road just walked, which is
-# neither a left nor a right turn
-ROUTE_WALK_MAX_TURN_DEG = 150.0
+# a turn sharper than this is a U-turn back along the road just walked, which is
+# neither a left nor a right turn: a hairpin this tight is not a road the car can
+# follow, it is the graph doubling back on itself
+ROUTE_WALK_MAX_TURN_DEG = 120.0
 # how many walks a walk start is tried with before the longest one is kept
 ROUTE_WALK_ATTEMPTS = 6
+# a walk that reaches less than this is not a route at all: the spawn sits on a
+# stretch of road the graph only joins to the rest of the network by links the car
+# cannot drive on, so the walk comes back after a couple of sections and the
+# episode gets a stub to drive. Such a spawn is passed over for another pin (see
+# Navigraph.walkable_pin_indices) instead of handed to the car
+ROUTE_WALK_MIN_ACCEPT_M = 600.0
 # the most sections a walked route may be cut into, however short they are: each
 # one is handed to the game's navigation as the car reaches it, so this also caps
 # how many route updates an episode makes
 ROUTE_WALK_MAX_SECTIONS = 120
+# the navigraph also links roads that run side by side - the two carriageways of
+# a divided road, a street and the one next to it - even where a wall or a median
+# keeps them apart. A walk that takes such a link leaves the road it was on for one
+# it cannot reach, and the episode is unsolvable from there. A link is one when it
+# joins two roads pointing the same way (within ROUTE_WALK_PARALLEL_DEG), runs
+# neither of them (its angle to each is at least ROUTE_WALK_ACROSS_DEG, so it goes
+# across the gap rather than along a road), and the roads are further apart than
+# ROUTE_WALK_PARALLEL_GAP_M. A node whose arms are further apart than
+# ROUTE_WALK_JUNCTION_DEG is a junction rather than a point along one road, so a
+# link ending there is a real turn onto the crossing road
+ROUTE_WALK_PARALLEL_DEG = 20.0
+ROUTE_WALK_ACROSS_DEG = 15.0
+ROUTE_WALK_PARALLEL_GAP_M = 5.0
+ROUTE_WALK_JUNCTION_DEG = 30.0
+# the graph also carries links that run clean over a road without joining it: no
+# node of the network sits where they cross. Those are not roads either, so a
+# crossing is a link only when the two segments meet within ROUTE_WALK_CROSSING_Z_M
+# of each other (an overpass is a real road) and no graph node is within
+# ROUTE_WALK_CROSSING_NODE_M of the crossing
+ROUTE_WALK_CROSSING_Z_M = 1.5
+ROUTE_WALK_CROSSING_NODE_M = 3.0
+# a turn is only drivable if the road on either side of the junction is long
+# enough to carry it: an arc turning ang degrees at radius r runs r * ang metres
+# of road, so a section shorter than that at this tightest radius is a corner cut
+# into too little space for the car to get through
+ROUTE_WALK_MIN_TURN_RADIUS_M = 6.0
+
+# how much of the route stays in play around the car: the road it has driven past,
+# and the road further ahead than this, are forgotten, so a route that comes back
+# near ground it has already driven - or near ground it will drive much later - is
+# measured against the stretch the car is on rather than that one
+ROUTE_MEMORY_BEHIND_M = 40.0
+ROUTE_MEMORY_AHEAD_M = 40.0
 
 # how much of the route the in-game display shows at a time: every update pins
 # the displayed path to the section ends within this many metres ahead of the
 # car, so the road coming up is visible instead of only the section it is on
 ROUTE_DISPLAY_LOOKAHEAD_M = 400.0
 # the most section ends one display may be pinned to, so the game's route planner
-# is never handed a very long chain of fixed nodes (long stretches are thinned
-# out rather than dropped)
+# is never handed a very long chain of fixed nodes. A stretch longer than this is
+# cut short rather than thinned: dropping a junction would leave the game to
+# pathfind its own road between the two that remain, drawing a route the walk did
+# not take
 ROUTE_DISPLAY_MAX_WAYPOINTS = 24
 # how far ahead of the vehicle the game draws the navigation arrow decals; its
 # own default is 120 m, about two seconds of driving at 60 kph

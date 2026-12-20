@@ -42,6 +42,7 @@ from beamng_tech_env.core.constants import (
     ROUTE_SKIP_TURN_ANGLE,
     ROUTE_SKIP_WAYPOINTS,
     ROUTE_WALK_LENGTH,
+    ROUTE_WALK_MIN_ACCEPT_M,
     SPAWN_ROUTE_OFFSET_M,
     STEERING_AXES,
     STEP_TIMEOUT,
@@ -98,21 +99,27 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         spawn, turning left or right at every junction and carrying straight on
         where no turn is open, until ROUTE_WALK_LENGTH metres of road are covered
         (see _plan_walk_route and core.roads.Navigraph.walk_route). The game is
-        then shown one section at a time, as the car finishes each one, since the
-        game's own pathfinding would otherwise route along a different road than
-        the walked one.
+        then shown the stretch of road ahead of the car, pinned to the section
+        ends the walk ran through, since the game's own pathfinding would
+        otherwise route along a different road than the walked one.
+    off_road_mult:
+        What a step taken off the road the route runs on keeps of its reward: 0
+        (OFFROAD_REWARD_MULT, the default) pays nothing at all, 1 pays it as if
+        the car were on the road.
     """
 
     def __init__(self, render_mode=None, human_mode=False, ai_mode=False,
                  ai_speed=None, ai_aggression=0.3, host="localhost",
                  tcom_port=TCOM_PORT, launch=True, level=DEFAULT_LEVEL,
                  distance_cap_kmh=None, route_random=True, route_walk=False,
-                 idle_spawn_chance=None, off_road_termination=True):
+                 idle_spawn_chance=None, off_road_termination=True,
+                 off_road_mult=None):
         super().__init__(render_mode=render_mode, human_mode=human_mode,
                         ai_mode=ai_mode, host=host, tcom_port=tcom_port,
                         launch=launch, distance_cap_kmh=distance_cap_kmh,
                         idle_spawn_chance=idle_spawn_chance,
-                        off_road_termination=off_road_termination)
+                        off_road_termination=off_road_termination,
+                        off_road_mult=off_road_mult)
         self.level = level
         # how each episode's route goal is chosen (see _goal_pins)
         self.route_random = bool(route_random)
@@ -356,11 +363,21 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         lands on, as (position, add_vehicle quaternion, descriptor). When the
         navigraph is unavailable or has no pins, the level's scenario waypoints
         are the fallback - the only spawn positions the scenario itself offers.
+
+        A walked route draws its own road, so the car is dropped only on a pin the
+        walk has enough road to work with (see Navigraph.walkable_pin_indices): a
+        pin on a street the graph joins to the network only by a link between two
+        carriageways has nowhere to walk, and the episode would get a route a few
+        tens of metres long.
         """
         if nav is not None:
             pins = nav.route_pins()
             if pins.shape[0]:
-                i = int(self.np_random.integers(pins.shape[0]))
+                usable = nav.walkable_pin_indices() if self.route_walk else None
+                if usable is not None and usable.size:
+                    i = int(usable[int(self.np_random.integers(usable.shape[0]))])
+                else:
+                    i = int(self.np_random.integers(pins.shape[0]))
                 pos = tuple(float(c) for c in pins[i])
                 quat = _quat_from_dir_up(tuple(nav._pin_dir[i]), (0.0, 0.0, 1.0))
                 self.key = f"pin {pos[0]:.0f},{pos[1]:.0f}"
@@ -430,6 +447,15 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         of along the sections the walk took."""
         path, arc = nav.walk_route(spawn_pos, ROUTE_WALK_LENGTH,
                                    rng=self.np_random)
+        if arc[-1] < ROUTE_WALK_MIN_ACCEPT_M:
+            # the spawn sits on a stretch of road the walk cannot get off, so the
+            # best walk from it is a stub: fail the planning, which makes the reset
+            # pick a different spawn pin (see reset's _RoutePlanningFailed handler)
+            _dbg(f"reset: the walk from {spawn_pos[0]:.0f},{spawn_pos[1]:.0f} "
+                f"reached only {arc[-1]:.0f} m of road, too short to be a route")
+            raise _RoutePlanningFailed(
+                f"the walk from {spawn_pos[0]:.0f},{spawn_pos[1]:.0f} reached only "
+                f"{arc[-1]:.0f} m of road")
         route = Route.from_points(nav, path[0], path, path[-1])
         self.rig.set_route(route)
         self._route_goal = path[-1]
@@ -449,21 +475,18 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         the road coming up is visible rather than only the section the car is on.
         Its ends are handed to the game as fixed nodes: asked for a route to a far
         goal, the game's navigation plans its own way there instead of drawing the
-        road the walk took. Long stretches are thinned to at most
-        ROUTE_DISPLAY_MAX_WAYPOINTS junctions, always keeping the far end."""
+        road the walk took. A stretch with more than ROUTE_DISPLAY_MAX_WAYPOINTS
+        junctions is cut short at the cap rather than thinned - dropping a junction
+        out of the middle of the chain leaves the game to pathfind its own road
+        between the two that remain, and that road is not the one walked."""
         end = self._section_shown
         limit = progress + ROUTE_DISPLAY_LOOKAHEAD_M
         while (end + 1 < len(self._route_sections)
                and self._route_sections[end + 1][0] <= limit):
             end += 1
+        end = min(end, self._section_shown + ROUTE_DISPLAY_MAX_WAYPOINTS - 1)
         points = [point for _arc, point
                   in self._route_sections[self._section_shown:end + 1]]
-        while len(points) > ROUTE_DISPLAY_MAX_WAYPOINTS:
-            step = math.ceil(len(points) / ROUTE_DISPLAY_MAX_WAYPOINTS)
-            thinned = points[::step]
-            if thinned[-1] != points[-1]:
-                thinned.append(points[-1])
-            points = thinned
         return end, points
 
     def _show_route_in_game(self, progress=0.0):

@@ -23,6 +23,8 @@ from beamng_tech_env.core.constants import (
     LOOKAHEAD_MAX_M,
     LOOKAHEAD_MIN_M,
     ROUTE_DIVERGENCE_MAX,
+    ROUTE_MEMORY_AHEAD_M,
+    ROUTE_MEMORY_BEHIND_M,
     ROUTE_PROGRESS_MAX_DIST,
     ROUTE_WALK_MAX_TURN_DEG,
     ROUTE_WALK_STRAIGHT_DEG,
@@ -544,11 +546,182 @@ def test_walk_route_follows_one_way_roads():
     assert all(tuple(p) != (0.0, 0.0, 0.0) for p in path)
 
 
+def _two_parallel_roads(gap=12.0):
+    """Two roads running side by side ``gap`` metres apart, each built from five
+    sections end to end, with nothing between them."""
+    segs = []
+    for row, y in (("a", 0.0), ("b", gap)):
+        for i in range(5):
+            segs.append(((i * 25.0, y, 0.0), ((i + 1) * 25.0, y, 0.0), 4.0,
+                         f"{row}{i}", f"{row}{i + 1}"))
+    return segs
+
+
+def test_walk_route_skips_a_diagonal_between_parallel_roads():
+    # the graph links the two carriageways of a divided road straight across the
+    # median between them: the diagonal is the only connection, so a walk that
+    # takes it ends up on a road the car has no way to reach
+    nav = Navigraph(_navigraph_data(
+        _two_parallel_roads() + [((50, 0, 0), (75, 12, 0), 4.0, "a2", "b3")]))
+    path, _arc = nav.walk_route((0, 0, 0), 1800.0, rng=np.random.default_rng(4))
+    assert all(abs(p[1]) < 1e-9 for p in path)
+    # the edge is a diagonal from either end, so a walk reaching it from the far
+    # side skips it too
+    coords, indptr, indices = (nav._route_coords, nav._route_csr_indptr,
+                               nav._route_csr_indices)
+    assert nav._is_unreachable_link(coords, indptr, indices, 2, 9, (2, 9))
+    assert nav._is_unreachable_link(coords, indptr, indices, 9, 2, (2, 9))
+
+
+def test_walk_route_skips_a_link_square_across_parallel_roads():
+    # the shortest rung of all: a link joining two roads running side by side square
+    # on. Nothing drives along it, so taking it drops the walk from one carriageway
+    # onto the other
+    nav = Navigraph(_navigraph_data(
+        _two_parallel_roads() + [((50, 0, 0), (50, 12, 0), 4.0, "a2", "b2")]))
+    path, _arc = nav.walk_route((0, 0, 0), 1800.0, rng=np.random.default_rng(4))
+    assert all(abs(p[1]) < 1e-9 for p in path)
+
+
+def test_walk_route_keeps_a_road_crossing_another():
+    # a road that runs on past the two parallel roads it meets is a crossing road,
+    # not the gap between them: it has an arm in line with the link at both ends, so
+    # the walk is free to use it
+    nav = Navigraph(_navigraph_data(
+        _two_parallel_roads() + [
+            ((50, -20, 0), (50, 0, 0), 4.0, "c0", "a2"),
+            ((50, 0, 0), (50, 12, 0), 4.0, "a2", "b2"),
+            ((50, 12, 0), (50, 32, 0), 4.0, "b2", "c1")]))
+    path, _arc = nav.walk_route((0, 0, 0), 1800.0, rng=np.random.default_rng(4))
+    assert any(p[1] > 0.0 for p in path)
+
+
+def test_walk_route_skips_a_link_crossing_a_road():
+    # a link laid over a road it never meets: the graph has no node where they cross,
+    # so there is no junction to turn through and nothing to drive on
+    nav = Navigraph(_navigraph_data(
+        _two_parallel_roads() + [((25, 0, 0), (75, 30, 0), 4.0, "a1", "far")]))
+    path, _arc = nav.walk_route((0, 0, 0), 1800.0, rng=np.random.default_rng(4))
+    assert all(abs(p[1]) < 1e-9 for p in path)
+
+
+def test_walk_route_keeps_a_diagonal_spur():
+    # a road branching off at an angle is a turn, not a link between roads
+    # running side by side: the branch ends where it meets the road, so there is
+    # no second road there for the walk to be dropped onto
+    nav = Navigraph(_navigraph_data(
+        _two_parallel_roads() + [((50, 0, 0), (65, 12, 0), 4.0, "a2", "spur")]))
+    path, _arc = nav.walk_route((65, 12, 0), 500.0, rng=np.random.default_rng(4))
+    assert tuple(path[0]) == (65.0, 12.0, 0.0)
+    assert any(abs(p[1]) < 1e-9 for p in path)
+
+
+def test_walk_route_skips_a_u_turn():
+    # the spur points back along the road the walk came in on: taking it would be a
+    # U-turn rather than a left or a right turn, so the walk never steps onto it
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 4.0, "A", "B"),
+        ((100, 0, 0), (100, 100, 0), 4.0, "B", "C"),
+        ((100, 0, 0), (-10, 1, 0), 4.0, "B", "back")]))
+    path, _arc = nav.walk_route((0, 0, 0), 1800.0, rng=np.random.default_rng(5))
+    assert tuple(path[0]) == (0.0, 0.0, 0.0)
+    assert (-10.0, 1.0, 0.0) not in [tuple(p) for p in path]
+
+
+def test_walk_route_walks_a_curving_road_whole():
+    # a road that bends at every section is still one road: the walk carries on
+    # along it rather than reading each bend as a link to somewhere else
+    segs = []
+    x, y, heading = 0.0, 0.0, 0.0
+    for i in range(12):
+        nx = x + 20.0 * math.cos(heading)
+        ny = y + 20.0 * math.sin(heading)
+        segs.append(((x, y, 0.0), (nx, ny, 0.0), 4.0, f"c{i}", f"c{i + 1}"))
+        x, y, heading = nx, ny, heading + math.radians(20.0)
+    nav = Navigraph(_navigraph_data(segs))
+    _path, arc = nav.walk_route((0, 0, 0), 1800.0, rng=np.random.default_rng(6))
+    assert arc[-1] == pytest.approx(240.0)
+
+
+def test_walk_route_skips_a_turn_with_no_room_for_it():
+    # a 90 degree turn onto a three metre stub is a corner cut into too little
+    # road to drive, so the walk never takes it and stops at the junction
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 4.0, "A", "B"),
+        ((100, 0, 0), (100, 3, 0), 4.0, "B", "stub")]))
+    path, arc = nav.walk_route((0, 0, 0), 1800.0, rng=np.random.default_rng(7))
+    assert (100.0, 3.0, 0.0) not in [tuple(p) for p in path]
+    assert arc[-1] == pytest.approx(100.0)
+
+
+def test_walk_route_takes_a_turn_with_room_for_it():
+    # the same stub, long enough for the turn to fit in, is a road the walk takes
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 4.0, "A", "B"),
+        ((100, 0, 0), (100, 20, 0), 4.0, "B", "stub")]))
+    path, arc = nav.walk_route((0, 0, 0), 1800.0, rng=np.random.default_rng(7))
+    assert (100.0, 20.0, 0.0) in [tuple(p) for p in path]
+    assert arc[-1] == pytest.approx(120.0)
+
+
+def test_walk_route_never_crosses_its_own_path():
+    # the spur off the corner runs over the road the walk already drove. A node of
+    # the network sits next to the crossing, so the graph reads it as a joined road
+    # rather than a link laid over one, but the walk still will not fold its route
+    # back over ground it has driven
+    nav = Navigraph(_navigraph_data([
+        ((-100, 0, 0), (100, 0, 0), 4.0, "A", "B"),
+        ((100, 0, 0), (100, 100, 0), 4.0, "B", "C"),
+        ((100, 100, 0), (0, 100, 0), 4.0, "C", "D"),
+        ((0, 100, 0), (50, -80, 0), 4.0, "D", "E"),
+        ((28, 2, 0), (28, 60, 0), 4.0, "F", "G")]))
+    path, arc = nav.walk_route((-100, 0, 0), 1800.0, rng=np.random.default_rng(8))
+    assert (50.0, -80.0, 0.0) not in [tuple(p) for p in path]
+    assert arc[-1] == pytest.approx(400.0)
+
+
 def test_walk_route_on_an_empty_network():
     nav = Navigraph(_navigraph_data([]))
     path, arc = nav.walk_route((0, 0, 0), 1800.0, rng=np.random.default_rng(0))
     assert path == [(0.0, 0.0, 0.0)]
     assert arc == [0.0]
+
+
+def _street_alongside_a_road():
+    """A road with a street running side by side with it, joined to it only by a
+    link laid square across the gap between the two."""
+    segs = [((i * 25.0, 0.0, 0.0), ((i + 1) * 25.0, 0.0, 0.0), 4.0,
+             f"m{i}", f"m{i + 1}") for i in range(30)]
+    segs += [((40.0 + i * 20.0, 20.0, 0.0), (60.0 + i * 20.0, 20.0, 0.0), 4.0,
+              f"s{i}", f"s{i + 1}") for i in range(3)]
+    segs.append(((60.0, 0.0, 0.0), (60.0, 20.0, 0.0), 4.0, "m2", "s1"))
+    return segs
+
+
+def test_walk_route_gives_up_on_a_road_it_cannot_reach():
+    # the street runs parallel to the road and is joined to it only by the link
+    # across the gap, which is not a road: a walk starting on it can cover nothing
+    # but the street itself, so it comes back short instead of crossing onto the
+    # road alongside
+    nav = Navigraph(_navigraph_data(_street_alongside_a_road()))
+    path, arc = nav.walk_route((60.0, 20.0, 0.0), 1800.0,
+                               rng=np.random.default_rng(3))
+    assert arc[-1] == pytest.approx(40.0)
+    assert all(p[1] > 10.0 for p in path)
+    # the road the street cannot reach is still walkable from its own spawn
+    assert nav.walk_route((0.0, 0.0, 0.0), 1800.0,
+                          rng=np.random.default_rng(3))[1][-1] > 0.0
+
+
+def test_walkable_pins_drop_a_spawn_with_no_road_to_walk():
+    nav = Navigraph(_navigraph_data(_street_alongside_a_road()))
+    pins = nav.route_pins()
+    usable = set(nav.walkable_pin_indices(min_metres=200.0).tolist())
+    on_street = {i for i, p in enumerate(pins) if p[1] > 10.0}
+    on_road = {i for i, p in enumerate(pins) if p[1] < 10.0}
+    assert on_street and on_road
+    assert not on_street & usable
+    assert on_road <= usable
 
 
 def test_navigraph_world_span_and_normalize():
@@ -962,6 +1135,39 @@ def test_road_surface_corridor_endpoints_survive_a_narrow_street():
     assert grid[row, inside.max()] == BEV_CORRIDOR_MAX
 
 
+def test_road_surface_raster_stops_at_the_route_memory():
+    """RoadSurface.corridor_grid and grid_mask: with the car's progress given,
+    only the stretch of route ROUTE_MEMORY_BEHIND_M behind it and
+    ROUTE_MEMORY_AHEAD_M ahead is rasterized, so a leg the route reaches much
+    later, or drove long ago, is not painted as the road the car is on."""
+    pts = ([(x, 0.0, 0.0) for x in range(0, 101)]
+           + [(100.0, 10.0, 0.0)]
+           + [(x, 10.0, 0.0) for x in range(100, -1, -1)])
+    surface = RoadSurface(np.array(pts), np.full(len(pts), 1.0))
+    col = BEV_N // 2 - 1          # the column the centerline runs through
+    left = col - 8               # 10 m to the car's left, where the return leg is
+    cell = 2.0 * LIDAR_MAX_DIST / BEV_N
+    # with no progress the whole route is drawn: the road runs the length of the
+    # panel, and the return leg 10 m to the left of it shows up too
+    whole = surface.grid_mask((50.0, 0.0, 0.0))
+    assert whole[0, col] and whole[-1, col] and whole[:, left].any()
+    # 50 m into the route, the road stops at the memory limits and the return
+    # leg, 110 m of arc further on, is not drawn at all
+    window = surface.grid_mask((50.0, 0.0, 0.0), s=50.0)
+    assert window[:, col].any()
+    forward = LIDAR_MAX_DIST - (np.flatnonzero(window[:, col]) + 0.5) * cell
+    assert forward.max() <= ROUTE_MEMORY_AHEAD_M + cell
+    assert forward.min() >= -ROUTE_MEMORY_BEHIND_M - cell
+    assert not window[:, left].any()
+    assert window.sum() < whole.sum()
+    # the corridor gradient is cut by the same window as the mask
+    assert np.array_equal(surface.corridor_grid((50.0, 0.0, 0.0), s=50.0) > 0,
+                         window)
+    # the road is still the road wherever the car stands on it: the memory is
+    # what is painted, not what the car is allowed to be on
+    assert surface.offset_at((50.0, 0.0, 0.0)) == 0.0
+
+
 def test_road_surface_widths_fall_back_when_unknown():
     """A route with no navigraph and no recorded widths still gets a surface -
     a street-wide default - instead of nothing to be on."""
@@ -1048,6 +1254,39 @@ def test_rig_route_surface_cells_cover_the_route():
     assert mask.sum() > 0
     rig._route = None
     assert rig.route_surface_cells() is None
+
+
+def test_rig_corridor_is_cut_by_the_route_memory():
+    """VehicleRig.route_surface_cells and VehicleRig._route_corridor: what is
+    painted on the BEV is the stretch of route the car's progress keeps in play,
+    so a leg the route reaches much later is not drawn as road beside the car."""
+    from types import SimpleNamespace
+
+    from beamng_tech_env.core.rig import VehicleRig
+
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 3.0, "A", "B"),
+        ((100, 0, 0), (100, 10, 0), 3.0, "B", "C"),
+        ((100, 10, 0), (0, 10, 0), 3.0, "C", "D")]))
+    route = Route.from_points(nav, (0.0, 0.0, 0.0),
+                              [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0),
+                               (100.0, 10.0, 0.0), (0.0, 10.0, 0.0)],
+                              (0.0, 10.0, 0.0))
+    rig = VehicleRig()
+    rig._navigraph = nav
+    rig._route = route
+    state = {"pos": [50.0, 0.0, 0.5], "dir": [1.0, 0.0, 0.0],
+            "up": [0.0, 0.0, 1.0], "time": 1.0, "speed": 20.0}
+    rig.vehicle = SimpleNamespace(state=state)
+    rig._route_s = None            # no progress: the whole route is drawn
+    whole = rig.route_surface_cells()
+    rig._route_s = 50.0            # 50 m in, the return leg is 110 m further on
+    painted = rig.route_surface_cells()
+    assert painted.sum() < whole.sum()
+    assert not painted[:, BEV_N // 2 - 8].any()
+    corridor = rig._route_corridor(state)
+    assert corridor.max() > 0
+    assert (corridor > 0).sum() < (whole > 0).sum()
 
 
 def test_navigraph_is_on_road_lanes_connected():
@@ -1394,6 +1633,35 @@ def test_route_centerline_distance_is_a_ground_plane_distance():
     assert route.centerline_distance((50.0, 3.0, 100.0)) == pytest.approx(3.0)
     # past either end of the line the distance is to its end, not negative
     assert route.centerline_distance((-10.0, 0.0, 0.0)) == pytest.approx(10.0)
+
+
+def test_route_centerline_distance_forgets_the_rest_of_the_route():
+    """A route that comes back near ground it drove long ago is measured against
+    the stretch the car is on: given the car's progress, only the part of the
+    route behind it within ROUTE_MEMORY_BEHIND_M and ahead of it within
+    ROUTE_MEMORY_AHEAD_M counts, so a leg the car has not reached yet, or
+    drove a long way back, is not mistaken for the line being driven."""
+    nav = _navigraph_data([
+        ((0, 0, 0), (100, 0, 0), 3.5, "A", "B"),
+        ((100, 0, 0), (100, 20, 0), 3.5, "B", "C"),
+        ((100, 20, 0), (0, 20, 0), 3.5, "C", "D"),
+        ((0, 20, 0), (0, 0, 0), 3.5, "D", "E")])
+    route = Route.from_points(nav, (0, 0, 0),
+                              [(0, 0, 0), (100, 0, 0), (100, 20, 0),
+                               (0, 20, 0), (0, 0, 0)], (0, 0, 0))
+    # the car at (40, 8, 0) is 8 m from the leg it drove 200 m of arc back, and
+    # 12 m from the leg its progress puts it on
+    assert route.centerline_distance((40.0, 8.0, 0.0)) == pytest.approx(8.0)
+    assert route.centerline_distance((40.0, 8.0, 0.0), s=200.0) \
+        == pytest.approx(12.0)
+    # the return leg runs straight through (40, 20, 0), but 180 m of arc ahead is
+    # further than the car's memory reaches
+    assert route.centerline_distance((40.0, 20.0, 0.0)) == pytest.approx(0.0)
+    assert route.centerline_distance((40.0, 20.0, 0.0), s=20.0) \
+        == pytest.approx(20.0)
+    # progress at the end of the route reaches only the 40 m of arc behind it
+    assert route.centerline_distance((40.0, 8.0, 0.0), s=240.0) \
+        == pytest.approx(math.sqrt(544.0))
 
 
 def test_navigraph_road_distances():

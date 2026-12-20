@@ -632,10 +632,10 @@ def test_a_walked_route_is_shown_a_stretch_at_a_time(monkeypatch):
         env.close()
 
 
-def test_a_long_display_stretch_is_thinned_to_workable_junctions():
+def test_a_long_display_stretch_is_cut_to_workable_junctions():
     """Roads cut into very short sections would hand the game's route planner a
-    very long chain of pinned junctions; the stretch is thinned instead, keeping
-    its ends."""
+    very long chain of pinned junctions; the stretch is cut short instead of
+    thinned, so every junction on the part shown is still pinned."""
     from beamng_tech_env.core.constants import (
         ROUTE_DISPLAY_LOOKAHEAD_M,
         ROUTE_DISPLAY_MAX_WAYPOINTS,
@@ -648,10 +648,18 @@ def test_a_long_display_stretch_is_thinned_to_workable_junctions():
                                for i in range(1, 101)]
         env._section_shown = 0
         end, points = env._display_window(0.0)
-        assert end == int(ROUTE_DISPLAY_LOOKAHEAD_M / 10.0) - 1
-        assert len(points) <= ROUTE_DISPLAY_MAX_WAYPOINTS
+        assert end == ROUTE_DISPLAY_MAX_WAYPOINTS - 1
+        assert len(points) == ROUTE_DISPLAY_MAX_WAYPOINTS
         assert points[0] == env._route_sections[0][1]
         assert points[-1] == env._route_sections[end][1]
+        # nothing in the chain is skipped: the shown junctions are consecutive
+        assert points == [p for _arc, p in env._route_sections[:end + 1]]
+        # a stretch short enough to fit the cap reaches the whole lookahead
+        env._route_sections = [(100.0 * i, (100.0 * i, 0.0, 0.0))
+                               for i in range(1, 101)]
+        end, points = env._display_window(0.0)
+        assert end == int(ROUTE_DISPLAY_LOOKAHEAD_M / 100.0) - 1
+        assert len(points) == end + 1
     finally:
         env.close()
 
@@ -1436,6 +1444,43 @@ def test_a_step_under_way_gets_the_fixed_driving_bonus():
     total, comps = compute_reward(0.0, 0.0, 0.0, airspeed=0.5, throttle=0.0, gear=1)
     assert comps["drive_reward"] == 0.0
     assert total == 0.0
+
+
+def test_an_off_road_step_can_keep_part_of_its_reward():
+    """The off-road rule zeroes a step by default, and --off-road-mult softens it:
+    an off-road step keeps that fraction of what the same driving would have paid
+    on the road, and a value outside 0..1 is clamped to a multiplier."""
+    from beamng_tech_env.core.reward import compute_reward
+    from beamng_tech_env.envs.base import BeamNGBaseEnv
+
+    on = compute_reward(5.0, 200.0, 0.0, wp_delta=0.5, airspeed=60.0,
+                        ideal_speed=60.0, throttle=1.0, gear=4)
+    half = compute_reward(5.0, 200.0, 0.0, wp_delta=0.5, airspeed=60.0,
+                          ideal_speed=60.0, throttle=1.0, gear=4,
+                          offroad=True, offroad_mult=0.5)
+    assert half[1]["reward_mult"] == 0.5
+    assert half[0] == pytest.approx(on[0] * 0.5)
+    # the default, and an unset flag, still pay nothing at all
+    assert compute_reward(5.0, 200.0, 0.0, offroad=True)[0] == 0.0
+
+    def env_step(off_road_mult, on_road):
+        env = BeamNGBaseEnv(off_road_mult=off_road_mult)
+        try:
+            env.current.update(distance=5.0, score=0.0, damage=0.0,
+                               route_progress=10.5, on_road=on_road,
+                               reversing=False)
+            env.previous.update(route_progress=10.0, score=0.0, damage=0.0)
+            return env.off_road_mult, env._compute_reward()[0]
+        finally:
+            env.close()
+
+    mult, off_total = env_step(0.5, False)
+    _mult, on_total = env_step(None, True)
+    assert mult == 0.5
+    assert off_total == pytest.approx(on_total * 0.5)
+    assert env_step(2.0, False)[0] == 1.0
+    assert env_step(-1.0, False)[0] == 0.0
+    assert env_step(None, False)[0] == OFFROAD_REWARD_MULT
 
 
 def test_driving_bonus_reads_the_pedals_the_car_has():

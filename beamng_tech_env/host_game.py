@@ -85,6 +85,11 @@ def main():
                              "road network "
                              "(default 0.05; 0 always resumes where it stopped) "
                              "- the reward is computed here, on the host")
+    parser.add_argument("--off-road-mult", type=float, default=None,
+                        help="what a step taken off the road the route runs on "
+                             "keeps of its reward (default 0, nothing at all; 1 "
+                             "pays an off-road step like an on-road one) - the "
+                             "reward is computed here, on the host")
     parser.add_argument("--no-off-road-termination", action="store_true",
                         help="do not end an agent's episode once it has been off "
                              "the road it is meant to drive for "
@@ -97,9 +102,11 @@ def main():
                         help="build each episode's route by walking connected road "
                              "sections from the spawn, turning left or right at "
                              "every junction and going straight on where there is "
-                             "no turn, until ROUTE_WALK_LENGTH (1800 m) of road is "
-                             "covered; the game is shown one section at a time, as "
-                             "the car finishes each one - the route is planned here, "
+                             "no turn, skipping the links the graph draws between "
+                             "roads running side by side, until ROUTE_WALK_LENGTH "
+                             "(1800 m) of road is covered; the game is shown the "
+                             "stretch of road ahead of the car, pinned to the "
+                             "sections the walk took - the route is planned here, "
                              "on the host")
     args = parser.parse_args()
     ip = args.ip
@@ -123,6 +130,7 @@ def main():
                               distance_cap_kmh=args.distance_cap_kmh,
                               idle_spawn_chance=args.idle_spawn_chance,
                               off_road_termination=not args.no_off_road_termination,
+                              off_road_mult=args.off_road_mult,
                               route_walk=args.route_walk)
     log(f"serving the env on {ip}:{zmq_port}"
         + (" (debug window on)" if args.debug_window else "")

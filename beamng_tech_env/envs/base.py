@@ -35,6 +35,7 @@ from beamng_tech_env.core.constants import (
     FPS_FACTOR,
     IDLE_SPAWN_CHANGE_CHANCE,
     MAX_GAME_FDS,
+    OFFROAD_REWARD_MULT,
     OFFROAD_TERMINATION_STEPS,
     PROGRESS_WINDOW_SECONDS,
     RESET_TIMEOUT,
@@ -111,7 +112,7 @@ class BeamNGBaseEnv(gym.Env):
     def __init__(self, render_mode=None, human_mode=False, ai_mode=False,
                  host="localhost", tcom_port=TCOM_PORT, launch=True,
                  distance_cap_kmh=None, idle_spawn_chance=None,
-                 off_road_termination=True):
+                 off_road_termination=True, off_road_mult=None):
         self.human_mode = human_mode
         # AI (synthetic) mode: the game's built-in AI drives the car instead
         # of a human or an agent (see the drive env's _setup_ai_mode)
@@ -153,6 +154,11 @@ class BeamNGBaseEnv(gym.Env):
         # road band: only the reward's off-road penalty still applies to those
         # steps, and the episode still ends on damage, the route or reward timeouts
         self.off_road_termination = bool(off_road_termination)
+        # what an off-road step pays: OFFROAD_REWARD_MULT (0, nothing at all) by
+        # default, raised here it keeps part of the driving a step did off the
+        # road (see core.reward.compute_reward)
+        self.off_road_mult = (OFFROAD_REWARD_MULT if off_road_mult is None
+                             else min(1.0, max(0.0, float(off_road_mult))))
 
         assert render_mode is None or render_mode in self.metadata["render_modes"]
         self.render_mode = render_mode
@@ -341,10 +347,6 @@ class BeamNGBaseEnv(gym.Env):
         self.current["distance"] = (float(np.linalg.norm(pos - self._prev_pos))
                                     if self._prev_pos is not None else 0.0)
         self._prev_pos = pos
-        # distance to the road centerline (m), for the on-road determination
-        # (fast track) and the debug window; NaN when there is no road nearby
-        # (off-road) or the navigraph is missing
-        self.current["centerline_dist"] = self.rig.road_centerline_dist()
         # arc length (m) along the route, measured at the point where the line
         # through the car perpendicular to the route meets it (the progress
         # potential for the signed distance reward): it increases monotonically
@@ -361,6 +363,13 @@ class BeamNGBaseEnv(gym.Env):
         self.current["route_progress"] = progress
         if not math.isnan(progress):
             self._progress_s = progress
+        # distance to the road centerline (m), for the on-road determination
+        # (fast track) and the debug window; NaN when there is no road nearby
+        # (off-road) or the navigraph is missing. It is measured against the
+        # stretch of route the car is on, so a route that comes back near ground
+        # it has already driven, or near ground it reaches much later, is not
+        # mistaken for the line the car is following
+        self.current["centerline_dist"] = self.rig.road_centerline_dist(progress)
         # attack angle (deg) on the route centerline: while the car reverses its
         # reward is the drop in this angle's magnitude (see reward.compute_reward)
         # - measured against the stretch of route the car is on
@@ -549,6 +558,7 @@ class BeamNGBaseEnv(gym.Env):
             attack_delta=attack_delta,
             off_route=off_route,
             distance_cap=self._distance_cap,
+            offroad_mult=self.off_road_mult,
             centerline_dist=self.current["centerline_dist"],
             airspeed=self.current["speed"],
             ideal_speed=self.current["ideal_speed"],

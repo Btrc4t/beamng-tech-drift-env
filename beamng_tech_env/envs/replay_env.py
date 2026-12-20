@@ -53,9 +53,10 @@ class BeamNGReplayEnv(BeamNGBaseEnv):
     """Gymnasium env that plays a .rpl and regenerates data from its vehicle."""
 
     def __init__(self, render_mode=None, replay_path=None, level=DEFAULT_LEVEL,
-                 distance_cap_kmh=None):
+                 distance_cap_kmh=None, off_road_mult=None):
         super().__init__(render_mode=render_mode, human_mode=False,
-                        distance_cap_kmh=distance_cap_kmh)
+                        distance_cap_kmh=distance_cap_kmh,
+                        off_road_mult=off_road_mult)
         # the car here is driven by the recorded .rpl, not by a policy, so the
         # episode is not held to the centerline corridor (see agent_driven)
         self.is_replay = True

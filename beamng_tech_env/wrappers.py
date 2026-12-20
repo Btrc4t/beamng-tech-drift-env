@@ -426,7 +426,7 @@ def route_channels(route, pos, fwd, s=None, airspeed=None,
     ideal = (float(ideal_speed) if ideal_speed is not None
              else route.ideal_speed(pos, airspeed, s))
     dist = (float(centerline_dist) if centerline_dist is not None
-            else route.centerline_distance(pos))
+            else route.centerline_distance(pos, s))
     if on_road is None:
         try:
             on_road = bool(route.road_surface().contains(pos))

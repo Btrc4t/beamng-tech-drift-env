@@ -87,7 +87,7 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
                    offroad=False, reversing=False, attack_delta=0.0,
                    off_route=False, distance_cap=DISTANCE_REWARD_MAX_DELTA,
                    centerline_dist=None, airspeed=None, ideal_speed=None,
-                   throttle=None, gear=None):
+                   throttle=None, gear=None, offroad_mult=OFFROAD_REWARD_MULT):
     """The reward ``(total, components)`` for one step. All values are floats.
 
     ``distance``: metres travelled this step. ``drift_score``: the drift score
@@ -109,9 +109,12 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
     extra distance reward. It only limits forward progress: falling back is
     still charged in full. None means no ceiling.
     ``offroad``: the car is off the road the route runs on (the env's on_road
-    determination is False): the whole step is multiplied by OFFROAD_REWARD_MULT
-    (0), so an off-road step pays nothing - no route terms, no driving bonus and
-    no damage penalty.
+    determination is False): the whole step is multiplied by ``offroad_mult``
+    (OFFROAD_REWARD_MULT, 0 by default), so an off-road step pays nothing - no
+    route terms, no driving bonus and no damage penalty.
+    ``offroad_mult``: what an off-road step keeps of its reward: 0 (the default)
+    pays nothing at all, 1 pays it as if the car were on the road, and anything
+    between gives the step back part of what its driving earned off the road.
     ``reversing``: the car moves backwards (the drift data's ``reversing``
     flag). A reversing car cannot make route progress, so the drift and
     distance terms are dropped and the reward becomes the alignment gain
@@ -227,8 +230,9 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
     if damaged:
         drift_reward = distance_reward = align_reward = speed_reward = 0.0
 
-    # off-road: the step pays nothing at all, every term included
-    reward_mult = OFFROAD_REWARD_MULT if offroad else 1.0
+    # off-road: the step pays nothing at all, every term included, unless the
+    # run asks for a lighter penalty
+    reward_mult = offroad_mult if offroad else 1.0
 
     comps = {
         "drift_delta": max(0.0, drift_score),
