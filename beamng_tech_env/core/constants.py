@@ -690,6 +690,18 @@ DRIFT_CARS_6SPEED = [
 # benchmark can still override it per-reset via options={"car": ...}
 FIXED_CAR = DRIFT_CARS_6SPEED[4]
 
+# The car's paint, in greys: the game keeps three palettes (body, trim,
+# details), each an (red, green, blue, metallic) quadruple in 0..1. The livery
+# is the model's "Paint Design" part, which the game resolves as
+# "<model>_skin_<livery>"; "" takes the graphics off, and a model with no such
+# slot keeps whatever it came with.
+CAR_PAINTS = (
+    (0.42, 0.42, 0.42, 0.3),  # body
+    (0.18, 0.18, 0.18, 0.2),  # trim
+    (0.68, 0.68, 0.68, 0.2),  # details
+)
+CAR_LIVERY = "bodycolored"
+
 # how often (in steps, one step = 50 ms) AI mode re-checks the gearbox: the
 # built-in AI driver puts the gearbox back to realistic manual a second or two
 # after it takes over, and with a manual gearbox it never shifts, so the car

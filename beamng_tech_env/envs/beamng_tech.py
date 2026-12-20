@@ -21,6 +21,8 @@ from beamngpy.logging import BNGDisconnectedError, BNGError, BNGValueError
 
 from beamng_tech_env.core.constants import (
     AI_ARCADE_CHECK_STEPS,
+    CAR_LIVERY,
+    CAR_PAINTS,
     DEFAULT_LEVEL,
     DEFAULT_STEERING_WHEEL_LOCK,
     ENGINE_STALL_RPM,
@@ -52,7 +54,7 @@ from beamng_tech_env.core.constants import (
     pedals_from_action,
     steering_position_from_action,
 )
-from beamng_tech_env.core.game import _dbg
+from beamng_tech_env.core.game import _dbg, paint_car
 from beamng_tech_env.core.obs import reset_is_eval
 from beamng_tech_env.core.roads import (
     GAME_DIR_MULT,
@@ -166,7 +168,10 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         # the add_vehicle convention (see _scene_to_add_vehicle).
         car = FIXED_CAR
         spawn_pos, spawn_quat, _ = self._spawn_pose(self._navigraph())
-        self.ego = Vehicle("ego", license="DRIFT", color="Red", **car)
+        self.ego = Vehicle(
+            "ego", license="DRIFT", color=CAR_PAINTS[0], color2=CAR_PAINTS[1],
+            color3=CAR_PAINTS[2], **car
+        )
         self.driver.scenario.add_vehicle(
             self.ego, pos=spawn_pos, rot_quat=spawn_quat
         )
@@ -256,11 +261,15 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         spawn_quat = self._orient_to_route(spawn_pos, spawn_quat)
         # remember where this episode spawned from, for the TB callback
         self._reset_spawn = spawn_desc
-        self.ego = Vehicle("ego", license="DRIFT", color="Red", **car)
+        self.ego = Vehicle(
+            "ego", license="DRIFT", color=CAR_PAINTS[0], color2=CAR_PAINTS[1],
+            color3=CAR_PAINTS[2], **car
+        )
         self.driver.scenario.add_vehicle(
             self.ego, pos=spawn_pos, rot_quat=spawn_quat
         )
         _dbg(f"setup: vehicle added {car} at {spawn_desc} {tuple(round(c, 1) for c in spawn_pos)}")
+        self._paint_car()
 
         self._show_route_in_game()
 
@@ -488,6 +497,18 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         points = [point for _arc, point
                   in self._route_sections[self._section_shown:end + 1]]
         return end, points
+
+    def _paint_car(self):
+        """Put this episode's paint on the spawned car: the greys in
+        ``CAR_PAINTS`` and the plain livery in ``CAR_LIVERY``. The livery is a
+        part, so it can only be changed while the scenario is running; the
+        colours are also handed to the vehicle at spawn, so a failure here
+        leaves the car painted as it was spawned.
+        """
+        try:
+            paint_car(self.beamng, CAR_PAINTS, CAR_LIVERY)
+        except Exception as exc:
+            _dbg(f"reset: car repaint failed: {exc}")
 
     def _show_route_in_game(self, progress=0.0):
         """Show the planned route in-game with the game's own navigation
