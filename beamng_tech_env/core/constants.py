@@ -687,17 +687,25 @@ SPINE_WIDTH_TOL_M = 0.4  # (m) half-width change a run may hide before breaking
 SPINE_MAX_SEG_M = 25.0  # (m) longest stretch one spine segment may cover
 SPINE_MIN_SEG_M = 2.0  # (m) two nodes closer than this are one node
 SPINE_MAX_NODES = 40  # (nodes) the most a spine window is ever carried
-# how much of the route the world model carries around the car: the stretch of
-# route ahead of it and behind it, measured along the route, not in a straight
-# line. The road ahead is what the policy is about to drive, so it gets the wider
-# slice; behind only needs enough to say where the car came from
-SPINE_WINDOW_AHEAD_M = 40.0  # (m) of route in front of the car
-SPINE_WINDOW_BEHIND_M = 20.0  # (m) of route behind the car
-# every coordinate of the world record and the 3D observation is a distance
-# from the car in metres, scaled by the widest of the window constants so the
-# furthest point the model can ever be handed lands on 1.0. One isotropic
-# divisor keeps the shape of the road true instead of stretching one axis
-SPINE_SCALE_M = max(SPINE_WINDOW_AHEAD_M, SPINE_WINDOW_BEHIND_M)
+# how much of the road the world model carries around the car: a radius in
+# metres measured in a straight line from the car, in every direction. The road
+# is the part of the route that is actually that close to the car, not a fixed
+# slice of route ahead of it and behind it - a route that loops back within the
+# radius is still only carried as far as the car can see it
+SPINE_RADIUS_M = 60.0  # (m) straight-line distance from the car the road is carried to
+# once that whole circle is gathered, the road behind the car is cut back to this
+# much route: behind only has to say where the car came from, the road ahead is
+# what the policy is driving into
+SPINE_BEHIND_M = 15.0  # (m) of route kept behind the car
+# waypoints the radius cut or a busy junction leaves bunched within this much of
+# each other collapse into the last one of the bunch; a waypoint is dropped whole,
+# as its pair of margin points, never as one point of that pair
+SPINE_NODE_MIN_M = 5.0  # (m) waypoints bunched closer than this are one waypoint
+# every coordinate of the world record and the 3D observation is a distance from
+# the car in metres, scaled by that radius so the furthest point the model can
+# ever be handed lands on 1.0. One isotropic divisor keeps the shape of the road
+# true instead of stretching one axis
+SPINE_SCALE_M = SPINE_RADIUS_M
 # the version tag on the world record core.world.world_record produces
 WORLD_SCHEMA = "drift.world.v2"
 # the 3D view in the debug window (beamng_tech_env.core.render3d): a camera
@@ -716,7 +724,7 @@ CAM_NEAR_M = 0.3  # (m) anything closer than this to the camera is not drawn
 # the extra quads degenerate (zero area) instead of needing a node count or a
 # mask channel next to it
 ROAD3D_SHAPE = (SPINE_MAX_NODES, 2, 3)
-ROAD3D_LIMIT_M = 2.0  # (scaled units) the channel's +/- bound, 80 m of road
+ROAD3D_LIMIT_M = 1.0  # (scaled units) the channel's +/- bound, one radius of road
 # an agent-driven episode ends when the car has been off the road the route runs
 # on for this many steps in a row: it is no longer driving the road it was given,
 # and its reward is already 0 while it is.

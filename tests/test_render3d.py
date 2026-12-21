@@ -11,8 +11,20 @@ import time
 import numpy as np
 import pytest
 
-from beamng_tech_env.core.constants import CAM_BACK_M, CAM_HEIGHT_M, CAM_LOOK_AHEAD_M, CAM_NEAR_M
-from beamng_tech_env.core.render3d import _SKY, _clip_near, camera_basis, render_view
+from beamng_tech_env.core.constants import (
+    CAM_BACK_M,
+    CAM_HEIGHT_M,
+    CAM_LOOK_AHEAD_M,
+    CAM_NEAR_M,
+    SPINE_MAX_NODES,
+)
+from beamng_tech_env.core.render3d import (
+    _SKY,
+    _clip_near,
+    camera_basis,
+    quads_from_points,
+    render_view,
+)
 from beamng_tech_env.core.world import RoadSpine
 
 cv2 = pytest.importorskip("cv2")
@@ -104,17 +116,17 @@ def test_distance_shrinks_a_road_point_toward_the_horizon():
     assert rows.max() - rows.min() > 50
 
 
-def test_padding_a_short_road_draws_nothing_extra():
-    """Padding a spine by repeating its last waypoint makes quads with no area,
-    which must neither paint nor throw."""
+def test_the_empty_waypoints_of_a_short_road_draw_nothing():
+    """The fixed-size channel's spare rows carry no road, so rendering the
+    padded points paints exactly the road the real waypoints make - no spur from
+    the end of the road back through the car."""
     spine = RoadSpine(np.array([[0.0, 0.0, 0.0], [12.0, 0.0, 0.0],
                                [18.0, 0.0, 0.0]]), [4.0, 4.0, 4.0])
-    quads = spine.quads()
-    last = spine.margins()[-1]
-    degenerate = np.array([[last[0], last[1], last[1], last[0]]] * 20)
-    padded = np.concatenate([quads, degenerate], axis=0)
-    np.testing.assert_array_equal(render_view(cv2, padded, _EGO, 320, 320),
-                                  render_view(cv2, quads, _EGO, 320, 320))
+    points = np.zeros((SPINE_MAX_NODES, 2, 3), float)
+    points[:spine.num_nodes] = spine.margins()
+    assert quads_from_points(points).shape == spine.quads().shape
+    np.testing.assert_array_equal(render_view(cv2, points, _EGO, 320, 320),
+                                  render_view(cv2, spine.quads(), _EGO, 320, 320))
 
 
 def test_a_frame_is_cheap_enough_to_render_every_tick():

@@ -11,9 +11,10 @@ import pytest
 
 from beamng_tech_env.core.constants import (
     BEV_N,
+    SPINE_BEHIND_M,
     SPINE_MAX_NODES,
-    SPINE_WINDOW_AHEAD_M,
-    SPINE_WINDOW_BEHIND_M,
+    SPINE_NODE_MIN_M,
+    SPINE_RADIUS_M,
     WORLD_SCHEMA,
 )
 from beamng_tech_env.core.roads import Route
@@ -102,27 +103,86 @@ def test_spine_covers_the_same_cells_as_the_exact_road():
     assert cells[BEV_N // 2, BEV_N // 2]
 
 
-def test_window_reaches_the_memory_ahead_and_behind():
+def test_window_reaches_the_radius_ahead_and_keeps_a_short_tail_behind():
     route = _straight(400)
     spine = build_spine(route)
     window = spine.window(200.0)
-    # the chain spans the whole memory range along the route
-    assert window.pts[0][0] <= 200.0 - SPINE_WINDOW_BEHIND_M
-    assert window.pts[-1][0] >= 200.0 + SPINE_WINDOW_AHEAD_M
-    # and it stops there: the window is exactly the remembered stretch of route,
-    # not the whole route
+    # ahead the window reaches the radius; behind it keeps only SPINE_BEHIND_M of
+    # route, so the chain spans the circle in front and a short tail behind
+    assert abs(window.pts[0][0] - (200.0 - SPINE_BEHIND_M)) < 1e-9
+    assert abs(window.pts[-1][0] - (200.0 + SPINE_RADIUS_M)) < 1e-9
+    assert abs(window.s[-1] - (SPINE_RADIUS_M + SPINE_BEHIND_M)) < 1e-9
     assert window.num_nodes < spine.num_nodes
-    assert abs(window.s[-1] - (SPINE_WINDOW_AHEAD_M + SPINE_WINDOW_BEHIND_M)) < 1e-9
-    assert abs(window.pts[0][0] - (200.0 - SPINE_WINDOW_BEHIND_M)) < 1e-9
-    assert abs(window.pts[-1][0] - (200.0 + SPINE_WINDOW_AHEAD_M)) < 1e-9
-    # near the ends of a route the window is clamped to the route, never past it
-    assert spine.window(0.0).s[-1] == SPINE_WINDOW_AHEAD_M
-    assert spine.window(399.0).s[-1] <= SPINE_WINDOW_BEHIND_M + 1e-9
-    assert spine.window(5000.0) is None
-    # asking for a different amount of route gives a different window
-    small = spine.window(200.0, behind=5.0, ahead=5.0)
-    assert small.s[-1] == 10.0
+    # at the ends of the road the window is clamped to the road, never past it:
+    # at the start the whole radius lies ahead, at the end only the tail behind
+    assert spine.window(0.0).s[-1] == SPINE_RADIUS_M
+    assert spine.window(400.0).s[-1] == SPINE_BEHIND_M
+    # a pose past the end of the road is read as the car standing at that end
+    assert spine.window(5000.0).s[-1] == SPINE_BEHIND_M
+    # a different radius or tail gives a different window
+    small = spine.window(200.0, radius=5.0, behind=2.0)
+    assert small.s[-1] == 7.0
     assert small.num_nodes < window.num_nodes
+
+
+def test_the_radius_is_measured_in_space_not_along_the_route():
+    """A road that runs out, loops back and runs off again is carried for more
+    route than the radius, because what counts is how far each waypoint really
+    is from the car."""
+    spine = RoadSpine([[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [40.0, 40.0, 0.0],
+                       [0.0, 40.0, 0.0], [-40.0, 40.0, 0.0],
+                       [-80.0, 40.0, 0.0]], [4.0] * 6)
+    window = spine.window(0.0)
+    # the carried arc is longer than the radius, yet every waypoint is inside it
+    assert window.s[-1] > SPINE_RADIUS_M
+    distances = np.linalg.norm(window.pts - spine.pts[0], axis=1)
+    assert distances.max() <= SPINE_RADIUS_M + 1e-9
+    # it ends exactly where the road crosses the circle: the node beyond it is
+    # moved onto the circle rather than dropped
+    assert distances[-1] == pytest.approx(SPINE_RADIUS_M)
+    # the cut lands 4.7 m past the node before it, inside the spacing, so the two
+    # are one waypoint
+    assert window.num_nodes == spine.num_nodes - 1
+
+
+def test_waypoints_bunched_within_the_spacing_collapse_to_the_last_one():
+    """A cut at the edge of the radius, or a busy junction, can leave waypoints a
+    metre apart. They are dropped whole - a waypoint is the pair of margin points
+    drawn as one quad - and only the last waypoint of the bunch is kept."""
+    spine = RoadSpine([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0],
+                       [20.0, 0.0, 0.0], [21.0, 0.0, 0.0], [40.0, 0.0, 0.0]],
+                      [4.0] * 6)
+    spaced = spine.spaced()
+    np.testing.assert_allclose(spaced.pts, [[2.0, 0.0, 0.0], [21.0, 0.0, 0.0],
+                                           [40.0, 0.0, 0.0]])
+    # both margin points of a kept waypoint stay together, and every quad left
+    # still has area
+    assert spaced.margins().shape == (spaced.num_nodes, 2, 3)
+    for quad in spaced.quads():
+        assert np.linalg.norm(np.cross(quad[1] - quad[0], quad[2] - quad[1])) > 1.0
+    # a bunch is removed as a group of waypoints, never as one point of the pair
+    # that makes a quad
+    assert len(spine.margins()) - len(spaced.margins()) == 3
+    # every window comes out spaced, so a cut landing next to an existing node
+    # does not put a waypoint on top of it
+    route = _route([[float(i), 5.0 * np.sin(i / 18.0), 0.0] for i in range(1200)],
+                   [3.0] * 1200)
+    window = build_spine(route).window(600.0)
+    gaps = np.linalg.norm(np.diff(window.pts, axis=0), axis=1)
+    assert gaps.min() >= SPINE_NODE_MIN_M
+
+
+def test_collapsing_close_waypoints_does_not_lose_the_road():
+    """A tight bend sampled at metre scale is one bunch, and the few waypoints
+    left describe the same road the dense chain does."""
+    line = [[float(i), 3.0 * np.sin(i / 6.0), 0.0] for i in range(60)]
+    widths = [3.0] * 60
+    route = _route(line, widths)
+    spine = RoadSpine(line, widths)
+    merged = spine.spaced()
+    assert merged.num_nodes < spine.num_nodes
+    pos, fwd, left, _ = _car_axes(route, 30)
+    assert spine_surface_iou(merged, route, pos, fwd, left) > 0.9
 
 
 def test_thinning_stays_under_a_node_cap_without_losing_the_road():
@@ -137,8 +197,9 @@ def test_thinning_stays_under_a_node_cap_without_losing_the_road():
     thin = window.thinned(max_nodes=4)
     assert thin.num_nodes == 4
     # forcing the cap costs accuracy, but not much: a chord over a bend still
-    # covers the road it replaces
-    assert spine_surface_iou(thin, route, pos, fwd, left) > 0.85
+    # covers the road it replaces. A whole radius each way is twice the road the
+    # cap used to have to describe, so the loss is a little larger
+    assert spine_surface_iou(thin, route, pos, fwd, left) > 0.80
     # thinning keeps the provenance, so fidelity can still be measured
     devs, _ = spine_fidelity(thin, route.centerline, route.road_half_widths)
     assert len(devs) == 3

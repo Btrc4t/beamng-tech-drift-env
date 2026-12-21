@@ -1198,14 +1198,14 @@ class VehicleRig:
             return None
 
     def road_spine_overlay(self):
-        """The spine over the stretch of route the world model carries - the
-        route's 40 m ahead of the car and 20 m behind it (SPINE_WINDOW_AHEAD_M /
-        SPINE_WINDOW_BEHIND_M), thinned to at most SPINE_MAX_NODES nodes - in BEV
-        grid (row, col) units, as ``{"quads": (K, 4, 2), "nodes": (K, 2),
-        "cells": (BEV_N, BEV_N), "segments": K}`` or None. ``cells`` is the
-        occupancy the quads cover, so the vector road can be compared cell by cell
-        with the raster the on-road test uses. Pure computation on the cached
-        spine and the cached State."""
+        """The road within the radius the world model carries - SPINE_RADIUS_M
+        metres of it in every direction from the car, measured in a straight line,
+        with the stretch behind the car cut back to SPINE_BEHIND_M metres of route -
+        thinned to at most SPINE_MAX_NODES nodes - in BEV grid (row, col) units, as
+        ``{"quads": (K, 4, 2), "nodes": (K, 2), "cells": (BEV_N, BEV_N),
+        "segments": K}`` or None. ``cells`` is the occupancy the quads cover, so
+        the vector road can be compared cell by cell with the raster the on-road
+        test uses. Pure computation on the cached spine and the cached State."""
         try:
             spine = self.road_spine()
             if spine is None or self.vehicle is None:
@@ -1241,8 +1241,8 @@ class VehicleRig:
         the direction the car is actually going (its heading turned by the drift
         angle), the axis the 3D view is aimed along.
 
-        Same 40 m ahead / 20 m behind window (SPINE_WINDOW_AHEAD_M /
-        SPINE_WINDOW_BEHIND_M) and the same thinning (SPINE_MAX_NODES) as
+        Same SPINE_RADIUS_M radius of road, the same SPINE_BEHIND_M tail behind
+        the car and the same thinning (SPINE_MAX_NODES) as :meth:`road_spine_overlay`, but on the car's real
         :meth:`road_spine_overlay`, but on the car's real axes rather than the
         drift-corrected BEV grid ones, and with height kept. Pure computation on
         the cached spine and the cached State, so it costs one rotation and a

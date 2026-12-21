@@ -33,13 +33,14 @@ import numpy as np
 from beamng_tech_env.core.constants import (
     BEV_N,
     LIDAR_MAX_DIST,
+    SPINE_BEHIND_M,
     SPINE_FLATTEN_TOL_M,
     SPINE_MAX_NODES,
     SPINE_MAX_SEG_M,
     SPINE_MIN_SEG_M,
+    SPINE_NODE_MIN_M,
+    SPINE_RADIUS_M,
     SPINE_WIDTH_TOL_M,
-    SPINE_WINDOW_AHEAD_M,
-    SPINE_WINDOW_BEHIND_M,
     WORLD_SCHEMA,
 )
 
@@ -151,28 +152,75 @@ class RoadSpine:
         """How many nodes the spine has."""
         return int(self.pts.shape[0])
 
-    def window(self, s, behind=SPINE_WINDOW_BEHIND_M,
-               ahead=SPINE_WINDOW_AHEAD_M):
-        """The spine over the stretch of route ``s`` - ``behind`` metres of route
-        behind the car and ``ahead`` metres in front of it, measured along the
-        route rather than in a straight line.
+    def window(self, s, radius=SPINE_RADIUS_M, behind=SPINE_BEHIND_M):
+        """The spine within ``radius`` metres of the car, measured in a straight
+        line, with the road behind it cut back to ``behind`` metres of route.
 
-        Returns a new :class:`RoadSpine` covering exactly ``[s - behind, s + ahead]``,
-        or None when the route is too short for such a window. Nodes that fall
-        inside the range are the spine's own; the two at the ends sit exactly where
-        the range cuts the spine, so nothing outside the window is represented. The
-        new spine's arc length starts at 0 at its own first node."""
+        The car stands at arc length ``s`` along the spine. Walking out from it
+        along the road in both directions, the window first stops at the exact
+        point where the road leaves the circle of ``radius`` metres around the car,
+        so every waypoint the model is handed is genuinely that close to it - the
+        distance is measured in space, not along the route, so a road that curves
+        back toward the car is still cut where it runs out of the circle. Once the
+        whole circle is gathered, the stretch behind the car is trimmed to
+        ``behind`` metres of route: the road ahead is what the policy is driving
+        into, and behind only has to say where the car came from.
+        Returns a new :class:`RoadSpine` whose own arc length starts at 0 at its
+        first node, or None when the road is too short to give a window. The cut
+        is made where the centerline leaves the circle, so a margin point of the
+        last waypoint can still sit a little past it, and waypoints bunched within
+        ``SPINE_NODE_MIN_M`` of each other collapse to the last of the bunch.
+        """
         total = float(self.s[-1])
-        lo = min(max(float(s) - behind, 0.0), total)
-        hi = min(max(float(s) + ahead, lo), total)
+        s = min(max(float(s), 0.0), total)
+        reach = float(radius)
+        anchor = self.surface_at(s)[0]
+        arcs = self.s
+        n = self.num_nodes
+
+        def inside(p):
+            return float(np.linalg.norm(p - anchor)) <= reach
+
+        def crossing(arc, node):
+            """The arc, on the stretch from ``arc`` to node ``node``, where the
+            road is exactly ``reach`` metres from the car."""
+            p0 = self.surface_at(arc)[0]
+            d = self.pts[node] - p0
+            f = p0 - anchor
+            a = float(d @ d)
+            if a <= 1e-12:
+                return arc
+            b = 2.0 * float(f @ d)
+            disc = b * b - 4.0 * a * (float(f @ f) - reach * reach)
+            if disc <= 0.0:
+                return arc
+            t = min(max((-b + float(np.sqrt(disc))) / (2.0 * a), 0.0), 1.0)
+            return arc + t * (float(arcs[node]) - arc)
+
+        # the node of the spine the car sits on, then walk outward from it
+        i = min(max(int(np.searchsorted(arcs, s, side="right")) - 1, 0), n - 1)
+        lo = hi = s
+        j = i + 1
+        while j < n and inside(self.pts[j]):
+            hi = float(arcs[j])
+            j += 1
+        if j < n:
+            hi = crossing(hi, j)
+        j = i
+        while j >= 0 and inside(self.pts[j]):
+            lo = float(arcs[j])
+            j -= 1
+        if j >= 0:
+            lo = crossing(lo, j)
+        # the circle is gathered first, then the road behind the car is trimmed
+        lo = max(lo, s - float(behind))
         if hi - lo < 1.0:
             return None
-        n = self.num_nodes
-        start = min(max(int(np.searchsorted(self.s, lo, side="right")) - 1, 0),
+        start = min(max(int(np.searchsorted(arcs, lo, side="right")) - 1, 0),
                     n - 1)
-        end = min(max(int(np.searchsorted(self.s, hi, side="left")), start), n - 1)
+        end = min(max(int(np.searchsorted(arcs, hi, side="left")), start), n - 1)
         if start == end:
-            return RoadSpine(*self._slice_between(start, lo, hi))
+            return RoadSpine(*self._slice_between(start, lo, hi)).spaced()
         pts = list(self.pts[start:end + 1])
         half = list(self.half[start:end + 1])
         up = list(self.up[start:end + 1])
@@ -182,7 +230,43 @@ class RoadSpine:
             pts[0], half[0], up[0], src[0], tan[0] = self._at_arc(lo, start)
         if self.s[end] > hi:
             pts[-1], half[-1], up[-1], src[-1], tan[-1] = self._at_arc(hi, end - 1)
-        return RoadSpine(pts, half, up, src, tan)
+        return RoadSpine(pts, half, up, src, tan).spaced()
+
+    def spaced(self, min_spacing=SPINE_NODE_MIN_M):
+        """A copy of the spine with waypoints bunched within ``min_spacing``
+        metres collapsed to the last waypoint of the bunch.
+
+        Cutting the window at the edge of the radius, or a road whose nodes are
+        packed together at a junction, can leave waypoints a metre or two apart.
+        Each waypoint closer than ``min_spacing`` to the one after it is absorbed
+        into it, so only the last waypoint of a bunch is kept and every step of the
+        chain left is a full spacing. A waypoint goes as a whole: it is the pair of
+        margin points drawn as one quad, and a quad is never left with a single
+        point of that pair. Returns None when only one waypoint would be left.
+        """
+        n = self.num_nodes
+        if n < 2:
+            return None
+
+        def gap(i, j):
+            return float(np.linalg.norm(self.pts[i] - self.pts[j]))
+
+        # walking backwards means the waypoint kept from a bunch is always the
+        # one furthest along the road, and every step left is a full spacing
+        keep = [n - 1]
+        for i in range(n - 2, -1, -1):
+            if gap(keep[-1], i) >= min_spacing:
+                keep.append(i)
+        keep.reverse()
+        if len(keep) < 2:
+            return None
+        if len(keep) < 2:
+            return None
+        return RoadSpine([self.pts[i] for i in keep],
+                         [self.half[i] for i in keep],
+                         [self.up[i] for i in keep],
+                         [self.src[i] for i in keep],
+                         [self.tangent[i] for i in keep])
 
     def surface_at(self, s):
         """``(point, half-width, normal, src node, tangent)`` of the road surface

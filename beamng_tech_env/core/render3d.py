@@ -1,11 +1,13 @@
 """The vector world drawn as a real 3D view, with nothing but numpy and cv2.
 
 ``render_view`` takes the two things the world model actually carries - the road
-as a chain of trapezoids and the car as its oriented bounding box, both in the
-car's own frame - and rasterizes them from a camera behind and above the car,
-aimed along the direction the car is travelling. It is a plain perspective
-projection: build the camera basis, transform the vertices, clip what falls
-behind the near plane, paint the road far-to-near, then the car on top of it.
+as the margin points of its waypoints, joined into a chain of trapezoids, and the
+car as its oriented bounding box, both in the car's own frame - and rasterizes
+them from a camera behind and above the car, aimed along the direction the car is
+travelling. It is a plain perspective projection: build the camera basis,
+transform the vertices, clip what falls behind the near plane, paint the road
+far-to-near, then the car on top of it. A waypoint with no road - both of its
+points at zero - joins to nothing, so the ribbon stops where the road does.
 
 That is the whole trick. There is no mesh, no lighting and no scene graph: a
 few dozen quadrilaterals per frame, all of them already computed by
@@ -72,6 +74,33 @@ def camera_basis(height, travel=None):
     focal = (height / 2.0) / np.tan(np.deg2rad(CAM_FOV_DEG) / 2.0)
     return eye, forward, right, up, focal
 
+def quads_from_points(points):
+    """The road surface as one trapezoid per segment, from ``(K, 2, 3)`` points.
+
+    ``points`` is the layout the observation carries: two margin points per
+    waypoint, left and right. A waypoint whose two points are both zero is not a
+    place on the road at all - it is the empty slot the tensor uses when the road
+    needs fewer waypoints than it holds - so it is skipped together with any
+    segment touching it, rather than drawn as a spur from the end of the road back
+    to the car's origin. Consecutive surviving waypoints share an edge, so the
+    ribbon stays connected.
+    """
+    pts = np.asarray(points, float)
+    if pts.ndim != 3 or pts.shape[1:] != (2, 3) or pts.shape[0] < 2:
+        return np.zeros((0, 4, 3), float)
+    real = np.nonzero(np.abs(pts).sum(axis=(1, 2)) > 0.0)[0]
+    pairs = [(i, j) for i, j in zip(real[:-1], real[1:]) if j == i + 1]
+    if not pairs:
+        return np.zeros((0, 4, 3), float)
+    quads = np.empty((len(pairs), 4, 3), float)
+    for k, (i, j) in enumerate(pairs):
+        quads[k, 0] = pts[i, 0]
+        quads[k, 1] = pts[i, 1]
+        quads[k, 2] = pts[j, 1]
+        quads[k, 3] = pts[j, 0]
+    return quads
+
+
 def _clip_near(poly, near):
     """The camera-space polygon cut at ``depth >= near``, as (depth, right, up).
 
@@ -115,13 +144,21 @@ def _faces(road, ego):
 def render_view(cv2, road, ego, width, height, travel=None):
     """Rasterize the road ribbon and the ego box from the car's camera.
 
-    ``road`` is the spine's ``(K-1, 4, 3)`` quads and ``ego`` the car's ``(8, 3)``
-    corners, both in the car frame; ``travel`` is the unit direction the car is
-    going, which the camera is aimed along (the heading when it is omitted).
-    Returns a ``(height, width, 3)`` uint8 BGR image: each face projected with its
-    own depth, painted far-to-near, with the road margins stroked so the chain of
-    segments reads as one connected surface rather than a scatter of trapezoids.
+    ``road`` is either the ``(K, 2, 3)`` margin points of the spine or the
+    ``(K-1, 4, 3)`` quads they make, both in the car frame; points are joined
+    into segments by :func:`quads_from_points`, which leaves the empty waypoints
+    out. ``ego`` is the car's ``(8, 3)`` corners and ``travel`` the unit direction
+    the car is going, which the camera is aimed along (the heading when it is
+    omitted). Returns a ``(height, width, 3)`` uint8 BGR image: each face
+    projected with its own depth, painted far-to-near, with the road margins
+    stroked so the chain of segments reads as one connected surface rather than a
+    scatter of trapezoids.
     """
+    road = np.asarray(road, float) if road is not None else np.zeros((0, 4, 3))
+    if road.ndim != 3 or road.shape[0] == 0:
+        road = np.zeros((0, 4, 3), float)
+    elif road.shape[1] == 2:
+        road = quads_from_points(road)
     eye, forward, right, up, focal = camera_basis(height, travel)
     cx, cy = width / 2.0, height / 2.0
 
@@ -140,9 +177,9 @@ def render_view(cv2, road, ego, width, height, travel=None):
         color = tuple(int(min(255.0, c + lift * 60.0)) for c in base)
         screen = np.stack([cx + focal * clipped[:, 1] / clipped[:, 0],
                            cy - focal * clipped[:, 2] / clipped[:, 0]], axis=1)
-        # a face seen edge-on, or a padded spine's repeated waypoint, projects to
-        # a line: filling it would paint nothing but stroking it would, so it is
-        # dropped rather than drawn as a spurious edge
+        # a face seen edge-on projects to a line: filling it would paint nothing
+        # but stroking it would, so it is dropped rather than drawn as a spurious
+        # edge
         area = 0.5 * abs(float(np.sum(screen[:-1, 0] * screen[1:, 1]
                                       - screen[1:, 0] * screen[:-1, 1])))
         if area < 1.0:
