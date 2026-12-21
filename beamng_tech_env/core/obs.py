@@ -422,12 +422,19 @@ _LEVEL_WINDOW = int(BEV_LEVELS_PER_M)
 
 
 @lru_cache(maxsize=None)
-def _center_band(n):
-    """An (n, n) mask of the cells within 8 m ahead and 4 m to the side of the
-    car: the band whose returns give the street level, for a grid of size n."""
-    cell = 2.0 * LIDAR_MAX_DIST / n
-    left = -LIDAR_MAX_DIST + (np.arange(n) + 0.5) * cell
-    forward = LIDAR_MAX_DIST - (np.arange(n) + 0.5) * cell
+def _center_band(rows, cols):
+    """A (rows, cols) mask of the cells within 8 m ahead and 4 m to the side of
+    the car: the band whose returns give the street level.
+
+    A grid is the full BEV_N grid, the raw BEV_N_RAW point-cloud grid, or a cut
+    of the first (see wrappers.crop_bev), which keeps the same cells and only
+    drops rows or columns, so the band is the same physical ground on any of
+    them. A cut that dropped the rows behind the car has no band there.
+    """
+    grid_n = BEV_N_RAW if max(rows, cols) > BEV_N else BEV_N
+    cell = 2.0 * LIDAR_MAX_DIST / grid_n
+    left = -LIDAR_MAX_DIST + (np.arange(cols) + 0.5) * cell
+    forward = LIDAR_MAX_DIST - (np.arange(rows) + 0.5) * cell
     return (np.abs(forward)[:, None] < 8.0) & (np.abs(left)[None, :] < 4.0)
 
 
@@ -451,7 +458,7 @@ def road_levels(grid):
     (BEV_CORRIDOR_MIN..BEV_CORRIDOR_MAX) marks road under the car, so both count
     as the street level here.
     """
-    band = grid[..., _center_band(grid.shape[-1])]
+    band = grid[..., _center_band(grid.shape[-2], grid.shape[-1])]
     band = np.where((band >= BEV_CORRIDOR_MIN) & (band <= BEV_CORRIDOR_MAX),
                     BEV_ROAD_LEVEL, band)
     road_like = np.abs(band - BEV_ROAD_LEVEL) <= _LEVEL_WINDOW

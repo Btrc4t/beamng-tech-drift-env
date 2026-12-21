@@ -9,7 +9,14 @@ depends on the LiDAR.
 import gymnasium as gym
 import numpy as np
 
-from beamng_tech_env.core.constants import BEV_HALF, BEV_N, BEV_QUARTER, BEV_SIDE_CUT
+from beamng_tech_env.core.constants import (
+    BEV_HALF,
+    BEV_N,
+    BEV_QUARTER,
+    BEV_ROAD_LEVEL,
+    BEV_SIDE_CUT,
+    N_REAR_BEAMS,
+)
 from beamng_tech_env.envs.base import make_observation_space
 from beamng_tech_env.wrappers import (
     BeamsWrapper,
@@ -52,7 +59,10 @@ def test_half_space_cuts_only_the_image():
 
     assert half.spaces["bev"].shape == (1, BEV_HALF, BEV_N)
     assert half.spaces["bev"].dtype == np.uint8
-    assert set(half.spaces) == set(base.spaces)
+    # the cut drops image rows behind the car, so it gains the rear arc of the
+    # beams to make up for them
+    assert set(half.spaces) == set(base.spaces) | {"rear_beams"}
+    assert half.spaces["rear_beams"].shape == (N_REAR_BEAMS,)
     for key, space in base.spaces.items():
         if key != "bev":
             assert half.spaces[key] == space
@@ -136,7 +146,38 @@ def test_beams_are_cut_nothing_since_they_come_from_the_full_grid():
 
         assert "bev" not in obs
         assert obs["beams"].shape == (20,)
+        assert "rear_beams" not in obs
         assert env.observation_space == BeamsWrapper(_GridEnv()).observation_space
+
+
+def test_a_cut_observation_keeps_the_beams_pointing_behind_the_car():
+    """The rows a cut drops are the ones behind the car, so the rear arc of the
+    beams is carried as a channel of its own, measured on the grid the env made."""
+    for wrapper in (HalfBEVWrapper, QuarterBEVWrapper):
+        env = wrapper(_GridEnv())
+        obs, _ = env.reset()
+
+        assert obs["rear_beams"].shape == (N_REAR_BEAMS,)
+        assert env.observation_space.spaces["rear_beams"].contains(obs["rear_beams"])
+
+    # nothing behind the car in an empty grid: every rear bearing reads full range
+    class _FlatEnv(_GridEnv):
+        def _bev(self):
+            return np.full((BEV_N, BEV_N), BEV_ROAD_LEVEL, dtype=np.uint8)
+
+    assert np.all(HalfBEVWrapper(_FlatEnv()).reset()[0]["rear_beams"] == 1.0)
+
+    # a wall spanning everything behind the car is invisible to the cut image and
+    # still on every rear beam of the cut observation
+    class _WallBehindEnv(_FlatEnv):
+        def _bev(self):
+            grid = np.full((BEV_N, BEV_N), BEV_ROAD_LEVEL, dtype=np.uint8)
+            grid[BEV_N // 2 + 2:, :] = 200
+            return grid
+
+    obs, _ = HalfBEVWrapper(_WallBehindEnv()).reset()
+    assert obs["bev"].shape == (1, BEV_HALF, BEV_N)
+    assert np.all(obs["rear_beams"] < 1.0)
 
 
 def test_step_and_reset_agree_with_the_space():

@@ -21,7 +21,9 @@ observations from the env:
   for the common case): the rows behind the car's own row dropped (``"half"``),
   or that half cut to its middle columns (``"quarter"``), so the image the policy
   reads is the ground it is heading into. The env still builds the whole BEV:
-  only the observation shrinks.
+  only the observation shrinks. A cut observation also carries ``rear_beams``,
+  the five readings of the rear arc (REAR_BEAMS) taken off the whole grid, since
+  the dropped rows are exactly the ground the image can no longer show.
 
 An obstacle (for the beams) is a LiDAR return more than ~15 cm above the
 local street level (curbs and sidewalks count). The street level is the zero
@@ -49,6 +51,8 @@ from beamng_tech_env.core.constants import (
     IDEAL_SPEED_MAX_KPH,
     LIDAR_MAX_DIST,
     N_BEAMS,
+    N_REAR_BEAMS,
+    REAR_BEAMS,
     ROUTE_ANGLE_MAX,
     SPEED_TOLERANCE,
 )
@@ -85,12 +89,36 @@ _ROWS, _COLS, _RADII, _VALID = _beam_table()
 # just the first sample.
 _CENTER = (_ROWS == _ROWS[:, 0][:, None]) & (_COLS == _COLS[:, 0][:, None])
 
+_TABLES = {}
+
+
+def _beam_table_for(rows_n, cols_n):
+    """The beam samples of a BEV of (rows_n, cols_n), indexed into that grid.
+
+    A cut BEV keeps the forward rows and the middle columns of the full grid
+    (see :func:`crop_bev`): the cells are the same physical ground, only fewer
+    of them. A ray is therefore sampled where it still lies inside the cut and
+    dropped where it does not, so a beam of a cut image knows nothing about the
+    ground the cut dropped and reads as the full range there.
+    """
+    key = (rows_n, cols_n)
+    if key not in _TABLES:
+        col_off = (BEV_N - cols_n) // 2
+        inside = (_VALID & (_ROWS < rows_n)
+                  & (_COLS >= col_off) & (_COLS < col_off + cols_n))
+        grid_rows = np.clip(_ROWS, 0, rows_n - 1)
+        grid_cols = np.clip(_COLS - col_off, 0, cols_n - 1)
+        _TABLES[key] = (grid_rows, grid_cols, _RADII, inside, _CENTER & inside)
+    return _TABLES[key]
+
 
 def bev_to_beams(bev) -> np.ndarray:
     """First-obstacle distance per beam, normalized to [0, 1] (1 = no hit).
 
     bev: (1, n, n), (n, n), or batched (..., 1, n, n) / (..., n, n)
-    uint8 BEV. An obstacle is a LiDAR return at least BEV_CURB_HEIGHT above the
+    uint8 BEV. A cut grid (see :func:`crop_bev`) is read the same way, only
+    over the cells it kept: a beam reports the full range once its ray leaves
+    the cut. An obstacle is a LiDAR return at least BEV_CURB_HEIGHT above the
     per-frame road level (see core.obs.obstacle_cells); curbs and sidewalks
     count.
     No car mask is subtracted: the car's own returns are dropped from the
@@ -106,26 +134,36 @@ def bev_to_beams(bev) -> np.ndarray:
     as before.
     """
     bev = np.asarray(bev)
-    if bev.shape[-2:] != (BEV_N, BEV_N):
-        raise ValueError(f"expected a {BEV_N}x{BEV_N} BEV, got {bev.shape}")
-    raised = obstacle_cells(bev, BEV_N)
-    hit = raised[..., _ROWS, _COLS] & _VALID
+    rows, cols, radii, valid, center = _beam_table_for(bev.shape[-2],
+                                                       bev.shape[-1])
+    raised = obstacle_cells(bev, bev.shape[-1])
+    hit = raised[..., rows, cols] & valid
     # the beam ignores the cell it lands on (the grid center, where the car
     # is): a return in the car's own cell is not an obstacle, so every sample
     # that lands on that cell is skipped and the beam looks for the next one
-    hit[..., _CENTER] = False
+    hit[..., center] = False
     first = hit.argmax(axis=-1)                       # (..., 20)
-    ranges = np.where(hit.any(axis=-1), _RADII[first], np.inf)
+    ranges = np.where(hit.any(axis=-1), radii[first], np.inf)
 
     surface = road_surface_cells(bev)
-    on = surface[..., _ROWS, _COLS] & _VALID
-    on[..., _CENTER] = True                           # the ray starts under the car
-    off = _VALID & ~on
-    edge = np.where(off.any(axis=-1), _RADII[off.argmax(axis=-1)], LIDAR_MAX_DIST)
+    on = surface[..., rows, cols] & valid
+    on[..., center] = True                            # the ray starts under the car
+    off = valid & ~on
+    edge = np.where(off.any(axis=-1), radii[off.argmax(axis=-1)], LIDAR_MAX_DIST)
     # no corridor on this frame means no road raster, so nothing cuts the beam
     edge = np.where(surface.any(axis=(-2, -1))[..., None], edge, LIDAR_MAX_DIST)
     dist = np.minimum(ranges, edge)
     return (dist / LIDAR_MAX_DIST).astype(np.float32)
+
+
+def rear_beams(bev) -> np.ndarray:
+    """The readings of the beams that point behind the car (see REAR_BEAMS).
+
+    Measured on the grid handed in: a cut observation keeps these, because the
+    cut drops the image rows behind the car but the rear arc is still worth
+    telling the policy about.
+    """
+    return bev_to_beams(bev)[..., REAR_BEAMS]
 
 
 def obs_to_beams(obs: dict) -> np.ndarray:
@@ -217,6 +255,11 @@ def bev_crop_space(obs_space: gym.spaces.Dict, crop="full") -> gym.spaces.Dict:
     (1, BEV_N // 2, BEV_QUARTER) for a quarter. A grid of any other size is cut
     the same way. The bounds and dtype are the image's own, so SB3 still runs its
     CNN feature extractor over it.
+
+    A cut also carries the ``rear_beams`` channel: the readings of the beams that
+    point behind the car (see :func:`rear_beams`), which the dropped rows of the
+    image cannot show. There is no such channel for a beams observation, whose
+    beams already sweep the whole circle.
     """
     image = obs_space.spaces.get("bev")
     if crop not in ("half", "quarter") or image is None or len(image.shape) != 3:
@@ -226,6 +269,7 @@ def bev_crop_space(obs_space: gym.spaces.Dict, crop="full") -> gym.spaces.Dict:
     space = dict(obs_space.spaces)
     space["bev"] = gym.spaces.Box(float(np.min(image.low)), float(np.max(image.high)),
                                   kept.shape, image.dtype)
+    space["rear_beams"] = gym.spaces.Box(0.0, 1.0, (N_REAR_BEAMS,), np.float32)
     return gym.spaces.Dict(space)
 
 
@@ -251,6 +295,11 @@ class BEVCropWrapper(gym.Wrapper):
     it and paints the route corridor on it, and any channel derived from it
     (the beams) is derived before the cut. Only the image the policy reads gets
     smaller, which is what makes the CNN input shorter.
+
+    A cut observation also carries the five beams that point behind the car,
+    measured on the whole grid (see :func:`rear_beams`): the cut drops the rows
+    behind the car, so without them the policy would have no idea of what is
+    behind it.
     """
 
     def __init__(self, env: gym.Env, crop="half"):
@@ -266,6 +315,7 @@ class BEVCropWrapper(gym.Wrapper):
                 or self.shape is None or "bev" not in obs:
             return obs
         obs = dict(obs)
+        obs["rear_beams"] = rear_beams(obs["bev"])
         obs["bev"] = crop_bev(obs["bev"], self.crop)
         return obs
 

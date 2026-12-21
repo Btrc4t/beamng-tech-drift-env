@@ -12,6 +12,7 @@ from beamng_tech_env.core.constants import (
     BEV_ROAD_LEVEL,
     LIDAR_MAX_DIST,
     N_BEAMS,
+    REAR_BEAMS,
 )
 from beamng_tech_env.core.obs import (
     correct_lidar_bev,
@@ -23,7 +24,9 @@ from beamng_tech_env.wrappers import (
     BEAM_ANGLES,
     BeamsWrapper,
     bev_to_beams,
+    crop_bev,
     obs_to_beams,
+    rear_beams,
 )
 
 CELL = 2.0 * LIDAR_MAX_DIST / BEV_N   # the BEV's cell size, in metres
@@ -221,6 +224,41 @@ def test_rear_beams_see_behind_the_car():
     beams = bev_to_beams(bev)
     assert all(beams[i] < 1.0 for i in rear)
     assert all(beams[i] == 1.0 for i in front)
+
+
+def test_a_cut_grid_reads_only_the_ground_it_kept():
+    """The beams of a cut BEV sweep only the cells the cut left in it: a wall
+    behind the car is simply not there for a forward-half grid."""
+    full = _bev()
+    full[0, MID + 2:MID + 10, :] = 200
+    assert all(bev_to_beams(full)[i] < 1.0 for i in REAR_BEAMS)
+
+    half = full[:, :BEV_N // 2, :]        # the rows --half-bev keeps
+    assert np.all(bev_to_beams(half) == 1.0)
+    quarter = half[:, :, BEV_N // 4:BEV_N - BEV_N // 4]   # and the middle columns
+    assert np.all(bev_to_beams(quarter) == 1.0)
+
+
+def test_rear_beams_are_the_rear_arc_of_the_grid():
+    """rear_beams is the rear slice of the same fan, so a cut observation can
+    carry what the dropped rows cannot show."""
+    bev = _bev()
+    bev[0, MID + 2:MID + 10, :] = 200
+    np.testing.assert_allclose(rear_beams(bev),
+                               bev_to_beams(bev)[REAR_BEAMS])
+    assert len(REAR_BEAMS) == BEAM_REAR
+
+
+def test_a_cut_grid_reads_the_ground_it_kept_unchanged():
+    """The cut re-bases the beam samples onto the smaller grid, it does not move
+    them: every ray that stays inside the forward half reads the same distance
+    there as it does on the whole grid."""
+    bev = _bev()
+    bev[0, 24:41, 30:35] = BEV_CORRIDOR_MIN   # the road, up to the horizon row
+    bev[0, *_ahead(10.0)] = 255               # a wall 10 m ahead of the car
+    front = [i for i, angle in enumerate(BEAM_ANGLES) if abs(angle) < 90.0]
+    np.testing.assert_allclose(bev_to_beams(crop_bev(bev, "half"))[front],
+                               bev_to_beams(bev)[front], atol=1e-6)
 
 
 # -- correct_lidar_bev (the road-corrected LiDAR) --------------------------

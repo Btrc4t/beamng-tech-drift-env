@@ -632,6 +632,13 @@ BEAM_ANGLES = np.sort(((np.concatenate((
     (np.arange(BEAM_FRONT) - (BEAM_FRONT - 1) / 2) * (180.0 / BEAM_FRONT),
     180.0 + (np.arange(BEAM_REAR) - (BEAM_REAR - 1) / 2) * (180.0 / BEAM_REAR),
 )) + 180.0) % 360.0) - 180.0)
+# the beams whose ray points behind the car, as indices into BEAM_ANGLES. A cut
+# BEV (see wrappers.BEVCropWrapper) drops the rows behind the car, so these are
+# the readings a cut policy cannot get from the image it is given, and are kept
+# as channels of its observation instead
+REAR_BEAMS = np.asarray([i for i, angle in enumerate(BEAM_ANGLES)
+                         if abs(angle) > 90.0], dtype=np.int64)
+N_REAR_BEAMS = len(REAR_BEAMS)
 # road-network BEV: only segments at the car's height are rasterized - an
 # overpass or a road under a bridge is a different level and would otherwise
 # mark its top-down projection drivable. The car's state pos sits ~0.5 m
