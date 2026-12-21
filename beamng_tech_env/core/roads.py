@@ -2255,10 +2255,10 @@ class RoadSurface:
 
     def _fill(self):
         """Scanline-fill the ribbon at the sideways distance ``self.wide`` from
-        the centerline, as {row: [(col0, col1, metre, signed), ...]}: the
-        columns of a grid row the ribbon covers, and per cell the index of the
-        centerline metre it sits beside and that cell centre's signed sideways
-        distance from the metre, in metres.
+        the centerline, as {row: [(col0, col1, metre), ...]}: the columns of a
+        grid row the ribbon covers and the index of the centerline metre the run
+        comes from. The per-cell distance is worked out in :meth:`_merge_runs`,
+        so the fill does not materialize an array per run.
 
         Each metre of the centerline is a trapezoid between its left and right
         edge points; every row the trapezoid covers is spanned by the x where
@@ -2279,7 +2279,8 @@ class RoadSurface:
             if row1 < row0:
                 continue
             ys = y0 + (np.arange(row0, row1 + 1) + 0.5) * cell
-            xs = np.full((ys.shape[0], 4), np.nan)
+            lo = np.full(ys.shape[0], np.inf)
+            hi = np.full(ys.shape[0], -np.inf)
             for k in range(4):
                 ax, ay = quad[k]
                 bx, by = quad[(k + 1) % 4]
@@ -2290,59 +2291,71 @@ class RoadSurface:
                     inside = (ay <= ys) & (ys < by)
                 else:
                     inside = (by <= ys) & (ys < ay)
-                xs[:, k] = np.where(inside, ax + (ys - ay) / dy * (bx - ax),
-                                    np.nan)
-            crossed = np.isfinite(xs)
-            lo = np.where(crossed, xs, np.inf).min(axis=1)
-            hi = np.where(crossed, xs, -np.inf).max(axis=1)
-            for row, left, right in zip(range(row0, row1 + 1), lo, hi):
-                if not np.isfinite(left):
-                    continue
-                col0 = int((left - x0) // cell)
-                col1 = int((right - x0) // cell) + 1
-                if col1 <= col0:
-                    continue
-                cx = x0 + (np.arange(col0, col1) + 0.5) * cell
-                cy = y0 + (row + 0.5) * cell
-                signed = (cx - p0[0]) * nrm[0] + (cy - p0[1]) * nrm[1]
-                runs.setdefault(row, []).append(
-                    (col0, col1, np.full(col1 - col0, i, np.int32),
-                     signed.astype(np.float32)))
+                x = ax + (ys - ay) / dy * (bx - ax)
+                np.minimum(lo, np.where(inside, x, np.inf), out=lo)
+                np.maximum(hi, np.where(inside, x, -np.inf), out=hi)
+            crossed = np.isfinite(lo) & np.isfinite(hi)
+            if not crossed.any():
+                continue
+            rows = np.arange(row0, row1 + 1)[crossed]
+            col0 = np.floor((lo[crossed] - x0) / cell).astype(np.int64)
+            col1 = np.floor((hi[crossed] - x0) / cell).astype(np.int64) + 1
+            keep = col1 > col0
+            if not keep.any():
+                continue
+            for row, c0, c1 in zip(rows[keep].tolist(), col0[keep].tolist(),
+                                   col1[keep].tolist()):
+                runs.setdefault(row, []).append((c0, c1, i))
         return runs
 
-    @staticmethod
-    def _merge_runs(runs):
+    def _merge_runs(self, runs):
         """Runs of the same row that touch or overlap joined into one, keeping
-        for every cell the patch whose centerline is nearest to it."""
+        for every cell the patch whose centerline is nearest to it.
+
+        Each merged span is filled in one vectorized pass: every cell of the span
+        is measured against each centerline metre whose run covers it, and the
+        metre with the smallest sideways distance is the one kept. Doing it per
+        span rather than per run keeps the merge linear in the number of cells
+        instead of quadratic in the length of the runs being joined."""
         out = {}
+        pts, normal = self.pts, self.normal
+        cell, x0, y0 = self.cell, self.x0, self.y0
         for row, items in runs.items():
             items.sort(key=lambda run: (run[0], run[1]))
+            spans = []
+            for index, (col0, col1, _) in enumerate(items):
+                if spans and col0 <= spans[-1][1]:
+                    spans[-1][1] = max(spans[-1][1], col1)
+                    spans[-1][2].append(index)
+                else:
+                    spans.append([col0, col1, [index]])
+            cy = y0 + (row + 0.5) * cell
             merged = []
-            for col0, col1, metre, signed in items:
-                if not (merged and col0 <= merged[-1][1]):
-                    merged.append((col0, col1, metre, signed))
-                    continue
-                prev0, prev1, prev_metre, prev_signed = merged[-1]
-                span = max(prev1, col1) - prev0
-                keep_metre = np.zeros(span, np.int32)
-                # cells the run so far does not reach sit at infinite distance,
-                # so the next run always fills them
-                keep = np.full(span, np.inf, np.float32)
-                keep_metre[:prev1 - prev0] = prev_metre
-                keep[:prev1 - prev0] = prev_signed
-                new_metre = np.zeros(span, np.int32)
-                # cells the new run does not cover stay at infinite distance,
-                # so they can never be the ones kept
-                new = np.full(span, np.inf, np.float32)
-                new_metre[col0 - prev0:col1 - prev0] = metre
-                new[col0 - prev0:col1 - prev0] = signed
-                closer = np.abs(new) < np.abs(keep)
-                keep_metre[closer] = new_metre[closer]
-                keep[closer] = new[closer]
-                merged[-1] = (prev0, max(prev1, col1), keep_metre, keep)
+            for span0, span1, indices in spans:
+                starts = np.array([items[j][0] for j in indices], np.int64)
+                ends = np.array([items[j][1] for j in indices], np.int64)
+                metres = np.array([items[j][2] for j in indices], np.int32)
+                lengths = ends - starts
+                total = int(lengths.sum())
+                # the columns of every run laid end to end: a run's cells are its
+                # own columns, not an offset into the span, so overlapping runs
+                # keep their columns instead of drifting
+                cols = np.repeat(starts, lengths) + (
+                    np.arange(total) - np.repeat(np.cumsum(lengths) - lengths,
+                                                 lengths))
+                metre = np.repeat(metres, lengths)
+                cx = x0 + (cols + 0.5) * cell
+                signed = ((cx - pts[metre, 0]) * normal[metre, 0]
+                          + (cy - pts[metre, 1]) * normal[metre, 1]
+                          ).astype(np.float32)
+                order = np.argsort(np.abs(signed), kind="stable")
+                kept, first = np.unique(cols[order], return_index=True)
+                chosen = order[first]
+                merged.append((int(span0), int(span1),
+                              metre[chosen].astype(np.int32),
+                              signed[chosen]))
             out[row] = merged
         return out
-
     def _cell(self, x, y):
         """(row key, run index, position in the run, column) of the cell covering
         (x, y), or None when the surface does not reach it."""

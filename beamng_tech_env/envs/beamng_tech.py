@@ -303,8 +303,12 @@ class BeamNGTechEnv(BeamNGBaseEnv):
             # tcom vehicles spawn in neutral with the handbrake on; release it
             # and hand the car over in neutral (the policy shifts for itself)
             self._release_parking_brake()
-        time.sleep(1)
-        if not self.free_driving:
+        if self.free_driving:
+            # the game runs freely in human/AI mode, so the car needs a moment
+            # of real time to settle before the first step reads it; in stepped
+            # mode the physics is paused and waiting buys nothing
+            time.sleep(1)
+        else:
             self.driver.pause()
         if self.ai_mode:
             self._start_ai()
