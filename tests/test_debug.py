@@ -747,14 +747,14 @@ def test_render_frame_paints_the_3d_road_view_where_the_bev_was():
     ribbon and the car's box, not the top-down grid."""
     from beamng_tech_env.core.render3d import _SKY
     L = make_layout(960)
-    quads = [[[x, 4.0, 0.0], [x, -4.0, 0.0], [x + 10.0, -4.0, 0.0],
-              [x + 10.0, 4.0, 0.0]] for x in range(-20, 30, 10)]
-    view = {"quads": np.array(quads),
+    edges = np.array([[[x, 4.0, 0.0], [x, -4.0, 0.0]]
+                      for x in range(-20, 30, 10)])
+    view = {"edges": edges,
             "ego": np.array([[2.3, 0.95, 0.0], [2.3, 0.95, 1.38],
                              [2.3, -0.95, 1.38], [2.3, -0.95, 0.0],
                              [-2.3, 0.95, 0.0], [-2.3, 0.95, 1.38],
                              [-2.3, -0.95, 1.38], [-2.3, -0.95, 0.0]]),
-            "segments": len(quads)}
+            "segments": len(edges) - 1}
     bev = np.full((1, BEV_N, BEV_N), 128, np.uint8)
     frame = _render_frame(cv2, _payload(bev=bev, view3d=view), make_traces(), L)
     sky = np.array(_SKY, np.uint8)
@@ -765,10 +765,46 @@ def test_render_frame_paints_the_3d_road_view_where_the_bev_was():
     assert (frame[:L.bev_px, :L.bev_px] != sky).sum(axis=2).max() > 0
     # and the payload keeps the shapes the renderer needs
     payload = _payload_from(_obs(bev=bev), None, 0.0, bev, view3d=view)
-    assert payload["view3d"]["quads"].shape == (len(quads), 4, 3)
+    assert payload["view3d"]["points"].shape == (len(edges), 2, 3)
     assert payload["view3d"]["ego"].shape == (8, 3)
-    assert payload["view3d"]["segments"] == len(quads)
+    assert payload["view3d"]["segments"] == len(edges) - 1
     assert _payload_from(_obs(bev=bev), None, 0.0, bev)["view3d"] is None
+
+
+def test_the_3d_view_draws_the_beam_reads():
+    """In 3D mode the rays the model is handed are drawn over the road, with their
+    bearings starting at the direction the car is travelling rather than its nose."""
+    from beamng_tech_env.core.constants import BEAM_ANGLES, N_BEAMS
+    from beamng_tech_env.core.world import RoadSpine
+    from beamng_tech_env.debug import _beam_dists, _beam_rays
+    from beamng_tech_env.wrappers import road3d_channel
+
+    L = make_layout(960)
+    xs = list(range(-15, 61, 5))
+    edges = RoadSpine([[x, 0.0, 0.0] for x in xs], [4.0] * len(xs)).margins()
+    channel = road3d_channel({"edges": edges})
+    ego = np.array([[2.3, 0.95, 0.0], [2.3, 0.95, 1.38], [2.3, -0.95, 1.38],
+                    [2.3, -0.95, 0.0], [-2.3, 0.95, 0.0], [-2.3, 0.95, 1.38],
+                    [-2.3, -0.95, 1.38], [-2.3, -0.95, 0.0]])
+    travel = np.array([0.0, 1.0, 0.0])  # the car is sliding sideways
+    view = {"edges": edges, "ego": ego, "travel": travel,
+            "segments": len(edges) - 1}
+    payload = _payload_from({"road3d": channel}, None, 0.0, None, view3d=view)
+    assert payload["road3d"].shape == channel.shape
+    dists = _beam_dists(payload)
+    assert dists.shape == (N_BEAMS,)
+    # the beam down the travel direction leaves the road at its 4 m margin
+    ahead = int(np.argmin(np.abs(BEAM_ANGLES)))
+    assert dists[ahead] == pytest.approx(4.0)
+    rays = _beam_rays(dists, travel)
+    assert rays.shape == (N_BEAMS, 2, 3)
+    assert np.all(rays[:, 0] == 0.0)
+    assert np.allclose(np.linalg.norm(rays[:, 1], axis=1), dists)
+    # the rays change the picture; with no road channel there is nothing to draw
+    plain = dict(payload, road3d=None)
+    assert _beam_dists(plain) is None
+    assert not np.array_equal(_render_frame(cv2, payload, make_traces(), L),
+                             _render_frame(cv2, plain, make_traces(), L))
 
 
 def test_the_window_reads_3d_mode_off_the_env_chain():

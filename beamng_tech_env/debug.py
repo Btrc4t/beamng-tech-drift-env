@@ -39,11 +39,12 @@ from beamng_tech_env.core.constants import (
     BEV_SIDE_CUT,
     LIDAR_MAX_DIST,
     MAX_GEAR,
+    N_BEAMS,
     SPEED_TOLERANCE,
     STEERING_AXES,
     pedals_from_action,
 )
-from beamng_tech_env.wrappers import BEAM_ANGLES, bev_to_beams
+from beamng_tech_env.wrappers import BEAM_ANGLES, bev_to_beams, road3d_to_beams
 
 __all__ = ["DebugWindow", "DebugWindowWrapper", "make_layout"]
 
@@ -250,21 +251,71 @@ def _draw_spine(cv2, img, spine, L):
                    cv2.LINE_AA)
 
 
-def _draw_view3d(cv2, frame, view, L):
+def _beam_dists(p):
+    """The beam readings the window draws, in metres, one per bearing.
+
+    They are the rays the policy is handed when the observation carries them
+    (``--beams``); a policy that carries the road as geometry has no beams of its
+    own, so they are read off that road's footprint - the same readings a beams
+    teacher is fed from a road-geometry student. Failing both, they are the LiDAR
+    BEV's own. A frame stack keeps its newest frame last, so what is drawn is the
+    current reading. None when there is neither a beams channel, a road nor a grid
+    to trace rays on.
+    """
+    beams = p.get("beams")
+    if beams is not None:
+        return np.asarray(beams, float).reshape(-1, N_BEAMS)[-1] * LIDAR_MAX_DIST
+    road = p.get("road3d")
+    if road is not None:
+        pts = np.asarray(road, float)
+        # the margin points are in the car's frame while the bearings start at the
+        # direction the car is travelling, so the view's travel direction is what
+        # turns one into the other
+        return road3d_to_beams(pts[..., -3:],
+                               (p.get("view3d") or {}).get("travel")) * LIDAR_MAX_DIST
+    bev = p.get("bev")
+    if bev is not None and bev.shape[-2:] == (BEV_N, BEV_N):
+        return bev_to_beams(bev) * LIDAR_MAX_DIST
+    return None
+
+
+def _beam_rays(dists, travel=None):
+    """Each reading as a ``(start, end)`` pair in car-frame metres: the bearing the
+    beam points along, measured from ``travel`` (the direction the car is going),
+    out to the distance it reports."""
+    ang = np.deg2rad(BEAM_ANGLES)
+    t = np.asarray(travel, float)[:2] if travel is not None else np.array([1.0, 0.0])
+    norm = np.linalg.norm(t)
+    if norm < 1e-9:
+        t = np.array([1.0, 0.0])
+    else:
+        t = t / norm
+    ux = np.cos(ang) * t[0] - np.sin(ang) * t[1]
+    uy = np.cos(ang) * t[1] + np.sin(ang) * t[0]
+    ends = np.stack([ux * dists, uy * dists, np.zeros(len(dists))], axis=1)
+    return np.stack([np.zeros_like(ends), ends], axis=1)
+
+
+def _draw_view3d(cv2, frame, view, L, beams=None):
     """The 3D road view in the panel the BEV would occupy.
 
-    ``view`` is the rig's road_spine_view dict: the road as the quads its margin
-    points make, and the ego box's corners, both in the car's own frame with the
+    ``view`` is the rig's road_spine_view dict: the road as the margin points of
+    its waypoints and the ego box's corners, both in the car's own frame with the
     middle of the box's bottom face at the origin, level with the road surface at
     the car. They are rasterized from a camera behind and above the car aimed along
     the direction it is travelling, so the panel shows the road as the model sees
     it: a ribbon of connected quads tilting with the bank, with the car's bounding
-    box standing on it and turned by its drift angle.
+    box standing on it and turned by its drift angle. Waypoints carrying no road -
+    the empty slots of the fixed-size channel - are left out, so the ribbon stops
+    where the road does instead of running back through the car. ``beams`` is the
+    ``(N, 2, 3)`` start and end point of every beam ray, drawn over the road so the
+    readings the model is handed are visible, not just the surface they run along.
     """
-    frame[:L.bev_px, :L.bev_px] = render3d.render_view(cv2, view["quads"],
-                                                       view["ego"],
-                                                       L.bev_px, L.bev_px,
-                                                       view.get("travel"))
+    points = view.get("points")
+    if points is None:
+        points = view.get("edges", view.get("quads"))
+    frame[:L.bev_px, :L.bev_px] = render3d.render_view(
+        cv2, points, view["ego"], L.bev_px, L.bev_px, view.get("travel"), beams)
 
 
 def _draw_ego_box(cv2, img, box, L):
@@ -454,21 +505,6 @@ def _draw_panel(cv2, frame, p, traces, L):
     # how sharply the road bends over the stretch of route just ahead of the
     # car (see rig.route_turn_ahead); --- when there is no route
     turn_text = f"{turn:+6.1f} deg" if turn is not None else "   ---"
-    spine = p.get("spine")
-    # the vector road model the world is made of: how many nodes describe the
-    # stretch of route the BEV sees, and how wide the road is along it
-    if spine:
-        sp_text = f"{spine['segments'] + 1} nodes / {spine['segments']} quads"
-    else:
-        sp_text = "none"
-    box = p.get("ego_box")
-    if box is not None:
-        extents = (box[:, 0].max() - box[:, 0].min(),
-                   box[:, 1].max() - box[:, 1].min(),
-                   box[:, 2].max() - box[:, 2].min())
-        box_text = f"{extents[0]:.1f} x {extents[1]:.1f} x {extents[2]:.1f} m"
-    else:
-        box_text = "not measured"
     target = p.get("ideal_speed")
     if target is None:
         tg_text, tg_color = "   ---", (255, 255, 255)
@@ -493,8 +529,6 @@ def _draw_panel(cv2, frame, p, traces, L):
         (f"ONROAD  {or_text:>4s}", or_color),
         (f"ATTACK  {atk_text:>8s}", atk_color),
         (f"TURN    {turn_text:>9s}", (255, 255, 255)),
-        (f"SPINE   {sp_text}", _SPINE_COLOR),
-        (f"EGOBOX  {box_text}", _EGO_BOX_COLOR),
     )
     y = px(24)
     for text, color in lines:
@@ -596,29 +630,27 @@ def _render_frame(cv2, p, traces, L):
     road surface outlines and beams on the left, telemetry on the right) and
     return it as a uint8 BGR array."""
     frame = np.zeros((L.height, L.width, 3), np.uint8)
+    dists = _beam_dists(p)
     view = p.get("view3d")
     if view is not None:
         # in 3D mode the road model itself is the panel: the same quads the
         # observation carries, seen from a camera fixed above the car, instead
-        # of the top-down BEV they would be read as
-        _draw_view3d(cv2, frame, view, L)
-        _label(cv2, frame, "3D ROAD VIEW", 0, L)
+        # of the top-down BEV they would be read as, with the beam rays drawn
+        # over them so the readings the model is handed are visible on the road
+        # they were taken from
+        rays = (_beam_rays(dists, view.get("travel")) if dists is not None else None)
+        _draw_view3d(cv2, frame, view, L, rays)
+        _label(cv2, frame, "3D ROAD VIEW + BEAMS" if rays is not None
+               else "3D ROAD VIEW", 0, L)
     elif p["bev"] is not None:
-        # beam overlay: one ray per beam. The rays are the ones the policy is
-        # handed when the observation carries them (--beams), otherwise the
-        # LiDAR BEV's own
-        beams = p.get("beams")
-        if beams is not None:
-            dists = np.asarray(beams, float) * LIDAR_MAX_DIST
-        elif p["bev"].shape[-2:] == (BEV_N, BEV_N):
-            dists = bev_to_beams(p["bev"]) * LIDAR_MAX_DIST
-        else:
-            # a BEV the window has no grid to trace rays on: draw the image
-            # without the overlay rather than failing the frame
-            dists = []
-        _draw_bev(cv2, frame, p["bev"], dists, L, 0, p.get("road_outlines"),
-                  p.get("centerline"), p.get("waypoints"), p.get("road_surface"),
-                  p.get("bev_crop"), p.get("spine"), p.get("ego_box"))
+        # beam overlay: one ray per beam, from the beams the policy is handed
+        # (--beams), from the road it carries as geometry, or from the LiDAR BEV;
+        # the grid's own axes are the travel direction, so the bearings need no
+        # rotation here
+        _draw_bev(cv2, frame, p["bev"], dists if dists is not None else [], L, 0,
+                  p.get("road_outlines"), p.get("centerline"), p.get("waypoints"),
+                  p.get("road_surface"), p.get("bev_crop"), p.get("spine"),
+                  p.get("ego_box"))
         _label(cv2, frame, "LiDAR BEV", 0, L)
     _draw_panel(cv2, frame, p, traces, L)
     return frame
@@ -677,11 +709,13 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
         "ego_box": (np.asarray(ego_box, float)
                     if ego_box is not None and len(ego_box) == 8 else None),
         "view3d": (None if view3d is None else
-                   {"quads": np.asarray(view3d["quads"], float),
+                   {"points": np.asarray(view3d["edges"], float),
                     "ego": np.asarray(view3d["ego"], float),
                     "travel": np.asarray(view3d.get("travel"), float)
                     if view3d.get("travel") is not None else None,
                     "segments": int(view3d["segments"])}),
+        "road3d": (np.asarray(obs["road3d"], float)
+                   if obs.get("road3d") is not None else None),
         "bev_crop": crop if crop in ("half", "quarter") else None,
         "waypoints": (
             {"points": np.asarray(waypoints["points"], float),

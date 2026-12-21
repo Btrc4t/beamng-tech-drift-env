@@ -29,6 +29,7 @@ from beamng_tech_env.core.constants import (
     CAM_HEIGHT_M,
     CAM_LOOK_AHEAD_M,
     CAM_NEAR_M,
+    LIDAR_MAX_DIST,
 )
 from beamng_tech_env.core.world import BOX_FACES
 
@@ -43,6 +44,8 @@ _EGO_FACE = (70, 130, 210)
 _EGO_EDGE = (255, 255, 255)
 _SKY = (24, 26, 30)
 _DEPTH_LIGHT_M = 45.0  # (m) over how far the road dims with distance
+# the beam rays read the same way they do on the BEV panel: near red, far green
+_BEAM_DOT_PX = 2
 
 
 def camera_basis(height, travel=None):
@@ -141,7 +144,57 @@ def _faces(road, ego):
     return faces
 
 
-def render_view(cv2, road, ego, width, height, travel=None):
+def _clip_segment(cam, near):
+    """The part of a two-point ray in front of ``near``, as camera coordinates.
+
+    ``cam`` is the ray's ``(start, end)`` in ``(depth, right, up)`` camera space.
+    A ray that starts behind the eye (a beam pointing at the car from behind) is
+    cut where it crosses the near plane, so it still shows the stretch of it the
+    camera can see; a ray entirely behind it is dropped.
+    """
+    start, end = cam[0], cam[1]
+    d0, d1 = float(start[0]), float(end[0])
+    if d0 < near and d1 < near:
+        return None
+    if d0 < near:
+        t = (near - d0) / (d1 - d0)
+        return np.stack([start + t * (end - start), end])
+    if d1 < near:
+        t = (d1 - near) / (d1 - d0)
+        return np.stack([start, end + t * (start - end)])
+    return cam
+
+
+def _beam_color(dist):
+    """Near readings red, far ones green, the same ramp the BEV panel's rays use."""
+    t = min(max(float(dist) / LIDAR_MAX_DIST, 0.0), 1.0)
+    return (0, int(255 * t), int(255 * (1.0 - t)))
+
+
+def _draw_beams(cv2, img, beams, eye, forward, right, up, focal, cx, cy):
+    """Each beam's reading as a ray out of the car, drawn on top of the scene.
+
+    ``beams`` is ``(N, 2, 3)``: the start and end point of every ray in car-frame
+    metres. The rays are drawn last so they read over the road and the car: they
+    are the readings the policy is handed, not geometry in the scene, and a beam
+    cut short shows as a dot where it stops instead of a line that runs on.
+    """
+    for start, end in np.asarray(beams, float):
+        rel = np.stack([start - eye, end - eye], axis=0)
+        cam = np.stack([rel @ forward, rel @ right, rel @ up], axis=1)
+        seg = _clip_segment(cam, CAM_NEAR_M)
+        if seg is None:
+            continue
+        color = _beam_color(np.linalg.norm(end - start))
+        p0 = (int(round(cx + focal * seg[0][1] / seg[0][0])),
+             int(round(cy - focal * seg[0][2] / seg[0][0])))
+        p1 = (int(round(cx + focal * seg[1][1] / seg[1][0])),
+             int(round(cy - focal * seg[1][2] / seg[1][0])))
+        cv2.line(img, p0, p1, color, 1, cv2.LINE_AA)
+        cv2.circle(img, p1, _BEAM_DOT_PX, color, -1, cv2.LINE_AA)
+
+
+def render_view(cv2, road, ego, width, height, travel=None, beams=None):
     """Rasterize the road ribbon and the ego box from the car's camera.
 
     ``road`` is either the ``(K, 2, 3)`` margin points of the spine or the
@@ -149,10 +202,11 @@ def render_view(cv2, road, ego, width, height, travel=None):
     into segments by :func:`quads_from_points`, which leaves the empty waypoints
     out. ``ego`` is the car's ``(8, 3)`` corners and ``travel`` the unit direction
     the car is going, which the camera is aimed along (the heading when it is
-    omitted). Returns a ``(height, width, 3)`` uint8 BGR image: each face
-    projected with its own depth, painted far-to-near, with the road margins
-    stroked so the chain of segments reads as one connected surface rather than a
-    scatter of trapezoids.
+    omitted). ``beams``, when given, is ``(N, 2, 3)`` - the start and end point of
+    every beam ray in car-frame metres - drawn after everything else. Returns a
+    ``(height, width, 3)`` uint8 BGR image: each face projected with its own depth,
+    painted far-to-near, with the road margins stroked so the chain of segments
+    reads as one connected surface rather than a scatter of trapezoids.
     """
     road = np.asarray(road, float) if road is not None else np.zeros((0, 4, 3))
     if road.ndim != 3 or road.shape[0] == 0:
@@ -200,4 +254,6 @@ def render_view(cv2, road, ego, width, height, travel=None):
         pts = pts.reshape(-1, 1, 2)
         cv2.fillPoly(img, [pts], color)
         cv2.polylines(img, [pts], True, _EGO_EDGE, 1, cv2.LINE_AA)
+    if beams is not None:
+        _draw_beams(cv2, img, beams, eye, forward, right, up, focal, cx, cy)
     return img

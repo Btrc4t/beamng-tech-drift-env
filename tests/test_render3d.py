@@ -101,6 +101,35 @@ def test_the_car_is_drawn_over_the_road_under_it():
     assert (on_ego & changed).sum() > 500
 
 
+def test_the_beam_readings_are_drawn_as_rays_out_of_the_car():
+    """Every beam reading is a ray from the car painted over the road: the picture
+    changes where the rays run, the tip of a ray lands where its end point projects
+    to, and a ray wholly behind the eye is not drawn at all."""
+    size = 540
+    beams = np.array([[[0.0, 0.0, 0.0], [30.0, 0.0, 0.0]],
+                      [[0.0, 0.0, 0.0], [0.0, 6.0, 0.0]],
+                      [[0.0, 0.0, 0.0], [-30.0, 0.0, 0.0]]])
+    lit = render_view(cv2, _road(), _EGO, size, size, None, beams)
+    bare = render_view(cv2, _road(), _EGO, size, size)
+    changed = (lit != bare).all(axis=2)
+    assert changed.sum() > 30
+
+    eye, forward, right, up, focal = camera_basis(size)
+
+    def pixel(point):
+        rel = np.asarray(point, float) - eye
+        depth = float(rel @ forward)
+        return (int(round(size / 2.0 + focal * (rel @ right) / depth)),
+                int(round(size / 2.0 - focal * (rel @ up) / depth)))
+
+    tip = pixel([30.0, 0.0, 0.0])
+    assert changed[max(tip[1] - 3, 0):tip[1] + 4,
+                   max(tip[0] - 3, 0):tip[0] + 4].any()
+    np.testing.assert_array_equal(
+        render_view(cv2, _road(), _EGO, size, size, None,
+                   [[[-20.0, 0.0, 0.0], [-30.0, 0.0, 0.0]]]), bare)
+
+
 def test_distance_shrinks_a_road_point_toward_the_horizon():
     """The far end of a straight road converges toward the middle of the panel
     while the near end spreads out - the perspective the renderer is meant to
