@@ -21,7 +21,6 @@ from beamngpy.logging import BNGDisconnectedError, BNGError, BNGValueError
 
 from beamng_tech_env.core.constants import (
     AI_ARCADE_CHECK_STEPS,
-    CAR_LIVERY,
     CAR_PAINTS,
     DEFAULT_LEVEL,
     DEFAULT_STEERING_WHEEL_LOCK,
@@ -499,14 +498,14 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         return end, points
 
     def _paint_car(self):
-        """Put this episode's paint on the spawned car: the greys in
-        ``CAR_PAINTS`` and the plain livery in ``CAR_LIVERY``. The livery is a
-        part, so it can only be changed while the scenario is running; the
-        colours are also handed to the vehicle at spawn, so a failure here
-        leaves the car painted as it was spawned.
+        """Put this episode's paint on the spawned car. The palettes are also
+        handed to the vehicle at spawn, so a failure here only means the car
+        keeps the colours it came with; the paint design (livery) is never
+        changed, since the game can only equip a part by respawning the car,
+        which ends the connection mid-scenario.
         """
         try:
-            paint_car(self.beamng, CAR_PAINTS, CAR_LIVERY)
+            paint_car(self.beamng, CAR_PAINTS)
         except Exception as exc:
             _dbg(f"reset: car repaint failed: {exc}")
 

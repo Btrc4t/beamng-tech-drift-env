@@ -18,7 +18,6 @@ from beamngpy import BeamNGpy, Scenario
 from beamngpy.logging import BNGDisconnectedError, BNGError, BNGValueError
 
 from beamng_tech_env.core.constants import (
-    CAR_LIVERY,
     CAR_PAINTS,
     FINAL_RECOVERY_WAIT,
     MAX_HANG_RECOVERIES,
@@ -460,24 +459,25 @@ class GameDriver:
             self.window = None
 
 
-def paint_car(bng, paints=CAR_PAINTS, livery=CAR_LIVERY):
+def paint_car(bng, paints=CAR_PAINTS):
     """Repaint the player car in the running game.
 
     ``paints``: the game's three palettes (body, trim, details) as
-    ``(red, green, blue, metallic)`` quadruples in 0..1. ``livery``: the paint
-    design to equip, given as the skin name the model's "Paint Design" slot
-    takes (the game resolves it to ``<model>_skin_<livery>``); "" takes the
-    livery graphics off, and a model with no such slot is left as it came. A
-    single ``QueueLuaCommandGE`` round trip, best-effort: a failure only means
-    the car keeps the paint it spawned with.
-    """
-    from beamngpy.connection.comm_base import CommBase
+    ``(red, green, blue, metallic)`` quadruples in 0..1.
 
+    Only the colours are touched here. The paint design (the livery) is a part,
+    and the game can only change a part by respawning the vehicle - doing that
+    mid-scenario ends the tcom connection, so the car keeps whatever paint design
+    its part config equips. The drift setup's livery is a colourable one, so the
+    palettes above are what shows on it.
+
+    The chunk is sent without waiting for the game to answer: the same palettes
+    are handed to the vehicle when it spawns, so a repaint that never lands only
+    means the car keeps the colours it came with, and the reset never stops for
+    a round trip.
+    """
     chunk = ["if not core_vehicle_colors then",
              "  extensions.load('core_vehicle_colors')",
-             "end",
-             "if not core_vehicle_partmgmt then",
-             "  extensions.load('core_vehicle_partmgmt')",
              "end",
              "local veh = be:getPlayerVehicle(0)",
              "if not veh then return end"]
@@ -485,14 +485,6 @@ def paint_car(bng, paints=CAR_PAINTS, livery=CAR_LIVERY):
         r, g, b, metallic = (float(c) for c in paint)
         chunk.append(f"core_vehicle_colors.setVehicleColor({i}, "
                      f"'{r} {g} {b} {metallic} 0 0 0 0', veh:getID())")
-    if livery:
-        # setSkin needs the config's part tree, and quietly returns for a
-        # model that has no livery part under that name
-        chunk.append("local cfg = core_vehicle_partmgmt.getConfig()")
-        chunk.append("if cfg and cfg.partsTree then")
-        chunk.append(f"  core_vehicle_partmgmt.setSkin('{livery}')")
-        chunk.append("end")
     chunk.append("return true")
-    CommBase._send_recv(
-        bng.connection, "QueueLuaCommandGE", chunk="\n".join(chunk) + "\n",
-        resp=True)
+    bng.connection.send(dict(type="QueueLuaCommandGE",
+                             chunk="\n".join(chunk) + "\n", resp=False))
