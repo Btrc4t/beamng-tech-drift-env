@@ -74,6 +74,12 @@ def main():
     parser.add_argument("--debug-window", action="store_true",
                         help="show a live cv2 debug window (BEV + beams + "
                              "telemetry) on this host")
+    parser.add_argument("--road-3d", action="store_true",
+                        help="add the road the route runs on to every observation "
+                             "as geometry (the road3d channel: the route's "
+                             "waypoints, each carrying its left and right road "
+                             "margin point in the car's frame), computed on this "
+                             "host so it crosses the network with the obs")
     parser.add_argument("--distance-cap-kmh", type=float, default=None,
                         help="the speed (kph) beyond which the route-progress "
                              "reward stops growing (default 50; 0 removes the "
@@ -131,7 +137,8 @@ def main():
                               idle_spawn_chance=args.idle_spawn_chance,
                               off_road_termination=not args.no_off_road_termination,
                               off_road_mult=args.off_road_mult,
-                              route_walk=args.route_walk)
+                              route_walk=args.route_walk,
+                              road3d=args.road_3d)
     log(f"serving the env on {ip}:{zmq_port}"
         + (" (debug window on)" if args.debug_window else "")
         + " (Ctrl+C to stop)")

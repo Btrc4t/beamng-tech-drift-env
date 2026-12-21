@@ -17,6 +17,7 @@ from beamng_tech_env.core.constants import (
     ALLOWED_GEARS,
     BEV_HALF,
     BEV_N,
+    LIDAR_MAX_DIST,
     STEERING_AXES,
     gear_to_action,
 )
@@ -24,6 +25,8 @@ from beamng_tech_env.debug import (
     _CENTERLINE_COLOR,
     _ROUTE_SURFACE_ALPHA,
     _ROUTE_SURFACE_COLOR,
+    _SPINE_ALPHA,
+    _SPINE_COLOR,
     _TRACE_SPECS,
     PANEL_MIN_W,
     TRACE_LEN,
@@ -31,6 +34,7 @@ from beamng_tech_env.debug import (
     DebugWindowWrapper,
     _crop_regions,
     _env_bev_crop,
+    _env_wants_3d,
     _full_bev,
     _payload_from,
     _render_frame,
@@ -464,6 +468,39 @@ def test_render_frame_paints_the_route_surface():
                                   np.full(3, 128))
 
 
+def test_render_frame_paints_the_spine_and_the_egobox():
+    """The vector road and the car's bounding box are drawn on the BEV panel: the
+    spine as a translucent fill plus its quad outlines, the car as a wire frame
+    whose top face is folded into the vertical axis."""
+    L = make_layout(960)
+    scale = L.bev_px / BEV_N
+    bev = np.full((1, BEV_N, BEV_N), 128, np.uint8)
+    spine = {"quads": np.array([[[10.0, 20.0], [10.0, 26.0], [30.0, 26.0],
+                                 [30.0, 20.0]]]),
+             "nodes": np.array([[10.0, 20.0], [30.0, 20.0]]),
+             "cells": np.zeros((BEV_N, BEV_N), np.uint8),
+             "segments": 1}
+    spine["cells"][10:30, 20:26] = 1
+    box = np.array([[2.0, 1.0, 0.0], [2.0, 1.0, 2.0], [2.0, -1.0, 2.0],
+                    [2.0, -1.0, 0.0], [-2.0, 1.0, 0.0], [-2.0, 1.0, 2.0],
+                    [-2.0, -1.0, 2.0], [-2.0, -1.0, 0.0]])
+    frame = _render_frame(cv2, _payload(bev=bev, spine=spine, ego_box=box),
+                          make_traces(), L)
+    color = np.array(_SPINE_COLOR, int)
+    inside = frame[int(20 * scale), int(23 * scale)].astype(int)
+    blended = (1.0 - _SPINE_ALPHA) * 128 + _SPINE_ALPHA * color
+    assert np.abs(inside - blended).max() <= 2
+    # the car sits at the grid centre; the box's top face reaches up the panel
+    px_per_m = L.bev_px / (2.0 * LIDAR_MAX_DIST)
+    top_y = int((LIDAR_MAX_DIST - 2.0) * px_per_m)
+    row = frame[top_y, int((LIDAR_MAX_DIST - 1.0) * px_per_m)].astype(int)
+    assert not np.array_equal(row, np.full(3, 128))
+    # without them the panel is the plain BEV
+    plain = _render_frame(cv2, _payload(bev=bev), make_traces(), L)
+    np.testing.assert_array_equal(plain[int(20 * scale), int(23 * scale)],
+                                  np.full(3, 128))
+
+
 def test_render_frame_road_outlines():
     L = make_layout(960)
     bev = np.full((1, BEV_N, BEV_N), 128, np.uint8)
@@ -631,6 +668,30 @@ def test_wrapper_extras_use_rig():
         def route_turn_ahead(self, span=None, s=None):
             return 28.6
 
+        def road_spine_overlay(self):
+            return {"quads": np.array([[[10.0, 20.0], [10.0, 26.0],
+                                        [30.0, 26.0], [30.0, 20.0]]]),
+                    "nodes": np.array([[10.0, 20.0], [30.0, 20.0]]),
+                    "cells": np.zeros((BEV_N, BEV_N), np.uint8),
+                    "segments": 1}
+
+        def ego_box_overlay(self):
+            return np.array([[3.0, 1.0, 0.0], [3.0, 1.0, 1.5], [3.0, -1.0, 1.5],
+                            [3.0, -1.0, 0.0], [-3.0, 1.0, 0.0],
+                            [-3.0, 1.0, 1.5], [-3.0, -1.0, 1.5],
+                            [-3.0, -1.0, 0.0]])
+
+        def road_spine_view(self):
+            return {"edges": np.array([[[0.0, 4.0, 0.0], [0.0, -4.0, 0.0]],
+                                        [[20.0, 4.0, 0.0], [20.0, -4.0, 0.0]]]),
+                    "quads": np.array([[[0.0, 4.0, 0.0], [0.0, -4.0, 0.0],
+                                        [20.0, -4.0, 0.0], [20.0, 4.0, 0.0]]]),
+                    "ego": np.array([[2.3, 0.95, 0.0], [2.3, 0.95, 1.38],
+                                     [2.3, -0.95, 1.38], [2.3, -0.95, 0.0],
+                                     [-2.3, 0.95, 0.0], [-2.3, 0.95, 1.38],
+                                     [-2.3, -0.95, 1.38], [-2.3, -0.95, 0.0]]),
+                    "segments": 1}
+
     env = _FakeEnv()
     env.rig = _Rig()
     wrapped = DebugWindowWrapper(env)
@@ -639,7 +700,7 @@ def test_wrapper_extras_use_rig():
         # flag come from the rig
         obs = {k: v for k, v in env._obs().items() if k != "bev"}
         bev, outlines, centerline, cl_dist, on_road, waypoints, atk, \
-            turn_ahead, surface = wrapped._extras(obs)
+            turn_ahead, surface, spine, ego_box, view3d = wrapped._extras(obs)
         assert bev is env.rig._last_bev
         assert outlines is not None and len(outlines) == 1
         assert outlines[0][1] is True
@@ -652,9 +713,13 @@ def test_wrapper_extras_use_rig():
         assert atk == 12.5
         assert turn_ahead == 28.6
         assert surface is not None and surface.sum() == 400
+        assert spine is not None and spine["quads"].shape == (1, 4, 2)
+        assert ego_box is not None and ego_box.shape == (8, 3)
+        # the window is not in 3D mode, so the road view is not asked for
+        assert view3d is None
         # an obs that carries the BEV: the BEV from the obs, the rest from the rig
         bev2, outlines2, centerline2, cl_dist2, on_road2, waypoints2, atk2, \
-            turn_ahead2, surface2 = wrapped._extras(env._obs())
+            turn_ahead2, surface2, spine2, ego_box2, _ = wrapped._extras(env._obs())
         assert bev2 is not None
         assert len(outlines2) == len(outlines)
         np.testing.assert_allclose(outlines2[0][0], outlines[0][0])
@@ -668,5 +733,47 @@ def test_wrapper_extras_use_rig():
                                       waypoints["state"])
         assert atk2 == atk
         assert turn_ahead2 == turn_ahead
+        assert spine2 is not None and spine2["segments"] == spine["segments"]
+        np.testing.assert_allclose(spine2["quads"], spine["quads"])
+        np.testing.assert_array_equal(spine2["cells"], spine["cells"])
+        assert ego_box2 is not None and ego_box2.shape == (8, 3)
+        np.testing.assert_allclose(ego_box2, ego_box)
     finally:
         wrapped.close()
+
+
+def test_render_frame_paints_the_3d_road_view_where_the_bev_was():
+    """With a 3D road payload, the left panel is the perspective view of the
+    ribbon and the car's box, not the top-down grid."""
+    from beamng_tech_env.core.render3d import _SKY
+    L = make_layout(960)
+    quads = [[[x, 4.0, 0.0], [x, -4.0, 0.0], [x + 10.0, -4.0, 0.0],
+              [x + 10.0, 4.0, 0.0]] for x in range(-20, 30, 10)]
+    view = {"quads": np.array(quads),
+            "ego": np.array([[2.3, 0.95, 0.0], [2.3, 0.95, 1.38],
+                             [2.3, -0.95, 1.38], [2.3, -0.95, 0.0],
+                             [-2.3, 0.95, 0.0], [-2.3, 0.95, 1.38],
+                             [-2.3, -0.95, 1.38], [-2.3, -0.95, 0.0]]),
+            "segments": len(quads)}
+    bev = np.full((1, BEV_N, BEV_N), 128, np.uint8)
+    frame = _render_frame(cv2, _payload(bev=bev, view3d=view), make_traces(), L)
+    sky = np.array(_SKY, np.uint8)
+    # the road is painted low in the panel, the sky above the horizon is empty
+    assert not np.array_equal(frame[L.bev_px - 10, L.bev_px // 2], sky)
+    assert np.array_equal(frame[8, L.bev_px // 2], sky)
+    # the grid the BEV would have drawn is gone from that panel
+    assert (frame[:L.bev_px, :L.bev_px] != sky).sum(axis=2).max() > 0
+    # and the payload keeps the shapes the renderer needs
+    payload = _payload_from(_obs(bev=bev), None, 0.0, bev, view3d=view)
+    assert payload["view3d"]["quads"].shape == (len(quads), 4, 3)
+    assert payload["view3d"]["ego"].shape == (8, 3)
+    assert payload["view3d"]["segments"] == len(quads)
+    assert _payload_from(_obs(bev=bev), None, 0.0, bev)["view3d"] is None
+
+
+def test_the_window_reads_3d_mode_off_the_env_chain():
+    from beamng_tech_env.wrappers import Road3DWrapper
+    env = _FakeEnv()
+    assert _env_wants_3d(env) is False
+    assert _env_wants_3d(Road3DWrapper(env)) is True
+    assert _env_wants_3d(Road3DWrapper(_FakeEnv())) is True

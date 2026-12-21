@@ -1,0 +1,194 @@
+"""The 3D view's maths and its rasterizer, without a game or a display.
+
+``camera_basis`` builds the camera in the car frame, ``_clip_near`` cuts faces
+at the near plane, and ``render_view`` projects the road quads and the ego box
+and paints them far-to-near. The tests check the geometry (perspective, depth
+order, what falls outside the view) and that a frame is cheap enough to draw
+every tick.
+"""
+import time
+
+import numpy as np
+import pytest
+
+from beamng_tech_env.core.constants import CAM_BACK_M, CAM_HEIGHT_M, CAM_LOOK_AHEAD_M, CAM_NEAR_M
+from beamng_tech_env.core.render3d import _SKY, _clip_near, camera_basis, render_view
+from beamng_tech_env.core.world import RoadSpine
+
+cv2 = pytest.importorskip("cv2")
+
+# an ego box standing on the origin plane: 4.6 m long, 1.9 wide, 1.38 tall
+_EGO = np.array([[2.3, 0.95, 0.0], [2.3, 0.95, 1.38], [2.3, -0.95, 1.38],
+                 [2.3, -0.95, 0.0], [-2.3, 0.95, 0.0], [-2.3, 0.95, 1.38],
+                 [-2.3, -0.95, 1.38], [-2.3, -0.95, 0.0]], float)
+
+
+def _road(width=8.0, ahead=60.0, behind=20.0, step=5.0):
+    """A flat ribbon of quads running along +x, ``width`` wide, at z = 0."""
+    quads = []
+    s = -behind
+    while s + step <= ahead:
+        quads.append([[s, width / 2, 0], [s, -width / 2, 0],
+                      [s + step, -width / 2, 0], [s + step, width / 2, 0]])
+        s += step
+    return np.asarray(quads, float)
+
+
+def test_camera_sits_behind_and_above_the_car_and_is_orthonormal():
+    eye, forward, right, up, focal = camera_basis(540)
+    np.testing.assert_allclose(eye, [-CAM_BACK_M, 0.0, CAM_HEIGHT_M], atol=1e-9)
+    for axis in (forward, right, up):
+        assert np.linalg.norm(axis) == pytest.approx(1.0)
+    assert abs(float(np.dot(forward, right))) < 1e-9
+    assert abs(float(np.dot(forward, up))) < 1e-9
+    assert abs(float(np.dot(right, up))) < 1e-9
+    assert np.dot(right, np.cross(forward, up)) == pytest.approx(1.0)
+    assert focal > 0
+
+
+def test_a_face_behind_the_camera_is_cut_or_dropped():
+    behind = np.array([[-5.0, 0.0, 0.0], [-5.0, 1.0, 0.0], [-4.0, 1.0, 0.0]])
+    assert _clip_near(behind, CAM_NEAR_M).shape[0] < 3
+    straddling = np.array([[-1.0, 0.0, 0.0], [-1.0, 2.0, 0.0],
+                          [3.0, 2.0, 0.0], [3.0, 0.0, 0.0]])
+    clipped = _clip_near(straddling, CAM_NEAR_M)
+    assert clipped.shape[0] >= 3
+    assert clipped[:, 0].min() >= CAM_NEAR_M - 1e-9
+
+
+def test_nothing_in_the_world_leaves_the_panel_empty():
+    img = render_view(cv2, np.empty((0, 4, 3)), None, 320, 240)
+    assert img.shape == (240, 320, 3)
+    np.testing.assert_array_equal(img, np.full((240, 320, 3), _SKY, np.uint8))
+
+
+def _painted(img):
+    """The pixels that are not the empty-sky background, as a (height, width) bool."""
+    return (img != np.array(_SKY, np.uint8)).all(axis=2)
+
+
+def test_the_road_and_the_car_are_both_painted():
+    img = render_view(cv2, _road(), _EGO, 540, 540)
+    painted = _painted(img)
+    assert painted.sum() > 5000
+    # the ribbon fills the lower part of the panel: a point straight down from
+    # the camera is well below the picture's middle
+    assert painted[img.shape[0] - 20, img.shape[1] // 2]
+    # the empty sky above the horizon stays sky
+    assert not painted[0, img.shape[1] // 2]
+
+
+def test_the_car_is_drawn_over_the_road_under_it():
+    """Painter's order: the ego box is nearer than the road, so the road does not
+    hide the car where the two overlap."""
+    img = render_view(cv2, _road(), _EGO, 540, 540)
+    plain = render_view(cv2, _road(), None, 540, 540)
+    on_ego = _painted(render_view(cv2, np.empty((0, 4, 3)), _EGO, 540, 540))
+    changed = (img != plain).all(axis=2)
+    assert changed.sum() > 500
+    assert (on_ego & changed).sum() > 500
+
+
+def test_distance_shrinks_a_road_point_toward_the_horizon():
+    """The far end of a straight road converges toward the middle of the panel
+    while the near end spreads out - the perspective the renderer is meant to
+    give the flat ribbon."""
+    quads = np.array([[[2.0, 4.0, 0.0], [2.0, -4.0, 0.0],
+                       [6.0, -4.0, 0.0], [6.0, 4.0, 0.0]],
+                      [[50.0, 4.0, 0.0], [50.0, -4.0, 0.0],
+                       [54.0, -4.0, 0.0], [54.0, 4.0, 0.0]]])
+    img = render_view(cv2, quads, None, 640, 640)
+    painted = _painted(img)
+    rows = np.nonzero(painted.any(axis=1))[0]
+    # the near quad paints much lower on the panel than the far one
+    assert rows.max() - rows.min() > 50
+
+
+def test_padding_a_short_road_draws_nothing_extra():
+    """Padding a spine by repeating its last waypoint makes quads with no area,
+    which must neither paint nor throw."""
+    spine = RoadSpine(np.array([[0.0, 0.0, 0.0], [12.0, 0.0, 0.0],
+                               [18.0, 0.0, 0.0]]), [4.0, 4.0, 4.0])
+    quads = spine.quads()
+    last = spine.margins()[-1]
+    degenerate = np.array([[last[0], last[1], last[1], last[0]]] * 20)
+    padded = np.concatenate([quads, degenerate], axis=0)
+    np.testing.assert_array_equal(render_view(cv2, padded, _EGO, 320, 320),
+                                  render_view(cv2, quads, _EGO, 320, 320))
+
+
+def test_a_frame_is_cheap_enough_to_render_every_tick():
+    road = _road(ahead=40.0, behind=20.0, step=1.5)
+    render_view(cv2, road, _EGO, 540, 540)  # warm up the cv2 path
+    start = time.perf_counter()
+    for _ in range(20):
+        render_view(cv2, road, _EGO, 540, 540)
+    per_frame = (time.perf_counter() - start) / 20
+    assert per_frame < 0.02, f"3D view took {per_frame * 1000:.1f} ms per frame"
+
+
+def test_the_camera_follows_the_travel_direction_not_the_nose():
+    """The view is aimed where the car is going, and the eye sits behind it along
+    that same direction, so a drifting car is seen turned in the picture."""
+    travel = np.array([0.0, 1.0, 0.0])  # the car is sliding to its own left
+    eye, forward, right, up, focal = camera_basis(540, travel)
+    np.testing.assert_allclose(eye, [-CAM_BACK_M * travel[0],
+                                     -CAM_BACK_M * travel[1], CAM_HEIGHT_M],
+                               atol=1e-9)
+    target = np.array([CAM_LOOK_AHEAD_M * travel[0], CAM_LOOK_AHEAD_M * travel[1],
+                       0.0])
+    np.testing.assert_allclose(forward, (target - eye) / np.linalg.norm(target - eye),
+                               atol=1e-9)
+    assert float(np.dot(eye, travel)) < 0.0  # the eye is behind the car
+    assert np.dot(eye, np.array([1.0, 0.0, 0.0])) == pytest.approx(0.0)
+    # a direction too small to be a direction falls back to the heading
+    np.testing.assert_allclose(camera_basis(540, [0.0, 0.0, 0.0])[1],
+                               camera_basis(540)[1], atol=1e-9)
+
+
+def test_the_view_runs_down_the_road_the_car_is_going_along():
+    """A ribbon ahead of the car, seen down its length, sits in the middle of the
+    panel; seen from the side it runs off to one edge of it."""
+    quads = np.array([[[x, -4.0, 0.0], [x, 4.0, 0.0], [x + 10.0, 4.0, 0.0],
+                       [x + 10.0, -4.0, 0.0]] for x in range(0, 40, 10)])
+
+    def painted_extent(travel):
+        img = render_view(cv2, quads, None, 640, 640, np.array(travel, float))
+        painted = _painted(img)
+        cols = np.nonzero(painted.any(axis=0))[0]
+        assert cols.size
+        return float(cols.mean()), int(painted.sum())
+
+    head_on = painted_extent([1.0, 0.0, 0.0])
+    side_on = painted_extent([0.0, 1.0, 0.0])
+    assert abs(head_on[0] - 320.0) < 60.0
+    assert side_on[0] > 320.0 + 60.0
+
+
+def test_the_road_the_car_sits_on_never_cuts_the_car():
+    """A road segment between the camera and the car is nearer than the box, but
+    it is the surface the car rests on: painting it over the box would slice a
+    piece off the car, so the car is drawn last."""
+    quads = np.array([[[-30.0, -6.0, 0.0], [-30.0, 6.0, 0.0],
+                       [30.0, 6.0, 0.0], [30.0, -6.0, 0.0]]])
+    ego = np.array([[2.3, 0.95, 0.0], [2.3, -0.95, 0.0], [-2.3, -0.95, 0.0],
+                    [-2.3, 0.95, 0.0], [2.3, 0.95, 1.38], [2.3, -0.95, 1.38],
+                    [-2.3, -0.95, 1.38], [-2.3, 0.95, 1.38]])
+    size = 640
+    img = render_view(cv2, quads, ego, size, size)
+    eye, forward, right, up, focal = camera_basis(size)
+
+    def project(point):
+        rel = np.asarray(point, float) - eye
+        depth = float(rel @ forward)
+        return (int(round(size / 2.0 + focal * (rel @ right) / depth)),
+                int(round(size / 2.0 - focal * (rel @ up) / depth)))
+
+    rear = [project(c) for c in ego[2:4][::-1]]  # the face the camera sees
+    mask = np.zeros((size, size), np.uint8)
+    cv2.fillPoly(mask, [np.array(rear, np.int32).reshape(-1, 1, 2)], 1)
+    inside = np.nonzero(mask)
+    assert inside[0].size
+    road_only = render_view(cv2, quads, None, size, size)
+    covered = (road_only[inside[0], inside[1]] != img[inside[0], inside[1]]).any(1)
+    assert covered.all()  # every pixel of that face is the car, not the road

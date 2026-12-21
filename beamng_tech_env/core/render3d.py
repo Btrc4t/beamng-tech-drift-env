@@ -1,0 +1,166 @@
+"""The vector world drawn as a real 3D view, with nothing but numpy and cv2.
+
+``render_view`` takes the two things the world model actually carries - the road
+as a chain of trapezoids and the car as its oriented bounding box, both in the
+car's own frame - and rasterizes them from a camera behind and above the car,
+aimed along the direction the car is travelling. It is a plain perspective
+projection: build the camera basis, transform the vertices, clip what falls
+behind the near plane, paint the road far-to-near, then the car on top of it.
+
+That is the whole trick. There is no mesh, no lighting and no scene graph: a
+few dozen quadrilaterals per frame, all of them already computed by
+:class:`beamng_tech_env.core.world.RoadSpine`, so a frame costs a couple of
+matrix multiplies and a handful of polygon fills. The display thread calls it
+every tick and still drops frames rather than holding up the agent loop.
+
+Every point handed in is ``(forward, left, up)`` in metres relative to the
+origin of the car frame (see :func:`world.ego_box_frame` for where that origin
+is), which is also the origin the camera is placed in: only the camera's heading
+changes between frames, so the car turns in the picture when it drifts while the
+road it is on stays down the middle.
+"""
+import numpy as np
+
+from beamng_tech_env.core.constants import (
+    CAM_BACK_M,
+    CAM_FOV_DEG,
+    CAM_HEIGHT_M,
+    CAM_LOOK_AHEAD_M,
+    CAM_NEAR_M,
+)
+from beamng_tech_env.core.world import BOX_FACES
+
+_UP = np.array([0.0, 0.0, 1.0])  # the car frame's vertical axis
+
+# BGR: the road surface reads as a cool grey-blue that lightens toward the
+# car, its margins as a pale line, the ego box as a warm solid with a bright
+# outline - all distinct from the grayscale BEV this panel used to show
+_ROAD_FACE = (52, 78, 96)
+_ROAD_EDGE = (200, 220, 240)
+_EGO_FACE = (70, 130, 210)
+_EGO_EDGE = (255, 255, 255)
+_SKY = (24, 26, 30)
+_DEPTH_LIGHT_M = 45.0  # (m) over how far the road dims with distance
+
+
+def camera_basis(height, travel=None):
+    """The camera in the car frame: ``eye, forward, right, up, focal``.
+
+    The eye sits CAM_BACK_M behind the car along ``travel`` and CAM_HEIGHT_M
+    above its ground plane, looking at a point CAM_LOOK_AHEAD_M ahead along the
+    same direction, so the view points where the car is going rather than where
+    its nose points: a drifting car shows up turned in the picture while the road
+    it is on still runs down the middle of the view. ``travel`` is the unit
+    direction in ``(forward, left, up)`` car-frame metres (the rig reports the
+    heading turned by the drift angle); without it the view follows the heading.
+    ``right`` is the cross product of the view direction with the frame's vertical
+    axis, which keeps the horizon level however the car banks, and ``focal`` maps
+    a metre at unit depth to that many pixels.
+    """
+    direction = np.asarray(travel, float) if travel is not None else None
+    if direction is None or direction.shape != (3,) \
+            or np.linalg.norm(direction) < 1e-6:
+        direction = np.array([1.0, 0.0, 0.0])
+    else:
+        direction = direction / np.linalg.norm(direction)
+    eye = -CAM_BACK_M * direction + CAM_HEIGHT_M * _UP
+    forward = CAM_LOOK_AHEAD_M * direction - eye
+    forward /= np.linalg.norm(forward)
+    right = np.cross(forward, _UP)
+    right /= max(np.linalg.norm(right), 1e-9)
+    up = np.cross(right, forward)
+    focal = (height / 2.0) / np.tan(np.deg2rad(CAM_FOV_DEG) / 2.0)
+    return eye, forward, right, up, focal
+
+def _clip_near(poly, near):
+    """The camera-space polygon cut at ``depth >= near``, as (depth, right, up).
+
+    Clipping happens in camera space, where the near plane is simply
+    ``depth = near``: a face the camera sits inside is cut where its edges
+    cross the plane, so a quad straddling the eye still shows the piece of it
+    that is in front.
+    """
+    kept = []
+    count = poly.shape[0]
+    for i in range(count):
+        cur, nxt = poly[i], poly[(i + 1) % count]
+        d0, d1 = cur[0], nxt[0]
+        if d0 >= near:
+            kept.append(cur)
+        if (d0 - near) * (d1 - near) < 0:
+            t = (d0 - near) / (d0 - d1)
+            kept.append(cur + t * (nxt - cur))
+    return np.asarray(kept)
+
+
+def _faces(road, ego):
+    """Every drawable face as ``(vertices, kind)`` in car-frame metres.
+
+    The road contributes one trapezoid per spine segment, the ego box its six
+    faces. Nothing else is drawn: the world the model carries is exactly these
+    two shapes.
+    """
+    faces = []
+    for quad in np.asarray(road, float):
+        if quad.shape[0] >= 3:
+            faces.append((quad, "road"))
+    if ego is not None:
+        ego = np.asarray(ego, float)
+        if ego.shape[0] == 8:
+            for face in BOX_FACES:
+                faces.append((ego[list(face)], "ego"))
+    return faces
+
+
+def render_view(cv2, road, ego, width, height, travel=None):
+    """Rasterize the road ribbon and the ego box from the car's camera.
+
+    ``road`` is the spine's ``(K-1, 4, 3)`` quads and ``ego`` the car's ``(8, 3)``
+    corners, both in the car frame; ``travel`` is the unit direction the car is
+    going, which the camera is aimed along (the heading when it is omitted).
+    Returns a ``(height, width, 3)`` uint8 BGR image: each face projected with its
+    own depth, painted far-to-near, with the road margins stroked so the chain of
+    segments reads as one connected surface rather than a scatter of trapezoids.
+    """
+    eye, forward, right, up, focal = camera_basis(height, travel)
+    cx, cy = width / 2.0, height / 2.0
+
+    road_faces, ego_faces = [], []
+    for verts, kind in _faces(road, ego):
+        rel = np.asarray(verts, float) - eye
+        cam = np.stack([rel @ forward, rel @ right, rel @ up], axis=1)
+        clipped = _clip_near(cam, CAM_NEAR_M)
+        if clipped.shape[0] < 3:
+            continue
+        depth = float(clipped[:, 0].mean())
+        # the nearer a face is, the brighter it reads: the road right at the
+        # car stands out and the ribbon fades toward the horizon
+        lift = 1.0 - min(max(depth, 0.0) / _DEPTH_LIGHT_M, 1.0)
+        base = _ROAD_FACE if kind == "road" else _EGO_FACE
+        color = tuple(int(min(255.0, c + lift * 60.0)) for c in base)
+        screen = np.stack([cx + focal * clipped[:, 1] / clipped[:, 0],
+                           cy - focal * clipped[:, 2] / clipped[:, 0]], axis=1)
+        # a face seen edge-on, or a padded spine's repeated waypoint, projects to
+        # a line: filling it would paint nothing but stroking it would, so it is
+        # dropped rather than drawn as a spurious edge
+        area = 0.5 * abs(float(np.sum(screen[:-1, 0] * screen[1:, 1]
+                                      - screen[1:, 0] * screen[:-1, 1])))
+        if area < 1.0:
+            continue
+        (ego_faces if kind == "ego" else road_faces).append((depth, screen, color))
+
+    img = np.full((height, width, 3), _SKY, np.uint8)
+    for _, screen, color in sorted(road_faces, key=lambda f: -f[0]):
+        pts = np.clip(screen, -4.0 * width, 4.0 * width).astype(np.int32)
+        pts = pts.reshape(-1, 1, 2)
+        cv2.fillPoly(img, [pts], color)
+        cv2.polylines(img, [pts], True, _ROAD_EDGE, 1, cv2.LINE_AA)
+    # the car comes last, over the road: the ribbon is a surface the car rests
+    # on, so a segment between the camera and the car would otherwise cut a
+    # slice out of the box where the two meet at ground level
+    for _, screen, color in sorted(ego_faces, key=lambda f: -f[0]):
+        pts = np.clip(screen, -4.0 * width, 4.0 * width).astype(np.int32)
+        pts = pts.reshape(-1, 1, 2)
+        cv2.fillPoly(img, [pts], color)
+        cv2.polylines(img, [pts], True, _EGO_EDGE, 1, cv2.LINE_AA)
+    return img

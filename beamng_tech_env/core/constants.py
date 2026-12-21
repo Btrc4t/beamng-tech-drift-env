@@ -676,6 +676,47 @@ ROUTE_SURFACE_MERGE = 0.5  # (m)
 # half-width used when a route carries no road widths at all (a recording made
 # before they were stored, and no navigraph to read them from)
 ROUTE_SURFACE_DEFAULT_HALF_WIDTH = 3.0  # (m)
+# The vector form of the route's road (core.world.RoadSpine): the centerline
+# reduced to a spine whose every node carries a road half-width, so the road is
+# one connected curve in space with varying widths instead of a raster. A node
+# is kept where the road actually bends or changes width, and a run is broken at
+# the route's graph nodes, so a straight stretch costs a couple of nodes and a
+# junction-dense stretch costs many.
+SPINE_FLATTEN_TOL_M = 0.5  # (m) sideways deviation a run may hide before bending
+SPINE_WIDTH_TOL_M = 0.4  # (m) half-width change a run may hide before breaking
+SPINE_MAX_SEG_M = 25.0  # (m) longest stretch one spine segment may cover
+SPINE_MIN_SEG_M = 2.0  # (m) two nodes closer than this are one node
+SPINE_MAX_NODES = 40  # (nodes) the most a spine window is ever carried
+# how much of the route the world model carries around the car: the stretch of
+# route ahead of it and behind it, measured along the route, not in a straight
+# line. The road ahead is what the policy is about to drive, so it gets the wider
+# slice; behind only needs enough to say where the car came from
+SPINE_WINDOW_AHEAD_M = 40.0  # (m) of route in front of the car
+SPINE_WINDOW_BEHIND_M = 20.0  # (m) of route behind the car
+# every coordinate of the world record and the 3D observation is a distance
+# from the car in metres, scaled by the widest of the window constants so the
+# furthest point the model can ever be handed lands on 1.0. One isotropic
+# divisor keeps the shape of the road true instead of stretching one axis
+SPINE_SCALE_M = max(SPINE_WINDOW_AHEAD_M, SPINE_WINDOW_BEHIND_M)
+# the version tag on the world record core.world.world_record produces
+WORLD_SCHEMA = "drift.world.v2"
+# the 3D view in the debug window (beamng_tech_env.core.render3d): a camera
+# fixed in the car's own frame, behind the car and above its roof, aimed at a
+# point of the road surface CAM_LOOK_AHEAD_M metres ahead. Everything it draws
+# is already in the car frame, so these never change with the car's pose
+CAM_BACK_M = 6.0  # (m) the camera sits behind the car
+CAM_HEIGHT_M = 2.5  # (m) above the car's ground plane
+CAM_LOOK_AHEAD_M = 20.0  # (m) along the road the camera is aimed at
+CAM_FOV_DEG = 60.0  # (deg) the camera's vertical field of view
+CAM_NEAR_M = 0.3  # (m) anything closer than this to the camera is not drawn
+# the observation channel that carries the road the route runs on (see
+# wrappers.Road3DWrapper): SPINE_MAX_NODES waypoints, each one a left and a
+# right road margin point in the car's own frame, scaled by SPINE_SCALE_M. A
+# window with fewer waypoints is padded by repeating its last one, which makes
+# the extra quads degenerate (zero area) instead of needing a node count or a
+# mask channel next to it
+ROAD3D_SHAPE = (SPINE_MAX_NODES, 2, 3)
+ROAD3D_LIMIT_M = 2.0  # (scaled units) the channel's +/- bound, 80 m of road
 # an agent-driven episode ends when the car has been off the road the route runs
 # on for this many steps in a row: it is no longer driving the road it was given,
 # and its reward is already 0 while it is.

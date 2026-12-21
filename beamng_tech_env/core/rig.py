@@ -34,6 +34,7 @@ from beamng_tech_env.core.obs import (
     bev_to_obs,
     car_bev_rotation,
     car_body_box,
+    car_rotation,
     derive_imu,
     draw_route_corridor,
     drift_from_state,
@@ -44,6 +45,16 @@ from beamng_tech_env.core.obs import (
 from beamng_tech_env.core.roads import (
     car_grid_axes,
     get_navigraph,
+)
+from beamng_tech_env.core.world import (
+    box_extents,
+    box_world_corners,
+    build_spine,
+    ego_local_corners,
+    fetch_ego_corners,
+    ground_box,
+    ground_point,
+    to_car_frame,
 )
 
 # The virtual steering wheel the rig installs on every car it attaches to in
@@ -122,6 +133,11 @@ class VehicleRig:
         # the route planned with the game's own pathfinding (core.roads.Route);
         # None when there is no route (see set_route)
         self._route = None
+        # the vector road model of the current route (core.world.RoadSpine) and
+        # the ego's bounding box, measured in the car frame (see ego_box)
+        self._road_spine = None
+        self._road_spine_route = None
+        self._ego_local_box = None
         # in-flight merged FFB + wheel-position lua response (see
         # send_ffb_wheel_request)
         self._ffb_wheel_resp = None
@@ -296,6 +312,9 @@ class VehicleRig:
         self._last_bev = None
         self._street_z = 0.0
         self._navigraph = None
+        self._road_spine = None
+        self._road_spine_route = None
+        self._ego_local_box = None
         # clear the per-step caches (keyed on the State time and pose): a stale key
         # would otherwise survive the reset and, if the sim time happened not
         # to advance across it, serve a one-step stale value
@@ -1154,6 +1173,174 @@ class VehicleRig:
             return self._navigraph.surface_outlines(pos, fwd=fwd, left=left)
         except Exception:
             return []
+
+    def road_spine(self):
+        """The road the route runs on as a vector spine (core.world.RoadSpine):
+        one connected curve through space with the road's half-width at every
+        node, built from the route's own centerline and widths and the
+        navigraph's surface normals. Built once per route (the same caching
+        ``Route.road_surface`` uses) and None when there is no route. Called by
+        the debug window and the investigation probe, so it only runs when
+        someone is looking at the world model."""
+        try:
+            route = self._route
+            if route is None:
+                return None
+            if self._road_spine_route is route and self._road_spine is not None:
+                return self._road_spine
+            if self._navigraph is None and self.beamng is not None:
+                self._navigraph = get_navigraph(self.beamng)
+            spine = build_spine(route, self._navigraph)
+            self._road_spine = spine
+            self._road_spine_route = route
+            return spine
+        except Exception:
+            return None
+
+    def road_spine_overlay(self):
+        """The spine over the stretch of route the world model carries - the
+        route's 40 m ahead of the car and 20 m behind it (SPINE_WINDOW_AHEAD_M /
+        SPINE_WINDOW_BEHIND_M), thinned to at most SPINE_MAX_NODES nodes - in BEV
+        grid (row, col) units, as ``{"quads": (K, 4, 2), "nodes": (K, 2),
+        "cells": (BEV_N, BEV_N), "segments": K}`` or None. ``cells`` is the
+        occupancy the quads cover, so the vector road can be compared cell by cell
+        with the raster the on-road test uses. Pure computation on the cached
+        spine and the cached State."""
+        try:
+            spine = self.road_spine()
+            if spine is None or self.vehicle is None:
+                return None
+            state = self.vehicle.state
+            pos = np.asarray(state["pos"], float)
+            fwd, left = car_grid_axes(state, angle=self._bev_rotation_angle())
+            window = spine.window(getattr(self, "_route_s", None) or 0.0)
+            if window is None:
+                return None
+            window = window.thinned()
+            quads = window.quads_to_grid(pos, fwd, left)
+            if not quads.shape[0]:
+                return None
+            return {"quads": quads, "nodes": window.nodes_to_grid(pos, fwd, left),
+                    "cells": window.cell_mask(pos, fwd, left),
+                    "segments": int(quads.shape[0])}
+        except Exception:
+            return None
+
+    def road_spine_view(self):
+        """The stretch of road the world model carries, in the car's own frame:
+        ``{"edges": (K, 2, 3), "quads": (K-1, 4, 3), "ego": (8, 3),
+        "travel": (3,), "segments": K-1}`` or None.
+
+        ``edges`` is the representation: two points per waypoint of the spine,
+        the left and right margin of the road, in ``(forward, left, up)`` metres
+        measured from the middle of the ego box's bottom face - the origin of the
+        car frame, so the road under the car sits at ``up = 0`` and the car's
+        eight corners ``ego`` stand on that plane. ``quads`` is the same road
+        joined into the trapezoids consecutive waypoints make, for anything that
+        wants the surface rather than the points. ``travel`` is the unit vector of
+        the direction the car is actually going (its heading turned by the drift
+        angle), the axis the 3D view is aimed along.
+
+        Same 40 m ahead / 20 m behind window (SPINE_WINDOW_AHEAD_M /
+        SPINE_WINDOW_BEHIND_M) and the same thinning (SPINE_MAX_NODES) as
+        :meth:`road_spine_overlay`, but on the car's real axes rather than the
+        drift-corrected BEV grid ones, and with height kept. Pure computation on
+        the cached spine and the cached State, so it costs one rotation and a
+        few multiplies per call.
+        """
+        try:
+            spine = self.road_spine()
+            local_box = self.ego_local_box()
+            if spine is None or local_box is None or self.vehicle is None:
+                return None
+            state = self.vehicle.state
+            rot = car_rotation(state)
+            origin = ground_point(local_box, np.asarray(state["pos"], float), rot)
+            s = float(getattr(self, "_route_s", None) or 0.0)
+            window = spine.window(s)
+            if window is None:
+                return None
+            window = window.thinned()
+            quads = window.quads()
+            if not quads.shape[0]:
+                return None
+            edges = to_car_frame(window.margins(), origin, rot)
+            quads = to_car_frame(quads, origin, rot)
+            # the ribbon's height is the cached navigraph's, which need not agree
+            # with where the game actually rests the car on that road: level it at
+            # the car, so the surface under it is exactly the plane the box stands
+            # on and the car never sinks into the road it is driving on
+            lift = float(to_car_frame(spine.surface_at(s)[0], origin, rot)[2])
+            edges[..., 2] -= lift
+            quads[..., 2] -= lift
+            # the view follows the direction the car is travelling in, not the way
+            # its nose points: heading turned by the drift angle, the same angle
+            # the BEV grid is aligned to. That angle is in degrees, like every
+            # other rotation the rig caches, so it has to be converted before it
+            # can be used as a direction
+            theta = np.deg2rad(self._bev_rotation_angle())
+            travel = np.array([np.cos(theta), np.sin(theta), 0.0], float)
+            return {"edges": edges, "quads": quads, "ego": ground_box(local_box),
+                    "travel": travel, "segments": int(quads.shape[0])}
+        except Exception:
+            return None
+
+    def ego_box(self):
+        """The ego's oriented bounding box: its eight corners in world space at
+        the current pose, or None.
+
+        The box is read from the game once (``GetBBoxCorners`` returns the
+        vehicle's live world OOBB, the same box the game's camera and traffic
+        tests use), turned into the car's own frame, and cached - so each step
+        only places the cached corners with the current rotation instead of
+        asking the game again. That is why the box is the car's real extents
+        rather than the CAR_LEN / CAR_WID constants: the OOBB is centred on the
+        bounding box, not on the State position, so extents alone would put it
+        in the wrong place. Called by the debug window and the probe."""
+        try:
+            if self.vehicle is None or self.beamng is None:
+                return None
+            state = self.vehicle.state
+            pos = np.asarray(state["pos"], float)
+            rot = car_rotation(state)
+            if self._ego_local_box is None:
+                corners = fetch_ego_corners(self.beamng,
+                                           getattr(self.vehicle, "vid", "ego"))
+                if corners is None:
+                    return None
+                self._ego_local_box = ego_local_corners(corners, pos, rot)
+            return box_world_corners(self._ego_local_box, pos, rot)
+        except Exception:
+            return None
+
+    def ego_local_box(self):
+        """The ego's bounding box corners in the car's own frame, (8, 3) metres,
+        or None. Measured once from the game (see :meth:`ego_box`) and cached, so
+        the box's size never depends on where the car happens to be."""
+        if self._ego_local_box is None and self.ego_box() is None:
+            return None
+        return self._ego_local_box
+
+    def ego_box_extents(self):
+        """The ego box as ``(length, width, height)`` in metres, or None."""
+        local = self.ego_local_box()
+        return None if local is None else box_extents(local)
+
+    def ego_box_overlay(self):
+        """The ego's box in the BEV frame as (8, 3) ``(forward, left, up)``
+        metres relative to the car, or None (see :meth:`ego_box`)."""
+        try:
+            corners = self.ego_box()
+            if corners is None or self.vehicle is None:
+                return None
+            state = self.vehicle.state
+            pos = np.asarray(state["pos"], float)
+            fwd, left = car_grid_axes(state, angle=self._bev_rotation_angle())
+            rel = corners - pos
+            return np.stack([rel @ fwd, rel @ left, rel @ np.asarray(state["up"],
+                                                                     float)], axis=1)
+        except Exception:
+            return None
 
     def get_obs(self):
         """Build the observation dict from the cached sensor data.

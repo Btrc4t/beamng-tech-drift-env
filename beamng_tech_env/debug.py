@@ -30,6 +30,7 @@ from types import SimpleNamespace
 import gymnasium as gym
 import numpy as np
 
+from beamng_tech_env.core import render3d
 from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
     ALLOWED_GEARS,
@@ -86,6 +87,18 @@ _ROUTE_SURFACE_ALPHA = 0.35
 _CROP_COLOR = (0, 0, 220)
 _CROP_EDGE_COLOR = (0, 0, 255)
 _CROP_ALPHA = 0.4
+# the vector road spine (core.world.RoadSpine) drawn on top of the BEV: the same
+# road the surface fill shows, but as the chain of quads the world model is made
+# of, so the shapes the model uses are visible rather than inferred. Violet is
+# free of the other overlays (yellow outlines, magenta centerline, cyan gates,
+# steel-blue surface, red->green beams)
+_SPINE_COLOR = (200, 120, 255)
+_SPINE_NODE_COLOR = (255, 255, 255)
+_SPINE_ALPHA = 0.18
+# the ego's oriented bounding box, measured from the game and drawn as a wire
+# frame with its height folded into the panel's vertical axis
+_EGO_BOX_COLOR = (80, 220, 255)
+_EGO_BOX_TOP_COLOR = (255, 255, 255)
 
 
 def _crop_regions(crop):
@@ -205,8 +218,87 @@ def _shade_crop(cv2, img, crop, L, scale):
         cv2.rectangle(img, (x0, y0), (x1 - 1, y1 - 1), _CROP_EDGE_COLOR, 1)
 
 
+def _draw_spine(cv2, img, spine, L):
+    """The road spine on the BEV panel: a translucent fill over the cells the
+    quads cover, every quad stroked, and a dot at each spine node, so the
+    connected chain of shapes the world model is built from is visible.``spine``
+    is the rig's overlay dict: ``{"quads": (K, 4, 2), "nodes": (K, 2),
+    "cells": (BEV_N, BEV_N)}`` in grid (row, col) units."""
+    if not spine:
+        return
+    scale = L.bev_px / BEV_N
+    cells = spine.get("cells")
+    if cells is not None:
+        mask = cv2.resize(np.asarray(cells, np.uint8), (L.bev_px, L.bev_px),
+                          interpolation=cv2.INTER_NEAREST)
+        alpha = (mask > 0).astype(np.float32) * _SPINE_ALPHA
+        color = np.asarray(_SPINE_COLOR, np.float32)
+        img[:] = ((1.0 - alpha[..., None]) * img
+                  + alpha[..., None] * color).astype(np.uint8)
+    quads = spine.get("quads")
+    for quad in [] if quads is None else quads:
+        pts = np.asarray(quad, float)
+        if pts.shape[0] < 3:
+            continue
+        xy = np.stack([pts[:, 1] * scale, pts[:, 0] * scale], axis=1)
+        cv2.polylines(img, [xy.astype(np.int32).reshape(-1, 1, 2)], True,
+                      _SPINE_COLOR, 1, cv2.LINE_AA)
+    nodes = spine.get("nodes")
+    for row, col in np.asarray([] if nodes is None else nodes, float):
+        cv2.circle(img, (int(col * scale), int(row * scale)),
+                   max(1, int(round(scale * 0.2))), _SPINE_NODE_COLOR, -1,
+                   cv2.LINE_AA)
+
+
+def _draw_view3d(cv2, frame, view, L):
+    """The 3D road view in the panel the BEV would occupy.
+
+    ``view`` is the rig's road_spine_view dict: the road as the quads its margin
+    points make, and the ego box's corners, both in the car's own frame with the
+    middle of the box's bottom face at the origin, level with the road surface at
+    the car. They are rasterized from a camera behind and above the car aimed along
+    the direction it is travelling, so the panel shows the road as the model sees
+    it: a ribbon of connected quads tilting with the bank, with the car's bounding
+    box standing on it and turned by its drift angle.
+    """
+    frame[:L.bev_px, :L.bev_px] = render3d.render_view(cv2, view["quads"],
+                                                       view["ego"],
+                                                       L.bev_px, L.bev_px,
+                                                       view.get("travel"))
+
+
+def _draw_ego_box(cv2, img, box, L):
+    """The ego's bounding box as a wire frame on the BEV panel.
+
+    ``box`` is the eight corners in the car's BEV frame as (forward, left, up)
+    metres (see VehicleRig.ego_box_overlay). The grid collapses height, so the
+    up coordinate is folded into the panel's vertical axis at the same metres per
+    pixel as the planar axes: the box reads as a 3-D box standing on the road."""
+    if box is None:
+        return
+    box = np.asarray(box, float)
+    if box.shape[0] != 8:
+        return
+    px_per_m = L.bev_px / (2.0 * LIDAR_MAX_DIST)
+
+    def px(corner):
+        fwd, left, up = corner
+        return (int((LIDAR_MAX_DIST - left) * px_per_m),
+                int((LIDAR_MAX_DIST - fwd - up) * px_per_m))
+
+    pts = [px(c) for c in box]
+    bottom = [pts[i] for i in (0, 3, 7, 4)]
+    top = [pts[i] for i in (1, 2, 6, 5)]
+    cv2.polylines(img, [np.array(bottom, np.int32).reshape(-1, 1, 2)], True,
+                  _EGO_BOX_COLOR, 1, cv2.LINE_AA)
+    cv2.polylines(img, [np.array(top, np.int32).reshape(-1, 1, 2)], True,
+                  _EGO_BOX_TOP_COLOR, 1, cv2.LINE_AA)
+    for i, j in ((0, 1), (3, 2), (7, 6), (4, 5)):
+        cv2.line(img, pts[i], pts[j], _EGO_BOX_TOP_COLOR, 1, cv2.LINE_AA)
+
+
 def _draw_bev(cv2, frame, grid, dists, L, x0, outlines=None, centerline=None,
-              waypoints=None, surface=None, crop=None):
+              waypoints=None, surface=None, crop=None, spine=None, ego_box=None):
     """One BEV panel at column offset ``x0``: the grid resized to the panel
     (uint8 as-is, float scaled 0..1 -> 0..255) with the route's road surface
     painted translucently over it (``surface``: an (BEV_N, BEV_N) occupancy
@@ -218,10 +310,12 @@ def _draw_bev(cv2, frame, grid, dists, L, x0, outlines=None, centerline=None,
     the route waypoints (``waypoints``: a dict with "points" (row, col) gate
     positions and "state" (0 = not crossed, 1 = passed toward the goal, -1 =
     passed the other way), drawn as arrows pointing in the car's pointing
-    direction) and the beam rays (``dists`` in metres, one per
-    beam) drawn from the panel center, red (near) to green (far). ``crop`` ("half"
-    or "quarter") shades the grid cells the observation drops, so the whole bird's
-    eye view is still on the panel and the part the policy cannot see is marked."""
+    direction), the vector road spine (``spine``, see _draw_spine) and the ego's
+    bounding box (``ego_box``, see _draw_ego_box), and the beam rays (``dists``
+    in metres, one per beam) drawn from the panel center, red (near) to green
+    (far). ``crop`` ("half" or "quarter") shades the grid cells the observation
+    drops, so the whole bird's eye view is still on the panel and the part the
+    policy cannot see is marked."""
     if grid.ndim == 3:
         grid = grid[0]
     if grid.dtype != np.uint8:
@@ -285,6 +379,8 @@ def _draw_bev(cv2, frame, grid, dists, L, x0, outlines=None, centerline=None,
                 cv2.arrowedLine(img, (int(x), int(y)),
                                 (int(x), int(y - 10.0)),
                                 color, 1, cv2.LINE_AA, tipLength=0.6)
+    _draw_spine(cv2, img, spine, L)
+    _draw_ego_box(cv2, img, ego_box, L)
     cx, cy = L.center[0], L.center[1]
     for ux, uy, dist in zip(L.beam_ux, L.beam_uy, dists):
         ex, ey = int(cx + ux * dist), int(cy + uy * dist)
@@ -358,6 +454,21 @@ def _draw_panel(cv2, frame, p, traces, L):
     # how sharply the road bends over the stretch of route just ahead of the
     # car (see rig.route_turn_ahead); --- when there is no route
     turn_text = f"{turn:+6.1f} deg" if turn is not None else "   ---"
+    spine = p.get("spine")
+    # the vector road model the world is made of: how many nodes describe the
+    # stretch of route the BEV sees, and how wide the road is along it
+    if spine:
+        sp_text = f"{spine['segments'] + 1} nodes / {spine['segments']} quads"
+    else:
+        sp_text = "none"
+    box = p.get("ego_box")
+    if box is not None:
+        extents = (box[:, 0].max() - box[:, 0].min(),
+                   box[:, 1].max() - box[:, 1].min(),
+                   box[:, 2].max() - box[:, 2].min())
+        box_text = f"{extents[0]:.1f} x {extents[1]:.1f} x {extents[2]:.1f} m"
+    else:
+        box_text = "not measured"
     target = p.get("ideal_speed")
     if target is None:
         tg_text, tg_color = "   ---", (255, 255, 255)
@@ -382,6 +493,8 @@ def _draw_panel(cv2, frame, p, traces, L):
         (f"ONROAD  {or_text:>4s}", or_color),
         (f"ATTACK  {atk_text:>8s}", atk_color),
         (f"TURN    {turn_text:>9s}", (255, 255, 255)),
+        (f"SPINE   {sp_text}", _SPINE_COLOR),
+        (f"EGOBOX  {box_text}", _EGO_BOX_COLOR),
     )
     y = px(24)
     for text, color in lines:
@@ -479,11 +592,18 @@ def _draw_panel(cv2, frame, p, traces, L):
 
 
 def _render_frame(cv2, p, traces, L):
-    """Draw one frame (the (road-corrected) LiDAR BEV with its road surface
-    outlines and beams on the left, telemetry on the right) and return it as
-    a uint8 BGR array."""
+    """Draw one frame (the 3D road view or the (road-corrected) LiDAR BEV with its
+    road surface outlines and beams on the left, telemetry on the right) and
+    return it as a uint8 BGR array."""
     frame = np.zeros((L.height, L.width, 3), np.uint8)
-    if p["bev"] is not None:
+    view = p.get("view3d")
+    if view is not None:
+        # in 3D mode the road model itself is the panel: the same quads the
+        # observation carries, seen from a camera fixed above the car, instead
+        # of the top-down BEV they would be read as
+        _draw_view3d(cv2, frame, view, L)
+        _label(cv2, frame, "3D ROAD VIEW", 0, L)
+    elif p["bev"] is not None:
         # beam overlay: one ray per beam. The rays are the ones the policy is
         # handed when the observation carries them (--beams), otherwise the
         # LiDAR BEV's own
@@ -498,7 +618,7 @@ def _render_frame(cv2, p, traces, L):
             dists = []
         _draw_bev(cv2, frame, p["bev"], dists, L, 0, p.get("road_outlines"),
                   p.get("centerline"), p.get("waypoints"), p.get("road_surface"),
-                  p.get("bev_crop"))
+                  p.get("bev_crop"), p.get("spine"), p.get("ego_box"))
         _label(cv2, frame, "LiDAR BEV", 0, L)
     _draw_panel(cv2, frame, p, traces, L)
     return frame
@@ -507,7 +627,8 @@ def _render_frame(cv2, p, traces, L):
 def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
                   centerline_dist=None, on_road=None, waypoints=None,
                   attack_angle=None, turn_ahead=None, beams=None, pedals=None,
-                  ideal_speed=None, surface=None, crop=None):
+                  ideal_speed=None, surface=None, crop=None, spine=None,
+                  ego_box=None, view3d=None):
     """The frame payload dict for one update (the display thread renders it).
     ``outlines``: the road surface edge outlines in BEV grid (row, col) units,
     as (outline, active) tuples (active = the road surface the car is closest
@@ -548,6 +669,19 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
         "on_road": (bool(on_road) if on_road is not None else None),
         "road_surface": (np.asarray(surface, np.uint8)
                          if surface is not None else None),
+        "spine": (None if spine is None else
+                  {"quads": np.asarray(spine["quads"], float),
+                   "nodes": np.asarray(spine["nodes"], float),
+                   "cells": np.asarray(spine["cells"], np.uint8),
+                   "segments": int(spine["segments"])}),
+        "ego_box": (np.asarray(ego_box, float)
+                    if ego_box is not None and len(ego_box) == 8 else None),
+        "view3d": (None if view3d is None else
+                   {"quads": np.asarray(view3d["quads"], float),
+                    "ego": np.asarray(view3d["ego"], float),
+                    "travel": np.asarray(view3d.get("travel"), float)
+                    if view3d.get("travel") is not None else None,
+                    "segments": int(view3d["segments"])}),
         "bev_crop": crop if crop in ("half", "quarter") else None,
         "waypoints": (
             {"points": np.asarray(waypoints["points"], float),
@@ -601,7 +735,7 @@ class DebugWindow:
                centerline=None, centerline_dist=None, on_road=None,
                waypoints=None, attack_angle=None, turn_ahead=None,
                beams=None, pedals=None, ideal_speed=None, surface=None,
-               crop=None):
+               crop=None, spine=None, ego_box=None, view3d=None):
         """Queue one frame for the display thread (non-blocking, drop-oldest).
 
         obs: the env's Dict observation (missing channels show as 0).
@@ -632,6 +766,8 @@ class DebugWindow:
         turn_ahead: how sharply the route bends over the stretch of centerline
         just ahead of the car, in signed degrees (see rig.route_turn_ahead;
         shown in the telemetry panel; --- when the env has no rig or no route).
+        view3d: the road the world model carries in the car's own frame, as the
+        rig's road_spine_view dict; when given it replaces the BEV panel.
         beams: the 20 beam distances the observation already carries, in [0, 1];
         the window draws those rays instead of deriving LiDAR ones from the BEV.
         pedals: the (throttle, brake, parking brake) the car really received, read
@@ -643,6 +779,16 @@ class DebugWindow:
         speed the reward's speed term is paying for; None when there is no route).
         crop: how the observation's BEV is cut ("half" or "quarter"); the window
         still draws the whole grid and shades the cells the policy does not get.
+        spine: the vector road model of the stretch of route the world carries,
+        as the rig's road_spine_overlay dict (see core.world.RoadSpine); its quads
+        are filled and stroked on the BEV panel and its nodes dotted.
+        ego_box: the ego's bounding box as (8, 3) ``(forward, left, up)`` metres
+        in the car's BEV frame (see rig.ego_box_overlay); drawn as a wire frame
+        with its height folded into the panel's vertical axis.
+        view3d: the road the world model carries, in the car's own frame, as the
+        rig's road_spine_view dict (see core.world.RoadSpine and
+        core.render3d); when given it takes the place of the BEV panel, and the
+        window shows the road as a 3D ribbon with the car's box on it.
         """
         if self._closed.is_set():
             return
@@ -650,7 +796,8 @@ class DebugWindow:
                        _payload_from(obs, action, reward, bev, outlines,
                                      centerline, centerline_dist, on_road,
                                      waypoints, attack_angle, turn_ahead,
-                                     beams, pedals, ideal_speed, surface, crop))
+                                     beams, pedals, ideal_speed, surface, crop,
+                                     view3d=view3d))
 
     def close(self):
         """Stop the display thread and destroy the window (idempotent)."""
@@ -716,6 +863,22 @@ def _env_bev_crop(env):
     return "full"
 
 
+def _env_wants_3d(env):
+    """Whether a wrapper below the window asks for the 3D road view (the
+    Road3DWrapper sets ``view_3d``), so the window draws the road as the model
+    carries it instead of the top-down BEV.
+
+    The 3D wrapper can sit anywhere below the debug window, so the chain is
+    walked down to find it.
+    """
+    node = env
+    while node is not None:
+        if getattr(node, "view_3d", False):
+            return True
+        node = getattr(node, "env", None)
+    return False
+
+
 class DebugWindowWrapper(gym.Wrapper):
     """Show the env in a live debug window (see DebugWindow).
 
@@ -724,7 +887,8 @@ class DebugWindowWrapper(gym.Wrapper):
     the obs went through BeamsWrapper). A BEV cut applied anywhere below the
     window (--half-bev, --quarter-bev) is marked on the panel in red: the
     window still draws the whole grid, so the shading shows what the policy is
-    not seeing.
+    not seeing. A 3D road wrapper anywhere below it (--road-3d) swaps the BEV
+    panel for the 3D view of the road the model carries.
 
         env = DebugWindowWrapper(env)
     """
@@ -733,6 +897,7 @@ class DebugWindowWrapper(gym.Wrapper):
         super().__init__(env)
         self.window = DebugWindow(**window_kwargs)
         self.crop = _env_bev_crop(env)
+        self.view_3d = _env_wants_3d(env)
 
     def _beams(self, obs):
         """The beams the observation already carries, so the window draws the
@@ -742,12 +907,13 @@ class DebugWindowWrapper(gym.Wrapper):
     def _extras(self, obs):
         """The BEV, road surface outlines, merged road centerline, route
         waypoints, attack angle, on-road flag, the road surface the route runs
-        on and the turn of the stretch of route ahead of the car for the window:
-        from the observation when it carries the BEV, else from the raw env's rig
-        (the obs went through BeamsWrapper; the rig keeps the last BEV it
-        rendered and derives the outlines/centerline/waypoints/attack angle/on-road
-        flag/turn from its cached navigraph, route and vehicle state). All extras
-        are None when the env has no rig (e.g. a replay-free dummy env)."""
+        on, the turn of the stretch of route ahead of the car, the vector road
+        spine and the ego's bounding box for the window: from the observation
+        when it carries the BEV, else from the raw env's rig (the obs went through
+        BeamsWrapper; the rig keeps the last BEV it rendered and derives the
+        outlines/centerline/waypoints/attack angle/on-road flag/turn/spine/box
+        from its cached navigraph, route and vehicle state). All extras are None
+        when the env has no rig (e.g. a replay-free dummy env)."""
         bev = obs.get("bev")
         outlines = None
         centerline = None
@@ -757,6 +923,9 @@ class DebugWindowWrapper(gym.Wrapper):
         waypoints = None
         attack_angle = None
         turn_ahead = None
+        spine = None
+        ego_box = None
+        view3d = None
         rig = getattr(self.env.unwrapped, "rig", None)
         if rig is not None:
             # the window shows the whole bird's-eye view even when the policy is
@@ -787,8 +956,19 @@ class DebugWindowWrapper(gym.Wrapper):
             if fn is not None:
                 # the raw degrees: the panel shows them unsigned-normalized
                 turn_ahead = fn()
+            fn = getattr(rig, "road_spine_overlay", None)
+            if fn is not None:
+                spine = fn()
+            fn = getattr(rig, "ego_box_overlay", None)
+            if fn is not None:
+                ego_box = fn()
+            if self.view_3d:
+                fn = getattr(rig, "road_spine_view", None)
+                if fn is not None:
+                    view3d = fn()
         return (bev, outlines, centerline, centerline_dist, on_road,
-                waypoints, attack_angle, turn_ahead, surface)
+                waypoints, attack_angle, turn_ahead, surface, spine, ego_box,
+                view3d)
 
     def reset(self, seed=None, options=None):
         # bring the window back if it was closed (e.g. Esc) - a hosted env is
@@ -796,19 +976,22 @@ class DebugWindowWrapper(gym.Wrapper):
         self.window.reopen()
         obs, info = super().reset(seed=seed, options=options)
         bev, outlines, centerline, centerline_dist, on_road, waypoints, \
-            attack_angle, turn_ahead, surface = self._extras(obs)
+            attack_angle, turn_ahead, surface, spine, ego_box, view3d = \
+            self._extras(obs)
         self.window.update(obs, bev=bev, outlines=outlines,
                            centerline=centerline, centerline_dist=centerline_dist,
                            on_road=on_road, waypoints=waypoints,
                            attack_angle=attack_angle, turn_ahead=turn_ahead,
                            beams=self._beams(obs), surface=surface,
-                           crop=self.crop)
+                           spine=spine, ego_box=ego_box, crop=self.crop,
+                           view3d=view3d)
         return obs, info
 
     def step(self, action):
         obs, reward, terminated, truncated, info = super().step(action)
         bev, outlines, centerline, centerline_dist, on_road, waypoints, \
-            attack_angle, turn_ahead, surface = self._extras(obs)
+            attack_angle, turn_ahead, surface, spine, ego_box, view3d = \
+            self._extras(obs)
         # in human and AI mode the env sends no control at all: the action
         # handed to step() is a placeholder, and what the car actually received
         # is read back off the electrics sensor, so the pedal bars show that
@@ -823,7 +1006,8 @@ class DebugWindowWrapper(gym.Wrapper):
                            pedals=info.get("applied_pedals"),
                            ideal_speed=(info.get("reward_components") or {}).get(
                                "ideal_speed_kph"),
-                           surface=surface, crop=self.crop)
+                           surface=surface, crop=self.crop,
+                           spine=spine, ego_box=ego_box, view3d=view3d)
         return obs, reward, terminated, truncated, info
 
     def close(self):

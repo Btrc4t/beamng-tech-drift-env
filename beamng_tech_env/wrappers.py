@@ -24,6 +24,11 @@ observations from the env:
   only the observation shrinks. A cut observation also carries ``rear_beams``,
   the five readings of the rear arc (REAR_BEAMS) taken off the whole grid, since
   the dropped rows are exactly the ground the image can no longer show.
+- **the road as geometry** (Road3DWrapper): the stretch of route the car is on,
+  40 m ahead and 20 m behind, as one connected chain of waypoints, each carrying
+  the road's left and right margin point in the car's own frame. The road is a
+  curve in space with varying widths rather than a picture, and the debug window
+  shows it as an actual 3D view instead of the top-down BEV.
 
 An obstacle (for the beams) is a LiDAR return more than ~15 cm above the
 local street level (curbs and sidewalks count). The street level is the zero
@@ -53,8 +58,12 @@ from beamng_tech_env.core.constants import (
     N_BEAMS,
     N_REAR_BEAMS,
     REAR_BEAMS,
+    ROAD3D_LIMIT_M,
+    ROAD3D_SHAPE,
     ROUTE_ANGLE_MAX,
     SPEED_TOLERANCE,
+    SPINE_MAX_NODES,
+    SPINE_SCALE_M,
 )
 from beamng_tech_env.core.obs import obstacle_cells, road_surface_cells
 
@@ -548,6 +557,110 @@ class RouteObsWrapper(gym.Wrapper):
             rig = rig_of(self.env)
             obs.update(route_obs(rig) if rig is not None
                        else neutral_route_obs())
+        return obs
+
+    def reset(self, seed=None, options=None):
+        obs, info = super().reset(seed=seed, options=options)
+        return self._add(obs), info
+
+    def step(self, action):
+        obs, reward, terminated, truncated, info = super().step(action)
+        return self._add(obs), reward, terminated, truncated, info
+
+
+# the raster channels Road3DWrapper takes out of the observation: once the road
+# is carried as geometry, the LiDAR picture of it and the beams read off that
+# picture are the same information in a denser, less usable form
+ROAD3D_RASTER_KEYS = ("bev", "beams", "rear_beams")
+
+
+def road3d_space(obs_space: gym.spaces.Dict) -> gym.spaces.Dict:
+    """A Dict observation space with the road's margin points added and the
+    raster channels taken out.
+
+    ``road3d`` is ROAD3D_SHAPE - SPINE_MAX_NODES waypoints, each with its left
+    and right road margin point, as ``(forward, left, up)`` metres in the car's
+    own frame, scaled by SPINE_SCALE_M. All three axes share one divisor, so the
+    ribbon's bank and width keep their true proportions. The BEV image, the
+    ultrasonic beams and the rear beams a cut BEV keeps are dropped: the ribbon
+    describes the road the car is meant to drive on, and what is left of the
+    observation is that road plus the car's own telemetry.
+    """
+    space = {k: v for k, v in obs_space.spaces.items()
+             if k not in ROAD3D_RASTER_KEYS}
+    space["road3d"] = gym.spaces.Box(-ROAD3D_LIMIT_M, ROAD3D_LIMIT_M,
+                                    ROAD3D_SHAPE, np.float32)
+    return gym.spaces.Dict(space)
+
+
+def neutral_road3d() -> np.ndarray:
+    """The road channel with nothing in it: every waypoint at the origin, which
+    renders as a road of zero width and zero area quads."""
+    return np.zeros(ROAD3D_SHAPE, dtype=np.float32)
+
+
+def road3d_channel(view) -> np.ndarray:
+    """The ``road3d`` tensor from a rig's road_spine_view dict.
+
+    A window with fewer waypoints than the tensor holds is padded by repeating
+    its last waypoint: the extra quads then have zero area, so nothing has to
+    say how many waypoints are real. A rig with no route, no road, or no pose
+    gives the neutral channel.
+    """
+    if not view:
+        return neutral_road3d()
+    edges = np.asarray(view.get("edges"), float)
+    if edges.ndim != 3 or edges.shape[1:] != (2, 3) or edges.shape[0] == 0:
+        return neutral_road3d()
+    scaled = np.nan_to_num(edges, nan=0.0, posinf=0.0, neginf=0.0) / SPINE_SCALE_M
+    if scaled.shape[0] < SPINE_MAX_NODES:
+        scaled = np.concatenate(
+            [scaled, np.repeat(scaled[-1:], SPINE_MAX_NODES - scaled.shape[0],
+                               axis=0)], axis=0)
+    return np.clip(scaled[:SPINE_MAX_NODES], -ROAD3D_LIMIT_M,
+                   ROAD3D_LIMIT_M).astype(np.float32)
+
+
+class Road3DWrapper(gym.Wrapper):
+    """Add the road the route runs on to the observation as geometry.
+
+    The policy gets ``road3d``: the stretch of route 40 m ahead of the car and
+    20 m behind it (SPINE_WINDOW_BEHIND_M / SPINE_WINDOW_AHEAD_M), thinned to at
+    most SPINE_MAX_NODES waypoints, each one carrying the road's left and right
+    margin point in the car's own frame - the origin being the middle of the
+    bottom face of the car's bounding box, the axes its forward, left and up.
+    Consecutive waypoints join into quads, so the road is one connected curve in
+    space whose width varies along it, and the height it carries is the road's
+    real bank rather than a flattened top-down guess.
+
+    The wrapper is the outer one, and it takes the raster channels out of the
+    observation: the BEV image, the beams and the rear beams are dropped, so what
+    the policy gets is the road as geometry plus the car's own telemetry. The
+    env still builds the BEV below the wrapper - the reward, the corridor and the
+    debug window all read it - the policy simply is not handed it.
+
+    ``view_3d`` is set on the wrapper so a debug window above it draws that
+    ribbon in 3D where the BEV square would be.
+
+        env = Road3DWrapper(env)   # obs: + "road3d" (40, 2, 3), - "bev"/"beams"
+    """
+
+    view_3d = True
+
+    def __init__(self, env: gym.Env):
+        super().__init__(env)
+        self.observation_space = road3d_space(env.observation_space)
+
+    def _add(self, obs):
+        obs = dict(obs)
+        if "road3d" not in obs:
+            # the game's host computes the same channel; a rig-less env (a
+            # replay) gets the neutral one
+            rig = rig_of(self.env)
+            view = rig.road_spine_view() if rig is not None else None
+            obs["road3d"] = road3d_channel(view)
+        for key in ROAD3D_RASTER_KEYS:
+            obs.pop(key, None)
         return obs
 
     def reset(self, seed=None, options=None):

@@ -26,7 +26,7 @@ from gymnasium import spaces  # noqa: F401  (re-exported for the space helpers)
 from beamng_tech_env.core.constants import FPS
 from beamng_tech_env.envs.base import make_action_space, make_observation_space
 from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
-from beamng_tech_env.wrappers import RouteObsWrapper
+from beamng_tech_env.wrappers import Road3DWrapper, RouteObsWrapper
 
 # default ZeroMQ port for the game server (the tcom port stays internal to
 # the game's host)
@@ -77,12 +77,15 @@ class RemoteGameServer:
     this host; only the ZeroMQ port is exposed.
 
     ``debug_window`` shows a live cv2 debug window (BEV + beams + telemetry)
-    on this host, fed by every reset/step.
+    on this host, fed by every reset/step. ``road3d`` adds the road the route
+    runs on to the observation as geometry (see Road3DWrapper), computed here
+    where the rig lives so it crosses the network with the observation.
     """
 
     def __init__(self, zmq_port=ZMQ_PORT, host="localhost", debug_window=False,
                  distance_cap_kmh=None, idle_spawn_chance=None,
-                 off_road_termination=True, route_walk=False, off_road_mult=None):
+                 off_road_termination=True, route_walk=False, off_road_mult=None,
+                 road3d=False):
         # the tcom port is internal to the game's host: it is always the
         # ZeroMQ port + 1, so the caller only ever specifies the ZeroMQ port
         self.env = BeamNGTechEnv(host=host, tcom_port=zmq_port + 1,
@@ -95,6 +98,10 @@ class RemoteGameServer:
         # (the client has no rig) and cross the network with the observation;
         # a client wrapped with the same wrapper passes them through
         self.env = RouteObsWrapper(self.env)
+        if road3d:
+            # the road's margin points are read off this host's rig (the client
+            # has none), so the channel is built here and sent with the obs
+            self.env = Road3DWrapper(self.env)
         if debug_window:
             # show the live debug window on this (game) host: wrap the env so
             # every reset/step streams a frame to the display thread

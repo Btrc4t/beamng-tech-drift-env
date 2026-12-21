@@ -1,0 +1,319 @@
+"""Pure-math tests for the vector world (no game needed).
+
+``RoadSpine`` reduces the route's road to a connected chain of trapezoids whose
+nodes carry the road's half-width, ``spine_fidelity`` measures how much the
+simplification hides, and ``spine_surface_iou`` checks the chain against the
+raster the on-road test actually uses. ``ego_local_corners`` and
+``box_world_corners`` place the car's bounding box.
+"""
+import numpy as np
+import pytest
+
+from beamng_tech_env.core.constants import (
+    BEV_N,
+    SPINE_MAX_NODES,
+    SPINE_WINDOW_AHEAD_M,
+    SPINE_WINDOW_BEHIND_M,
+    WORLD_SCHEMA,
+)
+from beamng_tech_env.core.roads import Route
+from beamng_tech_env.core.world import (
+    BOX_BOTTOM,
+    BOX_FACES,
+    BOX_ORDER,
+    RoadSpine,
+    box_extents,
+    box_world_corners,
+    build_spine,
+    ego_local_corners,
+    ground_box,
+    ground_origin,
+    ground_point,
+    spine_fidelity,
+    spine_stats,
+    spine_surface_iou,
+    to_bev_frame,
+    to_car_frame,
+    world_record,
+    write_obj,
+)
+
+
+def _route(points, half_widths):
+    return Route.from_geometry(None, np.asarray(points, float),
+                               half_widths=np.asarray(half_widths, float))
+
+
+def _straight(length=400, half=3.0):
+    return _route([[float(i), 0.0, 0.0] for i in range(length)], [half] * length)
+
+
+def _car_axes(route, index):
+    """``(pos, fwd, left, arc)`` at one point of the route's centerline."""
+    line = route.centerline
+    pos = line[index]
+    tangent = line[index + 1] - line[index - 1]
+    fwd = tangent / np.linalg.norm(tangent)
+    left = np.cross([0, 0, 1], fwd)
+    arc = float(np.linalg.norm(np.diff(line[:index + 1], axis=0), axis=1).sum())
+    return pos, fwd, left / np.linalg.norm(left), arc
+
+
+def test_straight_road_needs_few_nodes():
+    route = _straight(400)
+    spine = build_spine(route)
+    devs, werrs = spine_fidelity(spine, route.centerline, route.road_half_widths)
+    assert spine.num_nodes < 25
+    assert max(devs) <= 0.5
+    assert max(werrs) == 0.0
+    assert spine_stats(spine).startswith("18 nodes / 17 quads")
+
+
+def test_a_curve_costs_more_nodes_than_a_straight_of_the_same_length():
+    straight = build_spine(_straight(251))
+    arc = _route([[100.0 + 40.0 * np.cos(i / 40.0), 40.0 * np.sin(i / 40.0), 0.0]
+                 for i in range(251)], [3.0] * 251)
+    curved = build_spine(arc)
+    assert curved.num_nodes > straight.num_nodes
+    devs, _ = spine_fidelity(curved, arc.centerline, arc.road_half_widths)
+    # the spine may hide at most the flatten tolerance of a bend
+    assert max(devs) <= 0.5
+
+
+def test_spine_covers_the_same_cells_as_the_exact_road():
+    route = _route([[float(i), 6.0 * np.sin(i / 25.0), 0.0] for i in range(400)],
+                   [3.0] * 400)
+    spine = build_spine(route)
+    pos, fwd, left, _ = _car_axes(route, 200)
+    # the cells the exact ribbon covers and the cells the simplified chain covers
+    # are the same set: what a chord cuts off a bend is under the tolerance
+    assert spine_surface_iou(spine, route, pos, fwd, left) > 0.95
+    pos, fwd, left, arc = _car_axes(route, 200)
+    window = spine.window(arc)
+    # the exact ribbon over the same stretch of route, rasterized the same way
+    line = route.centerline[window.src[0]:window.src[-1] + 1]
+    widths = route.road_half_widths[window.src[0]:window.src[-1] + 1]
+    ribbon = RoadSpine(line, widths).cell_mask(pos, fwd, left)
+    cells = window.cell_mask(pos, fwd, left)
+    # the window covers essentially the same road as the exact ribbon within the
+    # grid, and it definitely covers the cell the car sits in
+    union = int((cells | ribbon).sum())
+    assert union and int((cells & ribbon).sum()) / union > 0.95
+    assert cells[BEV_N // 2, BEV_N // 2]
+
+
+def test_window_reaches_the_memory_ahead_and_behind():
+    route = _straight(400)
+    spine = build_spine(route)
+    window = spine.window(200.0)
+    # the chain spans the whole memory range along the route
+    assert window.pts[0][0] <= 200.0 - SPINE_WINDOW_BEHIND_M
+    assert window.pts[-1][0] >= 200.0 + SPINE_WINDOW_AHEAD_M
+    # and it stops there: the window is exactly the remembered stretch of route,
+    # not the whole route
+    assert window.num_nodes < spine.num_nodes
+    assert abs(window.s[-1] - (SPINE_WINDOW_AHEAD_M + SPINE_WINDOW_BEHIND_M)) < 1e-9
+    assert abs(window.pts[0][0] - (200.0 - SPINE_WINDOW_BEHIND_M)) < 1e-9
+    assert abs(window.pts[-1][0] - (200.0 + SPINE_WINDOW_AHEAD_M)) < 1e-9
+    # near the ends of a route the window is clamped to the route, never past it
+    assert spine.window(0.0).s[-1] == SPINE_WINDOW_AHEAD_M
+    assert spine.window(399.0).s[-1] <= SPINE_WINDOW_BEHIND_M + 1e-9
+    assert spine.window(5000.0) is None
+    # asking for a different amount of route gives a different window
+    small = spine.window(200.0, behind=5.0, ahead=5.0)
+    assert small.s[-1] == 10.0
+    assert small.num_nodes < window.num_nodes
+
+
+def test_thinning_stays_under_a_node_cap_without_losing_the_road():
+    route = _route([[float(i), 5.0 * np.sin(i / 18.0), 0.0] for i in range(1200)],
+                   [3.0] * 1200)
+    spine = build_spine(route)
+    assert spine.num_nodes > SPINE_MAX_NODES
+    pos, fwd, left, arc = _car_axes(route, 600)
+    window = spine.window(arc)
+    assert window.num_nodes <= SPINE_MAX_NODES
+    assert window.thinned() is window
+    thin = window.thinned(max_nodes=4)
+    assert thin.num_nodes == 4
+    # forcing the cap costs accuracy, but not much: a chord over a bend still
+    # covers the road it replaces
+    assert spine_surface_iou(thin, route, pos, fwd, left) > 0.85
+    # thinning keeps the provenance, so fidelity can still be measured
+    devs, _ = spine_fidelity(thin, route.centerline, route.road_half_widths)
+    assert len(devs) == 3
+    assert thin.pts[0].tolist() == window.pts[0].tolist()
+    assert thin.pts[-1].tolist() == window.pts[-1].tolist()
+
+
+def test_quads_are_connected_and_carry_the_road_width():
+    spine = build_spine(_straight(100, half=4.0))
+    quads = spine.quads()
+    assert quads.shape == (spine.num_nodes - 1, 4, 3)
+    # consecutive quads share the edge at the node between them
+    for i in range(quads.shape[0] - 1):
+        np.testing.assert_allclose(quads[i][2], quads[i + 1][1], atol=1e-9)
+        np.testing.assert_allclose(quads[i][3], quads[i + 1][0], atol=1e-9)
+    # every quad is as wide as the road it stands for
+    for quad in quads:
+        assert abs(np.linalg.norm(quad[0] - quad[1]) - 8.0) < 1e-6
+
+
+def test_cell_mask_only_grows_outwards():
+    route = _straight(100, half=1.0)
+    spine = build_spine(route)
+    pos, fwd, left, _ = _car_axes(route, 50)
+    tight = spine.cell_mask(pos, fwd, left)
+    loose = spine.cell_mask(pos, fwd, left, reach=2.0)
+    assert (tight & ~loose).sum() == 0
+    assert loose.sum() > tight.sum()
+    assert tight.shape == (BEV_N, BEV_N)
+
+
+def test_egobox_round_trips_through_the_car_frame():
+    corners = np.array([[3, 1, 0], [3, 1, 1.5], [3, -1, 1.5], [3, -1, 0],
+                        [-3, 1, 0], [-3, 1, 1.5], [-3, -1, 1.5], [-3, -1, 0]],
+                       float)
+    pos, rot = np.array([10.0, 20.0, 0.0]), np.eye(3)
+    local = ego_local_corners(corners, pos, rot)
+    assert box_extents(local) == pytest.approx((6.0, 2.0, 1.5))
+    np.testing.assert_allclose(box_world_corners(local, pos, rot), corners,
+                               atol=1e-9)
+    bev = to_bev_frame(box_world_corners(local, pos, rot), pos, rot[:, 0],
+                       rot[:, 1], rot[:, 2])
+    np.testing.assert_allclose(bev, local, atol=1e-9)
+
+
+def test_world_record_is_serialisable_and_stamped():
+    spine = build_spine(_straight(120))
+    corners = np.array([[3, 1, 0], [3, 1, 1.5], [3, -1, 1.5], [3, -1, 0],
+                        [-3, 1, 0], [-3, 1, 1.5], [-3, -1, 1.5], [-3, -1, 0]],
+                       float)
+    window = spine.window(60.0)
+    record = world_record(window, ego_local=corners,
+                          ego_world=corners + [60, 0, 0],
+                          pose=([60, 0, 0], [1, 0, 0], [0, 1, 0]))
+    assert record["schema"] == WORLD_SCHEMA
+    assert record["units"] == "m"
+    assert record["obstacles"] == []
+    assert len(record["ego"]["corners_car_frame"]) == len(BOX_ORDER)
+    assert len(record["spine"]["nodes"]) == window.num_nodes
+    assert len(BOX_FACES) == 6
+
+
+def test_write_obj_writes_one_face_per_shape(tmp_path):
+    spine = build_spine(_straight(100))
+    quads = spine.window(50.0).quads()
+    corners = np.array([[3, 1, 0], [3, 1, 1.5], [3, -1, 1.5], [3, -1, 0],
+                        [-3, 1, 0], [-3, 1, 1.5], [-3, -1, 1.5], [-3, -1, 0]],
+                       float)
+    path = tmp_path / "world.obj"
+    faces = write_obj(path, quads, [corners])
+    text = path.read_text()
+    assert faces == quads.shape[0] + 6
+    assert text.count("f ") == faces
+    assert text.count("v ") == 4 * quads.shape[0] + 8
+
+
+def test_spine_needs_two_nodes():
+    with pytest.raises(ValueError):
+        RoadSpine(np.array([[0, 0, 0], [1, 0, 0]]), [3.0])
+    spine = RoadSpine(np.array([[0, 0, 0], [10, 0, 0]]), [3.0, 4.0])
+    assert spine.s[-1] == pytest.approx(10.0)
+    assert spine.num_nodes == 2
+
+
+def test_margins_are_the_two_edges_of_the_road():
+    spine = build_spine(_straight(100, half=4.0))
+    edges = spine.margins()
+    assert edges.shape == (spine.num_nodes, 2, 3)
+    # a flat road running along x: left margin at y = +4, right at -4
+    np.testing.assert_allclose(edges[:, 0], spine.pts + np.array([0, 4, 0]),
+                               atol=1e-9)
+    np.testing.assert_allclose(edges[:, 1], spine.pts - np.array([0, 4, 0]),
+                               atol=1e-9)
+    # the quads are nothing but consecutive margin pairs joined up
+    quads = spine.quads()
+    np.testing.assert_allclose(quads[:, 0], edges[:-1, 0], atol=1e-9)
+    np.testing.assert_allclose(quads[:, 1], edges[:-1, 1], atol=1e-9)
+    np.testing.assert_allclose(quads[:, 2], edges[1:, 1], atol=1e-9)
+    np.testing.assert_allclose(quads[:, 3], edges[1:, 0], atol=1e-9)
+    # so the road's width is readable off the points alone
+    np.testing.assert_allclose(np.linalg.norm(edges[:, 0] - edges[:, 1], axis=1),
+                              8.0, atol=1e-6)
+
+
+def test_a_banked_road_tilts_its_margins_with_the_bank():
+    tilt = np.deg2rad(30.0)
+    up = np.array([0.0, -np.sin(tilt), np.cos(tilt)])
+    spine = RoadSpine([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]], [3.0, 3.0],
+                      up=[up, up])
+    edges = spine.margins()
+    side = np.cross(up, [1.0, 0.0, 0.0])
+    np.testing.assert_allclose(edges[0, 0], 3.0 * side, atol=1e-9)
+    np.testing.assert_allclose(edges[0, 1], -3.0 * side, atol=1e-9)
+    # the line across the road lies in the tilted surface: square to the bank,
+    # not level, so one margin sits higher than the other
+    assert abs(float(np.dot(edges[0, 0] - edges[0, 1], up))) < 1e-9
+    assert edges[0, 0][2] > edges[0, 1][2]
+
+
+def test_ground_origin_is_the_middle_of_the_box_bottom():
+    corners = np.array([[3, 1, 0], [3, 1, 1.5], [3, -1, 1.5], [3, -1, 0],
+                        [-3, 1, 0], [-3, 1, 1.5], [-3, -1, 1.5], [-3, -1, 0]],
+                       float)
+    np.testing.assert_allclose(ground_origin(corners), [0.0, 0.0, 0.0],
+                               atol=1e-9)
+    # a box whose bounding box is not centred on the car's reference point
+    shifted = corners + np.array([1.0, -0.5, 0.2])
+    np.testing.assert_allclose(ground_origin(shifted), [1.0, -0.5, 0.2],
+                               atol=1e-9)
+    box = ground_box(shifted)
+    assert box[list(BOX_BOTTOM)][:, 2].max() == pytest.approx(0.0)
+    assert box[list(BOX_FACES[4])][:, 2].min() == pytest.approx(1.5)
+    # the same point, seen from wherever the box is placed
+    np.testing.assert_allclose(ground_point(shifted, [10.0, 20.0, 5.0],
+                                           np.eye(3)), [11.0, 19.5, 5.2],
+                               atol=1e-9)
+
+
+def test_to_car_frame_undoes_placing_the_box():
+    rot = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    origin = np.array([5.0, 5.0, 1.0])
+    local = np.array([[2.0, 1.0, 0.5], [0.0, 0.0, 0.0]])
+    world = origin + local @ rot.T
+    np.testing.assert_allclose(to_car_frame(world, origin, rot), local, atol=1e-9)
+    # a stack of quads comes back with the shape it went in
+    quads = np.tile(local, (3, 4, 1))
+    assert to_car_frame(quads, origin, rot).shape == quads.shape
+
+
+def test_world_record_leads_with_the_margin_points():
+    spine = build_spine(_straight(120, half=2.5))
+    window = spine.window(60.0)
+    record = world_record(window, pose=([60, 0, 0], [1, 0, 0], [0, 1, 0]))
+    edges = record["spine"]["edges"]
+    assert len(edges) == window.num_nodes
+    assert all(len(pair) == 2 and all(len(point) == 3 for point in pair)
+               for pair in edges)
+
+
+def test_surface_at_reads_the_road_under_a_point_on_the_route():
+    """The height of the ribbon where the car stands, which is what levels the
+    drawn road with the car's ground plane. The arc is measured along the spine's
+    own polyline, so it lands where the window that cuts the spine cuts it."""
+    spine = RoadSpine([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
+                      [3.0, 3.0, 3.0])
+    pt, half, normal, _src, tangent = spine.surface_at(15.0)
+    assert pt[0] == pytest.approx(15.0)
+    assert pt[2] == pytest.approx(0.0)
+    assert half == pytest.approx(3.0)
+    assert np.linalg.norm(normal) == pytest.approx(1.0)
+    # a graded spine keeps its slope: half way up the climbing segment, the
+    # surface is half its rise
+    graded = RoadSpine([[0.0, 0.0, 0.0], [20.0, 0.0, 2.0]], [3.0, 3.0])
+    assert graded.surface_at(graded.s[1] / 2.0)[0][2] == pytest.approx(1.0)
+    # the arc is clamped to the ends of the spine, so a car past either end still
+    # gets a surface rather than nothing
+    assert spine.surface_at(-5.0)[0][0] == pytest.approx(0.0)
+    assert spine.surface_at(100.0)[0][0] == pytest.approx(20.0)
