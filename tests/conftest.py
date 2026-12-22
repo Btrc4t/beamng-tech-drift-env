@@ -50,26 +50,29 @@ def no_game_unless_selected(request):
     a "no game" run must not do to a game a training run is using. The marker
     already keeps the game tests out of such a run; this makes it a hard
     boundary, so a test that reaches for the live env by accident fails loudly
-    instead of quietly driving into the running game.
+    instead of quietly driving into the running game. Tests that stand the game
+    in with their own stub are untouched: they replace ``BeamNGpy`` themselves.
     """
     if any(item.get_closest_marker("game") for item in request.session.items):
         yield
         return
 
-    from beamng_tech_env.core.game import GameDriver
+    from beamng_tech_env.core import game
 
-    original = GameDriver.connect
+    class NoGameBeamNGpy:
+        """Stand-in for the game handle: opening it says no."""
 
-    def refused(self):
-        raise RuntimeError(
-            "this run selected no game test: refusing to connect to BeamNG "
-            "(run with -m game to allow it)")
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError(
+                "this run selected no game test: refusing to connect to BeamNG "
+                "(run with -m game to allow it)")
 
-    GameDriver.connect = refused
+    original = game.BeamNGpy
+    game.BeamNGpy = NoGameBeamNGpy
     try:
         yield
     finally:
-        GameDriver.connect = original
+        game.BeamNGpy = original
 
 
 @pytest.fixture(scope="session")

@@ -933,7 +933,6 @@ class DebugWindow:
 
     def _run(self):
         cv2 = self._cv2
-        _open_window(cv2, self._title)
         shown = False
         mapped = False
         while True:
@@ -942,6 +941,8 @@ class DebugWindow:
                 break
             try:
                 frame = _render_frame(cv2, payload, self._traces, self._layout)
+                if not shown:
+                    _open_window(cv2, self._title)
                 cv2.imshow(self._title, frame)
                 shown = True
                 if cv2.waitKey(1) & 0xFF == 27:  # Esc closes the window
