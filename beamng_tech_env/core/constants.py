@@ -634,6 +634,11 @@ LIDAR_DENSITY = 50  # point density (1 = dense, 100 = sparse)
 BEAM_FRONT = 15  # beams above the horizon row (BEV row BEV_N // 2)
 BEAM_REAR = 5    # beams below it, pointing back
 N_BEAMS = BEAM_FRONT + BEAM_REAR
+# how coarsely a beam is reported: the measured distance is rounded down to this
+# many metres, so the 20 readings take BEAM_STEPS values on a fixed ladder rather
+# than sliding continuously through the float range
+BEAM_STEP_M = 0.5
+BEAM_STEPS = int(LIDAR_MAX_DIST / BEAM_STEP_M)  # 80 readings, 0.0 to the full range
 BEAM_ANGLES = np.sort(((np.concatenate((
     (np.arange(BEAM_FRONT) - (BEAM_FRONT - 1) / 2) * (180.0 / BEAM_FRONT),
     180.0 + (np.arange(BEAM_REAR) - (BEAM_REAR - 1) / 2) * (180.0 / BEAM_REAR),

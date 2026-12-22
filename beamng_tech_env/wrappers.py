@@ -8,7 +8,10 @@ observations from the env:
   apart) and 5 behind it (36 degrees apart). By default a beam reads the road:
   how far its bearing runs along the road the route is on before leaving it, cut
   at the LiDAR range, read off the road's margin points, so the same beams come
-  out whatever else the observation carries. ``--lidar-beams`` makes them read
+  out whatever else the observation carries. Every reading is rounded down to
+  ``BEAM_STEP_M`` (0.5 m), so a beam takes one of BEAM_STEPS values on a fixed
+  ladder instead of sliding continuously through the float range.
+  ``--lidar-beams`` makes them read
   the LiDAR picture instead: from the BEV center to the first obstacle, cut
   short where the road the route runs on ends. The car is not painted in the BEV
   (its own body returns are dropped at the point-cloud stage, see obs.lidar_bev),
@@ -60,6 +63,7 @@ from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
     ANGLE_MAX,
     BEAM_ANGLES,
+    BEAM_STEP_M,
     BEV_CORRIDOR_MAX,
     BEV_CORRIDOR_MIN,
     BEV_N,
@@ -142,8 +146,25 @@ def _beam_table_for(rows_n, cols_n):
     return _TABLES[key]
 
 
+def beam_ladder(dist) -> np.ndarray:
+    """A measured distance in metres, rounded down onto the BEAM_STEP_M ladder.
+
+    Down rather than to the nearest step, so a beam never claims more free ground
+    than it measured: a wall at 10.4 m still reads 10 m, and the full range stays
+    the full range. The small slack stops a distance that lands exactly on a step
+    from dropping to the one below it through rounding, and keeps the readings the
+    same however the same road is turned.
+    """
+    return np.floor(np.minimum(np.asarray(dist, np.float64), LIDAR_MAX_DIST)
+                    / BEAM_STEP_M + 1e-9) * BEAM_STEP_M
+
+
 def bev_to_beams(bev) -> np.ndarray:
     """First-obstacle distance per beam, normalized to [0, 1] (1 = no hit).
+
+    Each reading is rounded down onto the BEAM_STEP_M ladder (see
+    :func:`beam_ladder`), so a beam takes one of BEAM_STEPS values instead of a
+    continuous distance.
 
     bev: (1, n, n), (n, n), or batched (..., 1, n, n) / (..., n, n)
     uint8 BEV. A cut grid (see :func:`crop_bev`) is read the same way, only
@@ -183,7 +204,7 @@ def bev_to_beams(bev) -> np.ndarray:
     # no corridor on this frame means no road raster, so nothing cuts the beam
     edge = np.where(surface.any(axis=(-2, -1))[..., None], edge, LIDAR_MAX_DIST)
     dist = np.minimum(ranges, edge)
-    return (dist / LIDAR_MAX_DIST).astype(np.float32)
+    return (beam_ladder(dist) / LIDAR_MAX_DIST).astype(np.float32)
 
 
 def rear_beams(bev) -> np.ndarray:
@@ -898,7 +919,8 @@ def road_to_beams(front, back, travel=None) -> np.ndarray:
     nose, which is only the same thing when the car is not drifting. The height axis
     is ignored - a beam is a line in the car's ground plane, and only the ribbon's
     footprint decides how far it reaches. For each of the bearings the reading is the
-    distance at which the ray leaves that footprint, cut at ``LIDAR_MAX_DIST``, so a
+    distance at which the ray leaves that footprint, cut at ``LIDAR_MAX_DIST`` and
+    rounded down onto the BEAM_STEP_M ladder, so a
     bearing running along a road that stretches past the range reads the full range,
     and a car standing off the road reads nothing. What the raster also measures - the
     first return off the road - has no counterpart in pure geometry, so these beams
@@ -955,7 +977,7 @@ def road_to_beams(front, back, travel=None) -> np.ndarray:
     if not bool(np.count_nonzero(crosses & (on > 0.0)) % 2):
         return np.zeros(N_BEAMS, np.float32)
     dist = np.where(np.isfinite(exit_at), exit_at, LIDAR_MAX_DIST)
-    return (np.minimum(dist, LIDAR_MAX_DIST) / LIDAR_MAX_DIST).astype(np.float32)
+    return (beam_ladder(dist) / LIDAR_MAX_DIST).astype(np.float32)
 
 
 class Road3DWrapper(gym.Wrapper):

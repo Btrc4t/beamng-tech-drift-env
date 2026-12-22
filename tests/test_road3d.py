@@ -292,10 +292,10 @@ def test_the_beams_of_a_road_are_read_off_its_footprint():
     back = int(np.argmin(np.abs(BEAM_ANGLES + 180.0)))
     # the ribbon stops SPINE_BEHIND_M metres behind the car
     assert beams[back] == pytest.approx(SPINE_BEHIND_M / LIDAR_MAX_DIST)
-    # a bearing that points off the road is cut at the margin its ray crosses
+    # a bearing that points off the road is cut at the margin its ray crosses,
+    # reported down the half metre ladder (the margin is crossed at 4.02 m)
     side = int(np.argmin(np.abs(BEAM_ANGLES - 84.0)))
-    assert beams[side] == pytest.approx(
-        4.0 / np.sin(np.deg2rad(84.0)) / LIDAR_MAX_DIST)
+    assert beams[side] == pytest.approx(4.0 / LIDAR_MAX_DIST)
     # the same road banked up has the same footprint, so the beams do not change
     banked = road_channels(_view(_road_spine(bank=3.0)))
     np.testing.assert_allclose(
@@ -324,9 +324,9 @@ def test_the_forward_beam_points_where_the_car_is_going():
     beams = road_to_beams(front, back, [np.cos(theta), np.sin(theta)])
     ahead = int(np.argmin(np.abs(BEAM_ANGLES)))          # straight down the travel
     nose = int(np.argmin(np.abs(BEAM_ANGLES + drift)))   # straight at the nose
-    # the car is sliding sideways off the road's edge, so the beam down the travel
-    # direction is cut at the margin while the one the nose points at runs along it
-    assert beams[ahead] == pytest.approx(4.0 / np.sin(theta) / LIDAR_MAX_DIST)
+    # direction is cut at the margin (4.21 m, reported as 4 m) while the one the nose
+    # points at runs along it
+    assert beams[ahead] == pytest.approx(4.0 / LIDAR_MAX_DIST)
     assert beams[nose] == pytest.approx(1.0)
     # without a travel direction the bearings start at the nose, which for a road
     # running along the nose is the full range
