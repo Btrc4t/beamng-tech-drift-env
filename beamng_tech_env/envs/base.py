@@ -154,9 +154,10 @@ class BeamNGBaseEnv(gym.Env):
         # road band: only the reward's off-road penalty still applies to those
         # steps, and the episode still ends on damage, the route or reward timeouts
         self.off_road_termination = bool(off_road_termination)
-        # what an off-road step pays: OFFROAD_REWARD_MULT (0, nothing at all) by
-        # default, raised here it keeps part of the driving a step did off the
-        # road (see core.reward.compute_reward)
+        # what an off-road step keeps of its driving reward: OFFROAD_REWARD_MULT
+        # (0, nothing) by default, raised here it keeps part of the driving a step
+        # did off the road (see core.reward.compute_reward). A crash is charged
+        # whatever this says
         self.off_road_mult = (OFFROAD_REWARD_MULT if off_road_mult is None
                              else min(1.0, max(0.0, float(off_road_mult))))
 

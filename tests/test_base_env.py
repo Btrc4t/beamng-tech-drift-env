@@ -1584,10 +1584,11 @@ def test_any_damage_suppresses_every_other_reward():
     assert comps["wp_delta"] == pytest.approx(0.5)
     assert comps["speed_factor"] == 1.0
 
-    # a hit off the road pays nothing at all
+    # a hit off the road still costs the crash: the driving is worth nothing,
+    # but the damage penalty is not scaled by the off-road multiplier
     total, comps = compute_reward(5.0, 200.0, 100.0, offroad=True)
     assert comps["dmg_reward"] == pytest.approx(-0.5)
-    assert total == 0.0
+    assert total == pytest.approx(-0.5)
 
     # the smallest damage still counts as a hit
     total, comps = compute_reward(5.0, 200.0, 0.01, wp_delta=0.5)
@@ -1659,8 +1660,13 @@ def test_an_off_road_step_can_keep_part_of_its_reward():
                           offroad=True, offroad_mult=0.5)
     assert half[1]["reward_mult"] == 0.5
     assert half[0] == pytest.approx(on[0] * 0.5)
-    # the default, and an unset flag, still pay nothing at all
+    # the default, and an unset flag, still pay nothing for the driving
     assert compute_reward(5.0, 200.0, 0.0, offroad=True)[0] == 0.0
+    # a hit is charged however off the road the car is, and however light the
+    # penalty for driving there is
+    assert compute_reward(5.0, 200.0, 100.0, offroad=True)[0] == pytest.approx(-0.5)
+    assert compute_reward(5.0, 200.0, 100.0, offroad=True,
+                          offroad_mult=0.5)[0] == pytest.approx(-0.5)
 
     def env_step(off_road_mult, on_road):
         env = BeamNGBaseEnv(off_road_mult=off_road_mult)

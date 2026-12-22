@@ -105,9 +105,10 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         ends the walk ran through, since the game's own pathfinding would
         otherwise route along a different road than the walked one.
     off_road_mult:
-        What a step taken off the road the route runs on keeps of its reward: 0
-        (OFFROAD_REWARD_MULT, the default) pays nothing at all, 1 pays it as if
-        the car were on the road.
+        What a step taken off the road the route runs on keeps of its driving
+        reward: 0 (OFFROAD_REWARD_MULT, the default) pays nothing for it, 1 pays
+        it as if the car were on the road. A damage penalty is charged whatever
+        this says.
     """
 
     def __init__(self, render_mode=None, human_mode=False, ai_mode=False,

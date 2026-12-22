@@ -109,12 +109,15 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
     extra distance reward. It only limits forward progress: falling back is
     still charged in full. None means no ceiling.
     ``offroad``: the car is off the road the route runs on (the env's on_road
-    determination is False): the whole step is multiplied by ``offroad_mult``
-    (OFFROAD_REWARD_MULT, 0 by default), so an off-road step pays nothing - no
-    route terms, no driving bonus and no damage penalty.
-    ``offroad_mult``: what an off-road step keeps of its reward: 0 (the default)
-    pays nothing at all, 1 pays it as if the car were on the road, and anything
-    between gives the step back part of what its driving earned off the road.
+    determination is False): the step's driving terms are multiplied by
+    ``offroad_mult`` (OFFROAD_REWARD_MULT, 0 by default), so an off-road step
+    pays nothing for drifting, route progress, speed matching or driving. The
+    damage penalty is never multiplied: a crash costs the same wherever it
+    happens.
+    ``offroad_mult``: what an off-road step keeps of its driving reward: 0 (the
+    default) pays nothing for it, 1 pays it as if the car were on the road, and
+    anything between gives the step back part of what its driving earned off the
+    road.
     ``reversing``: the car moves backwards (the drift data's ``reversing``
     flag). A reversing car cannot make route progress, so the drift and
     distance terms are dropped and the reward becomes the alignment gain
@@ -125,7 +128,7 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
     ALIGN_REWARD_MAX_DELTA per step, because the nearest route segment can flip
     direction at a junction and swing the angle by nearly 180 deg in one step.
     The damage penalty is all that survives a step that takes damage, and the
-    off-road multiplier still scales the total.
+    off-road multiplier scales the driving terms, never that penalty.
     ``off_route``: the car is not on the route this step - no line through it
     perpendicular to the route's centerline meets the route (see
     ``core.roads.Route.progress_on_route``), because it is past either end of
@@ -230,8 +233,9 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
     if damaged:
         drift_reward = distance_reward = align_reward = speed_reward = 0.0
 
-    # off-road: the step pays nothing at all, every term included, unless the
-    # run asks for a lighter penalty
+    # off-road: the step keeps only part (nothing, by default) of what its
+    # driving earned, unless the run asks for a lighter penalty. Damage is not
+    # part of that: a hit is charged whatever the car was doing off the road
     reward_mult = offroad_mult if offroad else 1.0
 
     comps = {
@@ -263,10 +267,9 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
     if reversing:
         # a car moving backwards is not driving the route, so its speed is not
         # the route's speed either: only the alignment gain counts
-        total = (align_reward + dmg_reward + drive_reward) * reward_mult
+        total = (align_reward + drive_reward) * reward_mult + dmg_reward
     else:
-        total = (drift_reward + distance_reward + speed_reward
-                + dmg_reward + drive_reward) * reward_mult
+        total = (drift_reward + distance_reward + speed_reward + drive_reward) * reward_mult + dmg_reward
     # deadband: a total smaller than REWARD_DEADBAND in magnitude is noise, not
     # a signal, so it is rounded to 0 on both sides
     if abs(total) < REWARD_DEADBAND:
