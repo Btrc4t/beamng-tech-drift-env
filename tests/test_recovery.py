@@ -108,8 +108,11 @@ def test_first_attempt_kills_a_game_we_launched(monkeypatch):
     assert waits == ["port"]  # no extra grace wait before the relaunch
 
 
-def test_gives_up_after_all_retries():
+def test_gives_up_after_all_retries(monkeypatch):
     driver = _driver()
+    # the last attempt kills: without the stub this test would pkill a game
+    # that happens to be running somewhere else
+    _stub_recovery(monkeypatch, driver)
     for _ in range(MAX_HANG_RECOVERIES):
         driver.recover_from_hang(TimeoutError("tcom call timed out"))
         driver.beamng = FakeBeamNG()
@@ -138,6 +141,18 @@ def test_kill_falls_back_to_the_command_line_when_the_game_survives(monkeypatch)
                         lambda cmd, **kwargs: commands.append(cmd))
     driver.kill_game(force=True)
     assert commands == [["pkill", "-9", "-f", "BeamNG.tech.x64"]]
+
+
+def test_a_run_with_no_game_test_refuses_the_command_line_kill():
+    """The kill by command line needs no connection, so it needs its own guard.
+
+    A driver with no process handle kills any game by name, which would take
+    down a game another process is using; the session fixture in conftest turns
+    that into an error for every run that collected no game test.
+    """
+    driver = GameDriver(launch=False)
+    with pytest.raises(RuntimeError, match="no game test"):
+        driver.kill_game(force=True)
 
 
 def test_beamng_home_prefers_the_environment(monkeypatch):

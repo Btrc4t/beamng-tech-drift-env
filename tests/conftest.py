@@ -13,6 +13,7 @@ Run everything (needs DISPLAY and XAUTHORITY, plus a BeamNG.tech install via
     pytest
 """
 import os
+import subprocess
 import sys
 
 import pytest
@@ -52,6 +53,9 @@ def no_game_unless_selected(request):
     boundary, so a test that reaches for the live env by accident fails loudly
     instead of quietly driving into the running game. Tests that stand the game
     in with their own stub are untouched: they replace ``BeamNGpy`` themselves.
+    The same guard covers the command-line kill, which needs no connection at
+    all: a recovery test that forgets to stub its kill would otherwise pkill the
+    game by name and take down whoever is using it.
     """
     if any(item.get_closest_marker("game") for item in request.session.items):
         yield
@@ -59,20 +63,31 @@ def no_game_unless_selected(request):
 
     from beamng_tech_env.core import game
 
+    def refuse(name):
+        raise RuntimeError(
+            f"this run selected no game test: refusing to {name} BeamNG "
+            "(run with -m game to allow it)")
+
     class NoGameBeamNGpy:
         """Stand-in for the game handle: opening it says no."""
 
         def __init__(self, *args, **kwargs):
-            raise RuntimeError(
-                "this run selected no game test: refusing to connect to BeamNG "
-                "(run with -m game to allow it)")
+            refuse("connect to")
 
-    original = game.BeamNGpy
+    def guarded_run(cmd, **kwargs):
+        """Run a command, unless it is aimed at a game this run never selected."""
+        if "BeamNG" in " ".join(str(part) for part in cmd):
+            refuse("kill")
+        return subprocess.run(cmd, **kwargs)
+
+    original, original_run = game.BeamNGpy, game.subprocess.run
     game.BeamNGpy = NoGameBeamNGpy
+    game.subprocess.run = guarded_run
     try:
         yield
     finally:
         game.BeamNGpy = original
+        game.subprocess.run = original_run
 
 
 @pytest.fixture(scope="session")
