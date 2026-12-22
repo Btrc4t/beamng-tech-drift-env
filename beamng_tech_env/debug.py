@@ -181,6 +181,20 @@ def _full_bev(bev):
     return np.pad(grid, pad)
 
 
+def _open_window(cv2, title):
+    """Create the window without Qt's toolbar, statusbar or right-click menu.
+
+    A window cv2 has never been given is made with the expanded GUI, which bolts
+    a row of zoom/save/panel buttons and a statusbar onto the frame and a
+    "Display properties window" menu onto right-clicks. The plain GUI flags ask
+    for a window with none of that, so the frame is all there is.
+    """
+    try:
+        cv2.namedWindow(title, cv2.WINDOW_AUTOSIZE | cv2.WINDOW_GUI_NORMAL)
+    except Exception:  # noqa: BLE001 - a cv2 without the GUI flags just gets the default
+        pass
+
+
 def _map_window(cv2, title):
     """Make the cv2 window visible so it actually shows.
 
@@ -919,6 +933,7 @@ class DebugWindow:
 
     def _run(self):
         cv2 = self._cv2
+        _open_window(cv2, self._title)
         shown = False
         mapped = False
         while True:
