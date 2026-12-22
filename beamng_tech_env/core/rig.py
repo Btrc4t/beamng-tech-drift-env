@@ -54,7 +54,7 @@ from beamng_tech_env.core.world import (
     fetch_ego_corners,
     ground_box,
     ground_point,
-    to_car_frame,
+    road_sides,
 )
 
 # The virtual steering wheel the rig installs on every car it attaches to in
@@ -125,6 +125,11 @@ class VehicleRig:
         self._imu_angvel = np.zeros(3, dtype=np.float32)
         # BEV of the last get_obs (read by callbacks)
         self._last_bev = None
+        # whether the observation still carries the BEV image: a policy handed the
+        # road as geometry (--road-3d) is given no raster at all, so the LiDAR
+        # binning and the corridor painting are skipped for it (see
+        # wrappers.Road3DWrapper)
+        self.bev_needed = True
         # the z of the street level (the road surface under the car) in the BEV
         # frame, the middle of the BEV's height range (see obs.lidar_bev)
         self._street_z = 0.0
@@ -1227,52 +1232,44 @@ class VehicleRig:
             return None
 
     def road_spine_view(self):
-        """The stretch of road the world model carries, in the car's own frame:
-        ``{"edges": (K, 2, 3), "quads": (K-1, 4, 3), "ego": (8, 3),
-        "travel": (3,), "segments": K-1}`` or None.
+        """The road the world model carries, in the car's own frame:
+        ``{"edges": (K, 2, 3), "edges_back": (M, 2, 3), "ego": (8, 3),
+        "travel": (3,), "segments": K + M - 1}`` or None.
 
-        ``edges`` is the representation: two points per waypoint of the spine,
-        the left and right margin of the road, in ``(forward, left, up)`` metres
-        measured from the middle of the ego box's bottom face - the origin of the
-        car frame, so the road under the car sits at ``up = 0`` and the car's
-        eight corners ``ego`` stand on that plane. ``quads`` is the same road
-        joined into the trapezoids consecutive waypoints make, for anything that
-        wants the surface rather than the points. ``travel`` is the unit vector of
-        the direction the car is actually going (its heading turned by the drift
-        angle), the axis the 3D view is aimed along.
+        ``edges`` is the road in front of the car and ``edges_back`` the road behind
+        it, each ordered outward from the car, sampled every SPINE_NODE_STEP_M (5 m)
+        of route: waypoint n of the front side is 5n metres ahead of the car and
+        waypoint n of the back side 5n metres behind it. Two points per waypoint, the
+        left and right margin of the road, in ``(forward, left, up)`` metres measured
+        from the middle of the ego box's bottom face - the origin of the car frame, so
+        the road under the car sits at ``up = 0`` and the car's eight corners ``ego``
+        stand on that plane. The front side always starts with the cross-section the
+        road makes through that origin: the two margins as the car sees them, so the
+        model is never handed a road without the bit of it the car is on. ``travel``
+        is the unit vector of the direction the car is actually going (its heading
+        turned by the drift angle), the axis the 3D view is aimed along.
 
-        Same SPINE_RADIUS_M radius of road, the same SPINE_BEHIND_M tail behind
-        the car and the same thinning (SPINE_MAX_NODES) as :meth:`road_spine_overlay`, but on the car's real
-        :meth:`road_spine_overlay`, but on the car's real axes rather than the
-        drift-corrected BEV grid ones, and with height kept. Pure computation on
-        the cached spine and the cached State, so it costs one rotation and a
-        few multiplies per call.
+        A route that ends before the grid reaches it stops sampling, so the spare
+        waypoints are simply absent. Pure computation on the cached spine and the
+        cached State, so it costs one rotation and a few multiplies per call.
         """
         try:
             spine = self.road_spine()
             local_box = self.ego_local_box()
-            if spine is None or local_box is None or self.vehicle is None:
+            if spine is None or local_box is None or self.vehicle is None \
+                    or spine.num_nodes < 2:
                 return None
             state = self.vehicle.state
             rot = car_rotation(state)
             origin = ground_point(local_box, np.asarray(state["pos"], float), rot)
             s = float(getattr(self, "_route_s", None) or 0.0)
-            window = spine.window(s)
-            if window is None:
-                return None
-            window = window.thinned()
-            quads = window.quads()
-            if not quads.shape[0]:
-                return None
-            edges = to_car_frame(window.margins(), origin, rot)
-            quads = to_car_frame(quads, origin, rot)
-            # the ribbon's height is the cached navigraph's, which need not agree
-            # with where the game actually rests the car on that road: level it at
-            # the car, so the surface under it is exactly the plane the box stands
-            # on and the car never sinks into the road it is driving on
-            lift = float(to_car_frame(spine.surface_at(s)[0], origin, rot)[2])
-            edges[..., 2] -= lift
-            quads[..., 2] -= lift
+            # the road on the channel's fixed grid, split at the car: the front side
+            # starts with the cross-section the road makes through the middle of the
+            # car's base, and the road's height - the cached navigraph's, which need
+            # not agree with where the game actually rests the car on it - is anchored
+            # at the car so the surface under it is the plane the box stands on
+            front, back = road_sides(spine, s, origin, rot)
+            segments = int(front.shape[0] - 1 + back.shape[0])
             # the view follows the direction the car is travelling in, not the way
             # its nose points: heading turned by the drift angle, the same angle
             # the BEV grid is aligned to. That angle is in degrees, like every
@@ -1280,8 +1277,8 @@ class VehicleRig:
             # can be used as a direction
             theta = np.deg2rad(self._bev_rotation_angle())
             travel = np.array([np.cos(theta), np.sin(theta), 0.0], float)
-            return {"edges": edges, "quads": quads, "ego": ground_box(local_box),
-                    "travel": travel, "segments": int(quads.shape[0])}
+            return {"edges": front, "edges_back": back, "ego": ground_box(local_box),
+                    "travel": travel, "segments": segments}
         except Exception:
             return None
 
@@ -1356,45 +1353,9 @@ class VehicleRig:
             acc = np.zeros(3, dtype=np.float32)
             angvel = np.zeros(3, dtype=np.float32)
 
-        # the BEV-frame rotation (the road-normal up when on-road, the world
-        # up off-road - see _bev_up), computed once and shared by the
-        # road-surface removal and the LiDAR BEV (both transform the point
-        # cloud into the BEV frame; car_bev_rotation copies the State vectors,
-        # so computing it twice per step is wasteful)
-        rot = car_bev_rotation(self.vehicle.state, up=self._bev_up())
-        # the grid rotation this step (the travel-direction alignment, frozen
-        # to the previous step's rotation on a damaged step, see
-        # _bev_rotation_angle)
-        angle = self._bev_rotation_angle(drift)
-        # the LiDAR point cloud with the road surface removed (the returns
-        # within ROAD_SURFACE_TOL of the road surface are dropped on-road),
-        # so the BEV reads the road as empty (street level) and only the
-        # obstacles (returns above the road) as returns; off-road the
-        # road-surface drop is skipped (raw terrain height). It returns the
-        # BEV-frame points, so lidar_bev skips the transform and the
-        # car-body mask, and caches the street level in self._street_z, the
-        # zero of the BEV's height range
-        pc = self._remove_road_surface(self.poll_lidar_points(), rot, drift)
-        # the LiDAR cloud is binned straight onto the observation grid: pooling
-        # the finer BEV_N_RAW grid down to BEV_N takes the highest return in every
-        # block, and every finer cell falls inside one coarser cell, so binning at
-        # BEV_N gives exactly the same grid without building the fine one - a thin
-        # wall covering only part of a cell still reads as an obstacle
-        bev_grid = lidar_bev(
-            pc, self.vehicle.state, drift, n=BEV_N, rot=rot,
-            rotation_angle=angle, in_car_frame=True, street_z=self._street_z)
-        bev = bev_to_obs(bev_grid)
-        # the road the route runs on painted on the BEV as a gradient: the cells
-        # the centerline runs through read BEV_CORRIDOR_MIN and the cells at the
-        # edge of that road read BEV_CORRIDOR_MAX, so the policy sees the line it
-        # is meant to follow and how close the edge of the road is. Where the
-        # LiDAR and that raster disagree the raster wins up to BEV_ROAD_LIDAR_MAX
-        # (140, about 0.3 m above the street): only a reading above it keeps its
-        # value, so the corridor still shows what stands higher than a curb
-        corridor = self._route_corridor(self.vehicle.state, angle)
-        if corridor is not None:
-            bev = draw_route_corridor(bev, corridor)
-        self._last_bev = bev
+        # the LiDAR BEV, only built while the observation still carries it
+        # (see bev_needed): a road-as-geometry policy is handed no raster
+        bev = self._build_bev(drift) if self.bev_needed else None
 
         obs = {
             "rpm":         np.clip(np.array([e["rpm"] / e["maxrpm"]], np.float32), 0.0, 1.0),
@@ -1408,6 +1369,53 @@ class VehicleRig:
             "steering":    np.clip(np.array([wheel_position_deg(e.get("steering", 0.0))
                                             / self.steering_wheel_lock],
                                            np.float32), -1.0, 1.0),
-            "bev":         bev,
         }
+        if bev is not None:
+            obs["bev"] = bev
         return {k: v for k, v in obs.items()}
+
+    def _build_bev(self, drift):
+        """This step's road-corrected, corridor-painted LiDAR BEV image.
+
+        The BEV-frame rotation (the road-normal up when on-road, the world up
+        off-road - see _bev_up) is computed once and shared by the road-surface
+        removal and the LiDAR binning (both transform the point cloud into the BEV
+        frame; car_bev_rotation copies the State vectors, so computing it twice
+        per step is wasteful), and is the rotation the corridor is painted with.
+
+        The point cloud has the road surface removed (the returns within
+        ROAD_SURFACE_TOL of it are dropped on-road), so the BEV reads the road as
+        empty (street level) and only the obstacles (returns above the road) as
+        returns; off-road the drop is skipped (raw terrain height). It comes back
+        in the BEV frame, so lidar_bev skips the transform and the car-body mask,
+        and caches the street level in self._street_z, the zero of the BEV's
+        height range.
+
+        The cloud is binned straight onto the observation grid: pooling the finer
+        BEV_N_RAW grid down to BEV_N takes the highest return in every block, and
+        every finer cell falls inside one coarser cell, so binning at BEV_N gives
+        exactly the same grid without building the fine one - a thin wall covering
+        only part of a cell still reads as an obstacle.
+
+        The road the route runs on is then painted on the grid as a gradient: the
+        cells the centerline runs through read BEV_CORRIDOR_MIN and the cells at the
+        edge of that road read BEV_CORRIDOR_MAX, so the policy sees the line it is
+        meant to follow and how close the edge of the road is. Where the LiDAR and
+        that raster disagree the raster wins up to BEV_ROAD_LIDAR_MAX (140, about
+        0.3 m above the street): only a reading above it keeps its value, so the
+        corridor still shows what stands higher than a curb. Cached as
+        self._last_bev, which the callbacks and the debug window read.
+        """
+        state = self.vehicle.state
+        rot = car_bev_rotation(state, up=self._bev_up())
+        angle = self._bev_rotation_angle(drift)
+        pc = self._remove_road_surface(self.poll_lidar_points(), rot, drift)
+        bev_grid = lidar_bev(
+            pc, state, drift, n=BEV_N, rot=rot,
+            rotation_angle=angle, in_car_frame=True, street_z=self._street_z)
+        bev = bev_to_obs(bev_grid)
+        corridor = self._route_corridor(state, angle)
+        if corridor is not None:
+            bev = draw_route_corridor(bev, corridor)
+        self._last_bev = bev
+        return bev

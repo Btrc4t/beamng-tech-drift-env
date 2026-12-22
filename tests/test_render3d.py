@@ -24,6 +24,7 @@ from beamng_tech_env.core.render3d import (
     camera_basis,
     quads_from_points,
     render_view,
+    road_quads,
 )
 from beamng_tech_env.core.world import RoadSpine
 
@@ -156,6 +157,31 @@ def test_the_empty_waypoints_of_a_short_road_draw_nothing():
     assert quads_from_points(points).shape == spine.quads().shape
     np.testing.assert_array_equal(render_view(cv2, points, _EGO, 320, 320),
                                   render_view(cv2, spine.quads(), _EGO, 320, 320))
+
+
+def test_the_two_sides_of_the_road_are_stitched_into_one_ribbon():
+    """The quads made by the chain of waypoints ahead of the car and the chain behind
+    it meet at the car's own cross-section, so the drawn surface has no gap where the
+    car stands and no spur running back through it from the empty rows."""
+    front = np.array([[[0.0, 4.0, 0.0], [0.0, -4.0, 0.0]],
+                      [[10.0, 4.0, 0.0], [10.0, -4.0, 0.0]],
+                      [[20.0, 4.0, 0.0], [20.0, -4.0, 0.0]]])
+    back = np.zeros((3, 2, 3), float)
+    back[1] = [[-10.0, 4.0, 0.0], [-10.0, -4.0, 0.0]]
+    stitched = road_quads(front, back)
+    assert stitched.shape == (3, 4, 3)
+    # the front chain makes its two quads, the empty rows behind it make none, and
+    # the car's cross-section is closed against the first waypoint that has road
+    np.testing.assert_array_equal(stitched[:2], quads_from_points(front))
+    np.testing.assert_array_equal(stitched[2], [[0.0, 4.0, 0.0], [0.0, -4.0, 0.0],
+                                               [-10.0, -4.0, 0.0], [-10.0, 4.0, 0.0]])
+    # a road that does not reach behind the car at all draws just its front side
+    assert road_quads(front, np.zeros((3, 2, 3))).shape == (2, 4, 3)
+    whole = np.vstack([quads_from_points(front),
+                       [[[0.0, 4.0, 0.0], [0.0, -4.0, 0.0],
+                         [-10.0, -4.0, 0.0], [-10.0, 4.0, 0.0]]]])
+    np.testing.assert_array_equal(render_view(cv2, stitched, _EGO, 320, 320),
+                                  render_view(cv2, whole, _EGO, 320, 320))
 
 
 def test_a_frame_is_cheap_enough_to_render_every_tick():

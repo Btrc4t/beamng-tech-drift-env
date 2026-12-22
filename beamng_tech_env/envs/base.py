@@ -779,8 +779,9 @@ class BeamNGBaseEnv(gym.Env):
         self._off_road_steps = 0
 
         obs = self.rig.get_obs()
-        # keep the reset bird's-eye view so the callback can log the start state
-        self._reset_bev = obs["bev"]
+        # keep the reset bird's-eye view so the callback can log the start state;
+        # a road-as-geometry env carries no raster, so there may be none
+        self._reset_bev = obs.get("bev")
         # keep the full reset observation so the callback can also log the
         # numeric spawn channels (rpm/gear/airspeed/...) next to the BEV image
         self._reset_obs = obs

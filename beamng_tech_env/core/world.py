@@ -33,12 +33,15 @@ import numpy as np
 from beamng_tech_env.core.constants import (
     BEV_N,
     LIDAR_MAX_DIST,
+    SPINE_AHEAD_STEPS,
     SPINE_BEHIND_M,
+    SPINE_BEHIND_STEPS,
     SPINE_FLATTEN_TOL_M,
     SPINE_MAX_NODES,
     SPINE_MAX_SEG_M,
     SPINE_MIN_SEG_M,
     SPINE_NODE_MIN_M,
+    SPINE_NODE_STEP_M,
     SPINE_RADIUS_M,
     SPINE_WIDTH_TOL_M,
     WORLD_SCHEMA,
@@ -348,6 +351,63 @@ class RoadSpine:
         offsets = side * self.half[:, None]
         return np.stack([self.pts + offsets, self.pts - offsets], axis=1)
 
+    def arc_at(self, point):
+        """The arc position of a world point along the spine's chain.
+
+        The point is projected on the segment it is closest to, so the car's own
+        position tells the model where along the gathered road it stands even when
+        no waypoint sits exactly there.
+        """
+        point = np.asarray(point, float)
+        best_arc, best_dist = 0.0, float("inf")
+        for i in range(self.num_nodes - 1):
+            start, end = self.pts[i], self.pts[i + 1]
+            step = end - start
+            length = float(step @ step)
+            if length < 1e-12:
+                continue
+            t = min(max(float((point - start) @ step) / length, 0.0), 1.0)
+            dist = float(np.linalg.norm(point - (start + t * step)))
+            if dist < best_dist:
+                best_dist, best_arc = dist, float(self.s[i] + t * np.sqrt(length))
+        return best_arc
+
+    def margins_at(self, s):
+        """The road's two margin points at arc ``s``, as ``(2, 3)`` world metres.
+
+        The left margin first, the right margin second, both square to the road at
+        that point and tilted by its bank - the same pair a spine node carries.
+        """
+        pt, half, side = self.cross_section(s)
+        return np.stack([pt + side * half, pt - side * half])
+
+    def samples_around(self, s, ahead=SPINE_AHEAD_STEPS, behind=SPINE_BEHIND_STEPS,
+                       step=SPINE_NODE_STEP_M):
+        """The fixed grid of arc positions around the car: ``(ahead, behind)``.
+
+        Every ``step`` metres of route, ``ahead`` of them in front of ``s`` and
+        ``behind`` of them behind it, each list ordered outward from the car. A
+        route that ends before the grid reaches it simply gives no sample past its
+        end, so the channel's spare rows stay empty instead of repeating the last
+        waypoint of the road.
+        """
+        total = float(self.s[-1])
+        s = min(max(float(s), 0.0), total)
+        front = [s + step * k for k in range(1, ahead + 1) if s + step * k <= total]
+        back = [s - step * k for k in range(1, behind + 1) if s - step * k >= 0.0]
+        return front, back
+
+    def cross_section(self, s):
+        """``(centerline point, half-width, sideways unit direction)`` at arc ``s``.
+
+        Where the road is crossed at the car's own position: the two margin points
+        of that cross-section are ``point +/- side * half``, with ``side`` square to
+        the road at ``s`` and tilting with its bank.
+        """
+        pt, half, up, _, tangent = self.surface_at(s)
+        side = _unit(np.cross(up, tangent), _UP)
+        return pt, float(half), side
+
     def quads(self):
         """The road surface as one trapezoid per spine segment, (K-1, 4, 3).
 
@@ -426,6 +486,45 @@ class RoadSpine:
             "tangents": self.tangent.tolist(),
             "arc": self.s.tolist(),
         }
+
+
+def road_sides(spine, s, origin, axes):
+    """The road the channel carries, split into the two sides of the car.
+
+    Returns ``(front, back)`` in the car's own frame: ``front`` starts with the
+    cross-section the road makes through ``origin`` - the middle of the car's base -
+    and runs outward along the route SPINE_AHEAD_STEPS waypoints of SPINE_NODE_STEP_M
+    metres each, ``back`` runs the other way with SPINE_BEHIND_STEPS of them, nearest
+    waypoint first. A route that ends before the grid reaches it stops early, so the
+    spare rows of the channel stay empty. The road's height is anchored at the car,
+    so the surface under it sits in the car's ground plane, and the pair at the front
+    of the channel is level with it: the line the two points make runs through the
+    car and spans the road's width there, the two of them straddling the car only
+    where the car sits on the road's centerline.
+    """
+    ahead, behind = spine.samples_around(s)
+    point, half, side = spine.cross_section(s)
+    centre = to_car_frame(point, origin, axes)
+    lift = float(centre[2])
+
+    def level(arcs):
+        """The margins at a run of arcs, in the car's frame, with the road's height
+        at the car taken out of them."""
+        if not arcs:
+            return np.zeros((0, 2, 3), float)
+        pts = to_car_frame([spine.margins_at(arc) for arc in arcs], origin, axes)
+        pts[..., 2] -= lift
+        return pts
+
+    # the road's sideways direction, flattened into the car's ground plane, so the
+    # cross-section through the car is square to the road but not tilted by its bank
+    rel = centre - np.array([0.0, 0.0, lift])
+    side_car = _unit(np.asarray(side, float) @ axes, np.array([0.0, 1.0, 0.0]))
+    side_car[2] = 0.0
+    side_car = _unit(side_car, np.array([0.0, 1.0, 0.0]))
+    offset = float(rel[:2] @ side_car[:2])
+    anchor = np.stack([side_car * (offset + half), side_car * (offset - half)])
+    return (np.vstack([anchor.reshape(1, 2, 3), level(ahead)]), level(behind))
 
 
 def _clip_halfplane(poly, normal, point, reach):

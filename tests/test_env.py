@@ -90,6 +90,42 @@ def test_debug_window(env, n_steps=10):
         wrapped.window.close()
 
 
+def test_debug_window_with_the_road_as_geometry(env, n_steps=10):
+    """In `--road-3d` the window stays 3D and the env builds no raster at all.
+
+    The observation carries no BEV, the rig never bins a LiDAR cloud onto a grid,
+    and every frame still carries a 3D road view - an episode whose route the
+    planner could not find shows the car on empty sky rather than the top-down
+    grid the policy is not handed."""
+    from beamng_tech_env.debug import DebugWindowWrapper
+    from beamng_tech_env.wrappers import Road3DWrapper
+    inner = env.unwrapped
+    space = inner.observation_space
+    # the rig is shared with the rest of the session, and a frame another test
+    # rendered would otherwise still be sitting in it
+    inner.rig._last_bev = None
+    wrapped = DebugWindowWrapper(Road3DWrapper(env))
+    try:
+        obs, _ = wrapped.reset(seed=0)
+        assert "bev" not in obs
+        assert "road_front" in obs and "road_back" in obs
+        for _ in range(n_steps):
+            obs, _, term, trunc, _ = wrapped.step(env.action_space.sample())
+            if term or trunc:
+                break
+        extras = wrapped._extras(obs)
+        assert extras[0] is None, "the BEV grid was still built in 3D mode"
+        assert extras[1] is None, "the road outlines were still rasterized"
+        assert extras[11] is not None, "the frame lost its 3D road view"
+        assert inner.rig._last_bev is None, "the rig still rendered a BEV"
+    finally:
+        wrapped.window.close()
+        # the game env is shared across the session: put the raster and the key
+        # it was declared under back
+        inner.rig.bev_needed = True
+        inner.observation_space = space
+
+
 def test_diagnose(env):
     """Every observation key must be present and inside its declared space."""
     obs, info = env.reset(seed=0)

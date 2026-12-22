@@ -78,8 +78,9 @@ class RemoteGameServer:
 
     ``debug_window`` shows a live cv2 debug window (BEV + beams + telemetry)
     on this host, fed by every reset/step. ``road3d`` adds the road the route
-    runs on to the observation as geometry (see Road3DWrapper), computed here
-    where the rig lives so it crosses the network with the observation.
+    runs on to the observation as geometry - the ``road_front`` and
+    ``road_back`` channels (see Road3DWrapper) - computed here where the rig
+    lives so it crosses the network with the observation.
     """
 
     def __init__(self, zmq_port=ZMQ_PORT, host="localhost", debug_window=False,

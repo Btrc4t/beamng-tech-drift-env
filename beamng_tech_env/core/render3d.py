@@ -80,13 +80,11 @@ def camera_basis(height, travel=None):
 def quads_from_points(points):
     """The road surface as one trapezoid per segment, from ``(K, 2, 3)`` points.
 
-    ``points`` is the layout the observation carries: two margin points per
-    waypoint, left and right. A waypoint whose two points are both zero is not a
-    place on the road at all - it is the empty slot the tensor uses when the road
-    needs fewer waypoints than it holds - so it is skipped together with any
-    segment touching it, rather than drawn as a spur from the end of the road back
-    to the car's origin. Consecutive surviving waypoints share an edge, so the
-    ribbon stays connected.
+    ``points`` is one chain of the road: two margin points per waypoint, left and
+    right, ordered along it. A waypoint whose two points are both zero is not a place
+    on the road at all - it is the empty slot the tensor uses when a side has fewer
+    waypoints than it holds - so it is skipped together with any segment touching it.
+    Consecutive surviving waypoints share an edge, so the ribbon stays connected.
     """
     pts = np.asarray(points, float)
     if pts.ndim != 3 or pts.shape[1:] != (2, 3) or pts.shape[0] < 2:
@@ -101,6 +99,31 @@ def quads_from_points(points):
         quads[k, 1] = pts[i, 1]
         quads[k, 2] = pts[j, 1]
         quads[k, 3] = pts[j, 0]
+    return quads
+
+
+def road_quads(front, back):
+    """The road as trapezoids, from the two chains of margin points the car carries.
+
+    ``front`` is the road in front of the car, starting with the cross-section the
+    road makes through the middle of its base, and ``back`` the road behind it, each
+    ordered outward from the car. The two chains join at that cross-section: its pair
+    is closed against the first waypoint behind the car, so the surface is one ribbon
+    rather than two strips with a gap where the car stands.
+    """
+    quads = quads_from_points(front)
+    behind = np.asarray(back, float)
+    if behind.ndim != 3 or behind.shape[1:] != (2, 3):
+        return quads
+    real = np.nonzero(np.abs(behind).sum(axis=(1, 2)) > 0.0)[0]
+    if not real.size:
+        return quads
+    quads = np.vstack([quads, quads_from_points(behind)])
+    car = np.asarray(front, float)
+    if car.ndim == 3 and car.shape[0] and np.abs(car[0]).sum() > 0.0:
+        far = behind[real[0]]
+        quads = np.vstack([quads,
+                           np.array([car[0, 0], car[0, 1], far[1], far[0]]).reshape(1, 4, 3)])
     return quads
 
 

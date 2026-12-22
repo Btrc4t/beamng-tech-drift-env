@@ -76,10 +76,11 @@ def main():
                              "telemetry) on this host")
     parser.add_argument("--road-3d", action="store_true",
                         help="add the road the route runs on to every observation "
-                             "as geometry (the road3d channel: the route's "
-                             "waypoints, each carrying its left and right road "
-                             "margin point in the car's frame), computed on this "
-                             "host so it crosses the network with the obs")
+                             "as geometry (the road_front and road_back channels: "
+                             "the route sampled every 5 m, each waypoint carrying "
+                             "its left and right road margin point in the car's "
+                             "frame), computed on this host so it crosses the "
+                             "network with the obs")
     parser.add_argument("--distance-cap-kmh", type=float, default=None,
                         help="the speed (kph) beyond which the route-progress "
                              "reward stops growing (default 50; 0 removes the "

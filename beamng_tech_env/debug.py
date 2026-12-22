@@ -41,10 +41,12 @@ from beamng_tech_env.core.constants import (
     MAX_GEAR,
     N_BEAMS,
     SPEED_TOLERANCE,
+    SPINE_SCALE_M,
     STEERING_AXES,
     pedals_from_action,
 )
-from beamng_tech_env.wrappers import BEAM_ANGLES, bev_to_beams, road3d_to_beams
+from beamng_tech_env.core.world import ground_box
+from beamng_tech_env.wrappers import BEAM_ANGLES, bev_to_beams, road_to_beams
 
 __all__ = ["DebugWindow", "DebugWindowWrapper", "make_layout"]
 
@@ -265,14 +267,16 @@ def _beam_dists(p):
     beams = p.get("beams")
     if beams is not None:
         return np.asarray(beams, float).reshape(-1, N_BEAMS)[-1] * LIDAR_MAX_DIST
-    road = p.get("road3d")
+    road = p.get("road_front")
     if road is not None:
-        pts = np.asarray(road, float)
+        road = np.asarray(road, float)
+        behind = p.get("road_back")
+        back = np.zeros((0, 2, 3), float) if behind is None else np.asarray(behind, float)
         # the margin points are in the car's frame while the bearings start at the
         # direction the car is travelling, so the view's travel direction is what
         # turns one into the other
-        return road3d_to_beams(pts[..., -3:],
-                               (p.get("view3d") or {}).get("travel")) * LIDAR_MAX_DIST
+        return road_to_beams(road[..., -3:], back[..., -3:],
+                             (p.get("view3d") or {}).get("travel")) * LIDAR_MAX_DIST
     bev = p.get("bev")
     if bev is not None and bev.shape[-2:] == (BEV_N, BEV_N):
         return bev_to_beams(bev) * LIDAR_MAX_DIST
@@ -296,26 +300,71 @@ def _beam_rays(dists, travel=None):
     return np.stack([np.zeros_like(ends), ends], axis=1)
 
 
+def _view_from_observation(obs, rig):
+    """The 3D panel's view when the rig cannot give one.
+
+    The road channels the observation carries are the same margin points the rig's
+    view holds, scaled by ``SPINE_SCALE_M``, so an episode whose env has no rig of
+    its own (the client of a hosted env, the road coming from the game's host) still
+    draws its road. Where there is no road either - an episode that never got a
+    route - the channels are the neutral zeros and the panel shows the car's box on
+    empty sky, or nothing at all: the window keeps showing the world the model is
+    handed instead of slipping back to a bird's-eye view it is not.
+    """
+    front = np.asarray(obs.get("road_front"), float)
+    back = np.asarray(obs.get("road_back"), float)
+    # a frame stack keeps its newest frame last, so that is the one drawn
+    if front.ndim == 4:
+        front = front[..., -3:]
+    if back.ndim == 4:
+        back = back[..., -3:]
+    if front.ndim != 3 or front.shape[1:] != (2, 3):
+        front = np.zeros((0, 2, 3), float)
+    if back.ndim != 3 or back.shape[1:] != (2, 3):
+        back = np.zeros((0, 2, 3), float)
+    ego = None
+    travel = None
+    if rig is not None:
+        try:
+            local = rig.ego_local_box()
+            if local is not None:
+                ego = ground_box(local)
+            theta = np.deg2rad(rig._bev_rotation_angle())
+            travel = np.array([np.cos(theta), np.sin(theta), 0.0], float)
+        except Exception:
+            pass   # no pose to place the box on: the panel is just empty sky
+    # a waypoint with nothing in it is its two margin points left at zero, so the
+    # number of filled ones is how much road there is to draw
+    filled = int((front != 0).any(axis=(1, 2)).sum()
+                 + (back != 0).any(axis=(1, 2)).sum())
+    return {"edges": front * SPINE_SCALE_M, "edges_back": back * SPINE_SCALE_M,
+            "ego": ego, "travel": travel, "segments": max(filled - 1, 0)}
+
+
 def _draw_view3d(cv2, frame, view, L, beams=None):
     """The 3D road view in the panel the BEV would occupy.
 
-    ``view`` is the rig's road_spine_view dict: the road as the margin points of
-    its waypoints and the ego box's corners, both in the car's own frame with the
-    middle of the box's bottom face at the origin, level with the road surface at
-    the car. They are rasterized from a camera behind and above the car aimed along
-    the direction it is travelling, so the panel shows the road as the model sees
-    it: a ribbon of connected quads tilting with the bank, with the car's bounding
-    box standing on it and turned by its drift angle. Waypoints carrying no road -
-    the empty slots of the fixed-size channel - are left out, so the ribbon stops
-    where the road does instead of running back through the car. ``beams`` is the
-    ``(N, 2, 3)`` start and end point of every beam ray, drawn over the road so the
-    readings the model is handed are visible, not just the surface they run along.
+    ``view`` is the rig's road_spine_view dict: the road in front of the car and the
+    road behind it as the margin points of their waypoints, plus the ego box's
+    corners, all in the car's own frame with the middle of the box's bottom face at
+    the origin, level with the road surface at the car. They are rasterized from a
+    camera behind and above the car aimed along the direction it is travelling, so
+    the panel shows the road as the model sees it: a ribbon of connected quads tilting
+    with the bank, with the car's bounding box standing on it and turned by its drift
+    angle. Waypoints carrying no road - the empty slots of the fixed-size channels -
+    are left out, so the ribbon stops where the road does instead of running back
+    through the car. ``beams`` is the ``(N, 2, 3)`` start and end point of every beam
+    ray, drawn over the road so the readings the model is handed are visible, not just
+    the surface they run along.
     """
-    points = view.get("points")
-    if points is None:
-        points = view.get("edges", view.get("quads"))
+    front = view.get("edges", view.get("points"))
+    back = view.get("edges_back", view.get("back"))
+    if front is not None and back is not None:
+        road = render3d.road_quads(front, back)
+    else:
+        road = front if front is not None else view.get("quads")
     frame[:L.bev_px, :L.bev_px] = render3d.render_view(
-        cv2, points, view["ego"], L.bev_px, L.bev_px, view.get("travel"), beams)
+        cv2, road, view.get("ego"), L.bev_px, L.bev_px, view.get("travel"), beams)
 
 
 def _draw_ego_box(cv2, img, box, L):
@@ -640,8 +689,13 @@ def _render_frame(cv2, p, traces, L):
         # they were taken from
         rays = (_beam_rays(dists, view.get("travel")) if dists is not None else None)
         _draw_view3d(cv2, frame, view, L, rays)
-        _label(cv2, frame, "3D ROAD VIEW + BEAMS" if rays is not None
-               else "3D ROAD VIEW", 0, L)
+        # an episode with no road to carry (no route, a road the spine could not
+        # be built from) says so on the panel instead of showing the BEV
+        if not view.get("segments"):
+            _label(cv2, frame, "3D ROAD VIEW (no road this episode)", 0, L)
+        else:
+            _label(cv2, frame, "3D ROAD VIEW + BEAMS" if rays is not None
+                   else "3D ROAD VIEW", 0, L)
     elif p["bev"] is not None:
         # beam overlay: one ray per beam, from the beams the policy is handed
         # (--beams), from the road it carries as geometry, or from the LiDAR BEV;
@@ -709,13 +763,20 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
         "ego_box": (np.asarray(ego_box, float)
                     if ego_box is not None and len(ego_box) == 8 else None),
         "view3d": (None if view3d is None else
-                   {"points": np.asarray(view3d["edges"], float),
-                    "ego": np.asarray(view3d["ego"], float),
+                   {"points": np.asarray(view3d.get("edges",
+                                               view3d.get("points")), float),
+                    "back": (np.asarray(view3d["edges_back"], float)
+                             if view3d.get("edges_back") is not None
+                             and len(view3d["edges_back"]) else None),
+                    "ego": (np.asarray(view3d["ego"], float)
+                            if view3d.get("ego") is not None else None),
                     "travel": np.asarray(view3d.get("travel"), float)
                     if view3d.get("travel") is not None else None,
-                    "segments": int(view3d["segments"])}),
-        "road3d": (np.asarray(obs["road3d"], float)
-                   if obs.get("road3d") is not None else None),
+                    "segments": int(view3d.get("segments", 0))}),
+        "road_front": (np.asarray(obs["road_front"], float)
+                       if obs.get("road_front") is not None else None),
+        "road_back": (np.asarray(obs["road_back"], float)
+                      if obs.get("road_back") is not None else None),
         "bev_crop": crop if crop in ("half", "quarter") else None,
         "waypoints": (
             {"points": np.asarray(waypoints["points"], float),
@@ -831,6 +892,7 @@ class DebugWindow:
                                      centerline, centerline_dist, on_road,
                                      waypoints, attack_angle, turn_ahead,
                                      beams, pedals, ideal_speed, surface, crop,
+                                     spine=spine, ego_box=ego_box,
                                      view3d=view3d))
 
     def close(self):
@@ -922,7 +984,10 @@ class DebugWindowWrapper(gym.Wrapper):
     window (--half-bev, --quarter-bev) is marked on the panel in red: the
     window still draws the whole grid, so the shading shows what the policy is
     not seeing. A 3D road wrapper anywhere below it (--road-3d) swaps the BEV
-    panel for the 3D view of the road the model carries.
+    panel for the 3D view of the road the model carries: in that mode none of the
+    top-down rasters are computed, and the 3D panel is drawn even for an episode
+    with no road at all, so the window never falls back to a grid the policy is
+    not handed.
 
         env = DebugWindowWrapper(env)
     """
@@ -947,62 +1012,85 @@ class DebugWindowWrapper(gym.Wrapper):
         BeamsWrapper; the rig keeps the last BEV it rendered and derives the
         outlines/centerline/waypoints/attack angle/on-road flag/turn/spine/box
         from its cached navigraph, route and vehicle state). All extras are None
-        when the env has no rig (e.g. a replay-free dummy env)."""
-        bev = obs.get("bev")
-        outlines = None
-        centerline = None
-        centerline_dist = None
-        on_road = None
-        surface = None
-        waypoints = None
-        attack_angle = None
-        turn_ahead = None
-        spine = None
-        ego_box = None
-        view3d = None
+        when the env has no rig (e.g. a replay-free dummy env).
+
+        In 3D mode (--road-3d) none of the top-down rasters are computed at all:
+        the panel is the road as the model carries it, so the BEV grid, its
+        corridor, the surface outlines, the waypoints, the spine overlay and the
+        box on the grid would be built and then thrown away. Only the scalars the
+        telemetry panel shows are still read, and the 3D view is always built -
+        an episode with no road to show draws an empty one rather than falling
+        back to a bird's-eye view the policy is not handed."""
         rig = getattr(self.env.unwrapped, "rig", None)
+        attack_angle = on_road = turn_ahead = None
         if rig is not None:
-            # the window shows the whole bird's-eye view even when the policy is
-            # looking at only part of it (--half-bev, --quarter-bev), so the car
-            # keeps its place in the middle of the grid it was drawn for
-            if bev is None or bev.shape[-2:] != (BEV_N, BEV_N):
-                bev = getattr(rig, "_last_bev", bev)
-            fn = getattr(rig, "road_surface_outlines", None)
-            if fn is not None:
-                outlines = fn() or None
-            fn = getattr(rig, "road_centerline", None)
-            if fn is not None:
-                centerline, centerline_dist = fn()
-            fn = getattr(rig, "route_waypoints", None)
-            if fn is not None:
-                wps = fn()
-                waypoints = wps if wps is not None else None
             fn = getattr(rig, "route_attack_angle", None)
             if fn is not None:
                 attack_angle = fn()
             fn = getattr(rig, "on_road", None)
             if fn is not None:
                 on_road = fn()
-            fn = getattr(rig, "route_surface_cells", None)
-            if fn is not None:
-                surface = fn()
             fn = getattr(rig, "route_turn_ahead", None)
             if fn is not None:
                 # the raw degrees: the panel shows them unsigned-normalized
                 turn_ahead = fn()
-            fn = getattr(rig, "road_spine_overlay", None)
-            if fn is not None:
-                spine = fn()
-            fn = getattr(rig, "ego_box_overlay", None)
-            if fn is not None:
-                ego_box = fn()
-            if self.view_3d:
-                fn = getattr(rig, "road_spine_view", None)
-                if fn is not None:
-                    view3d = fn()
+        if self.view_3d:
+            bev = outlines = centerline = waypoints = None
+            surface = spine = ego_box = None
+            fn = (getattr(rig, "road_centerline_dist", None)
+                  if rig is not None else None)
+            # only the distance to the centerline, which the panel prints: the
+            # polyline is drawn on the grid that is not on screen here
+            centerline_dist = fn() if fn is not None else None
+            fn = (getattr(rig, "road_spine_view", None)
+                  if rig is not None else None)
+            view3d = fn() if fn is not None else None
+            if view3d is None:
+                view3d = _view_from_observation(obs, rig)
+        else:
+            bev, outlines, centerline, centerline_dist, waypoints, surface, \
+                spine, ego_box = self._bev_extras(obs, rig)
+            view3d = None
         return (bev, outlines, centerline, centerline_dist, on_road,
                 waypoints, attack_angle, turn_ahead, surface, spine, ego_box,
                 view3d)
+
+    def _bev_extras(self, obs, rig):
+        """The overlays the top-down panel draws: the BEV grid, the road surface
+        outlines, the merged centerline (its polyline and the car's distance to
+        it), the route waypoints, the road the route runs on, the vector spine and
+        the ego box. All None when the env has no rig (see _extras)."""
+        if rig is None:
+            return obs.get("bev"), None, None, None, None, None, None, None
+        # the window shows the whole bird's-eye view even when the policy is
+        # looking at only part of it (--half-bev, --quarter-bev), so the car
+        # keeps its place in the middle of the grid it was drawn for
+        bev = obs.get("bev")
+        if bev is None or bev.shape[-2:] != (BEV_N, BEV_N):
+            bev = getattr(rig, "_last_bev", bev)
+        outlines = centerline = centerline_dist = None
+        waypoints = surface = spine = ego_box = None
+        fn = getattr(rig, "road_surface_outlines", None)
+        if fn is not None:
+            outlines = fn() or None
+        fn = getattr(rig, "road_centerline", None)
+        if fn is not None:
+            centerline, centerline_dist = fn()
+        fn = getattr(rig, "route_waypoints", None)
+        if fn is not None:
+            wps = fn()
+            waypoints = wps if wps is not None else None
+        fn = getattr(rig, "route_surface_cells", None)
+        if fn is not None:
+            surface = fn()
+        fn = getattr(rig, "road_spine_overlay", None)
+        if fn is not None:
+            spine = fn()
+        fn = getattr(rig, "ego_box_overlay", None)
+        if fn is not None:
+            ego_box = fn()
+        return (bev, outlines, centerline, centerline_dist, waypoints, surface,
+                spine, ego_box)
 
     def reset(self, seed=None, options=None):
         # bring the window back if it was closed (e.g. Esc) - a hosted env is

@@ -684,13 +684,12 @@ def test_wrapper_extras_use_rig():
         def road_spine_view(self):
             return {"edges": np.array([[[0.0, 4.0, 0.0], [0.0, -4.0, 0.0]],
                                         [[20.0, 4.0, 0.0], [20.0, -4.0, 0.0]]]),
-                    "quads": np.array([[[0.0, 4.0, 0.0], [0.0, -4.0, 0.0],
-                                        [20.0, -4.0, 0.0], [20.0, 4.0, 0.0]]]),
+                    "edges_back": np.array([[[-10.0, 4.0, 0.0], [-10.0, -4.0, 0.0]]]),
                     "ego": np.array([[2.3, 0.95, 0.0], [2.3, 0.95, 1.38],
                                      [2.3, -0.95, 1.38], [2.3, -0.95, 0.0],
                                      [-2.3, 0.95, 0.0], [-2.3, 0.95, 1.38],
                                      [-2.3, -0.95, 1.38], [-2.3, -0.95, 0.0]]),
-                    "segments": 1}
+                    "segments": 2}
 
     env = _FakeEnv()
     env.rig = _Rig()
@@ -775,22 +774,23 @@ def test_the_3d_view_draws_the_beam_reads():
     """In 3D mode the rays the model is handed are drawn over the road, with their
     bearings starting at the direction the car is travelling rather than its nose."""
     from beamng_tech_env.core.constants import BEAM_ANGLES, N_BEAMS
-    from beamng_tech_env.core.world import RoadSpine
+    from beamng_tech_env.core.world import RoadSpine, road_sides
     from beamng_tech_env.debug import _beam_dists, _beam_rays
-    from beamng_tech_env.wrappers import road3d_channel
+    from beamng_tech_env.wrappers import road_channels
 
     L = make_layout(960)
-    xs = list(range(-15, 61, 5))
-    edges = RoadSpine([[x, 0.0, 0.0] for x in xs], [4.0] * len(xs)).margins()
-    channel = road3d_channel({"edges": edges})
+    spine = RoadSpine([[x, 0.0, 0.0] for x in range(-15, 61, 5)], [4.0] * 16)
+    front, back = road_sides(spine, 15.0, np.zeros(3), np.eye(3))
+    channels = road_channels({"edges": front, "edges_back": back})
     ego = np.array([[2.3, 0.95, 0.0], [2.3, 0.95, 1.38], [2.3, -0.95, 1.38],
                     [2.3, -0.95, 0.0], [-2.3, 0.95, 0.0], [-2.3, 0.95, 1.38],
                     [-2.3, -0.95, 1.38], [-2.3, -0.95, 0.0]])
     travel = np.array([0.0, 1.0, 0.0])  # the car is sliding sideways
-    view = {"edges": edges, "ego": ego, "travel": travel,
-            "segments": len(edges) - 1}
-    payload = _payload_from({"road3d": channel}, None, 0.0, None, view3d=view)
-    assert payload["road3d"].shape == channel.shape
+    view = {"edges": front, "edges_back": back, "ego": ego, "travel": travel,
+            "segments": front.shape[0] - 1 + back.shape[0]}
+    payload = _payload_from(channels, None, 0.0, None, view3d=view)
+    assert payload["road_front"].shape == channels["road_front"].shape
+    assert payload["road_back"].shape == channels["road_back"].shape
     dists = _beam_dists(payload)
     assert dists.shape == (N_BEAMS,)
     # the beam down the travel direction leaves the road at its 4 m margin
@@ -800,8 +800,8 @@ def test_the_3d_view_draws_the_beam_reads():
     assert rays.shape == (N_BEAMS, 2, 3)
     assert np.all(rays[:, 0] == 0.0)
     assert np.allclose(np.linalg.norm(rays[:, 1], axis=1), dists)
-    # the rays change the picture; with no road channel there is nothing to draw
-    plain = dict(payload, road3d=None)
+    # the rays change the picture; with no road channels there is nothing to draw
+    plain = dict(payload, road_front=None, road_back=None)
     assert _beam_dists(plain) is None
     assert not np.array_equal(_render_frame(cv2, payload, make_traces(), L),
                              _render_frame(cv2, plain, make_traces(), L))
@@ -813,3 +813,116 @@ def test_the_window_reads_3d_mode_off_the_env_chain():
     assert _env_wants_3d(env) is False
     assert _env_wants_3d(Road3DWrapper(env)) is True
     assert _env_wants_3d(Road3DWrapper(_FakeEnv())) is True
+
+
+def test_a_road_geometry_panel_never_falls_back_to_the_bev():
+    """An episode with no route still draws the 3D panel.
+
+    The panel is decided by what the env is in, not by whether a road happened to
+    be available this frame: a policy that carries the road as geometry is never
+    handed a bird's-eye grid, so the window shows the empty 3D view - the car's box
+    on open sky - instead of slipping back to the BEV a few timesteps in. It also
+    computes none of the top-down rasters, which in this mode would be built and
+    thrown away."""
+    from beamng_tech_env.core.render3d import _SKY
+    from beamng_tech_env.wrappers import Road3DWrapper
+
+    class _NoRoadRig:
+        def road_spine_view(self):
+            return None
+
+        def road_centerline_dist(self):
+            return 2.5
+
+        def route_attack_angle(self):
+            return None
+
+        def on_road(self):
+            return False
+
+        def route_turn_ahead(self, span=None, s=None):
+            return None
+
+        def ego_local_box(self):
+            return np.array([[2.3, 0.95, 0.2], [2.3, 0.95, 1.6],
+                            [2.3, -0.95, 1.6], [2.3, -0.95, 0.2],
+                            [-2.3, 0.95, 0.2], [-2.3, 0.95, 1.6],
+                            [-2.3, -0.95, 1.6], [-2.3, -0.95, 0.2]])
+
+        def _bev_rotation_angle(self):
+            return 0.0
+
+        def road_centerline(self):
+            raise AssertionError("the centerline raster was rasterized in 3D mode")
+
+        def road_surface_outlines(self):
+            raise AssertionError("the road outlines were rasterized in 3D mode")
+
+        def route_waypoints(self):
+            raise AssertionError("the waypoints were rasterized in 3D mode")
+
+        def route_surface_cells(self):
+            raise AssertionError("the road surface was rasterized in 3D mode")
+
+        def road_spine_overlay(self):
+            raise AssertionError("the spine overlay was rasterized in 3D mode")
+
+        def ego_box_overlay(self):
+            raise AssertionError("the ego box was rasterized in 3D mode")
+
+    env = _FakeEnv()
+    env.rig = _NoRoadRig()
+    wrapped = DebugWindowWrapper(Road3DWrapper(env))
+    try:
+        obs, _ = wrapped.reset()
+        (bev, outlines, centerline, cl_dist, on_road, waypoints, attack,
+         turn, surface, spine, ego_box, view3d) = wrapped._extras(obs)
+        assert bev is None
+        assert view3d is not None and view3d["segments"] == 0
+        assert view3d["ego"] is not None
+        assert (outlines, centerline, waypoints, surface, spine, ego_box) == \
+            (None, None, None, None, None, None)
+        assert cl_dist == 2.5
+        assert on_road is False
+        L = make_layout(960)
+        frame = _render_frame(cv2, _payload_from(obs, None, 0.0, bev,
+                                                view3d=view3d),
+                             make_traces(), L)
+        sky = np.array(_SKY, np.uint8)
+        # the panel is the 3D view of an empty world, not the BEV grid
+        assert np.array_equal(frame[60, 20], sky)
+        # the car's box is still drawn, below the panel's label
+        assert (frame[40:L.bev_px, :L.bev_px] != sky).sum() > 0
+        # the same frame with a BEV in place of the road view would have been the
+        # top-down grid
+        grid = np.full((1, BEV_N, BEV_N), 128, np.uint8)
+        flat = _render_frame(cv2, _payload_from(obs, None, 0.0, grid),
+                            make_traces(), L)
+        assert (frame[:L.bev_px, :L.bev_px] != flat[:L.bev_px, :L.bev_px]).sum() > 0
+    finally:
+        wrapped.close()
+
+
+def test_the_3d_view_is_rebuilt_from_the_channels_when_there_is_no_rig():
+    """The client of a hosted env has no rig of its own: the road the host computed
+    rides in the observation, scaled by SPINE_SCALE_M, and the panel is built from
+    it rather than showing nothing."""
+    from beamng_tech_env.debug import _view_from_observation
+    from beamng_tech_env.wrappers import road_channels
+
+    front = np.array([[[0.0, 4.0, 0.0], [0.0, -4.0, 0.0]],
+                      [[10.0, 4.0, 0.0], [10.0, -4.0, 0.0]]])
+    obs = road_channels({"edges": front, "edges_back": None, "ego": None,
+                         "travel": None, "segments": 1})
+    view = _view_from_observation(obs, None)
+    assert view["edges"].shape == obs["road_front"].shape
+    np.testing.assert_allclose(view["edges"][:2], front, atol=1e-6)
+    assert not view["edges"][2:].any()
+    assert view["edges_back"].shape == obs["road_back"].shape
+    assert not view["edges_back"].any()
+    assert view["ego"] is None
+    assert view["travel"] is None
+    # the two filled waypoints are one stretch of road, the empty rows nothing
+    assert view["segments"] == 1
+    empty = _view_from_observation(road_channels(None), None)
+    assert empty["segments"] == 0
