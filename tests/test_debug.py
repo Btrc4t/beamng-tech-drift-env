@@ -791,7 +791,7 @@ def test_the_3d_view_draws_the_beam_reads():
     payload = _payload_from(channels, None, 0.0, None, view3d=view)
     assert payload["road_front"].shape == channels["road_front"].shape
     assert payload["road_back"].shape == channels["road_back"].shape
-    dists = _beam_dists(payload)
+    dists = _beam_dists(payload, show_beams=True)
     assert dists.shape == (N_BEAMS,)
     # the beam down the travel direction leaves the road at its 4 m margin
     ahead = int(np.argmin(np.abs(BEAM_ANGLES)))
@@ -805,6 +805,21 @@ def test_the_3d_view_draws_the_beam_reads():
     assert _beam_dists(plain) is None
     assert not np.array_equal(_render_frame(cv2, payload, make_traces(), L),
                              _render_frame(cv2, plain, make_traces(), L))
+    # a run that is not reading beams draws the road alone
+    assert _beam_dists(payload, show_beams=False) is None
+    assert not np.array_equal(_render_frame(cv2, payload, make_traces(), L, False),
+                             _render_frame(cv2, payload, make_traces(), L, True))
+
+
+def test_a_3d_panel_shows_beams_only_when_something_reads_them():
+    """Road geometry is not a beams reading, so the rays stay off unless asked for."""
+    from beamng_tech_env.wrappers import BeamsWrapper, Road3DWrapper
+
+    assert DebugWindowWrapper(_FakeEnv()).show_beams is True  # the BEV panel keeps its rays
+    assert DebugWindowWrapper(Road3DWrapper(_FakeEnv())).show_beams is False
+    assert DebugWindowWrapper(Road3DWrapper(_FakeEnv()), show_beams=True).show_beams is True
+    # a student that is handed beams shows them, teacher or not
+    assert DebugWindowWrapper(Road3DWrapper(BeamsWrapper(_FakeEnv()))).show_beams is True
 
 
 def test_the_window_reads_3d_mode_off_the_env_chain():

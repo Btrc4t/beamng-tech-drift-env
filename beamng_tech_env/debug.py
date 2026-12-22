@@ -267,20 +267,24 @@ def _draw_spine(cv2, img, spine, L):
                    cv2.LINE_AA)
 
 
-def _beam_dists(p):
+def _beam_dists(p, show_beams=True):
     """The beam readings the window draws, in metres, one per bearing.
 
     They are the rays the policy is handed when the observation carries them
-    (``--beams``); a policy that carries the road as geometry has no beams of its
-    own, so they are read off that road's footprint - the same readings a beams
-    teacher is fed from a road-geometry student. Failing both, they are the LiDAR
-    BEV's own. A frame stack keeps its newest frame last, so what is drawn is the
-    current reading. None when there is neither a beams channel, a road nor a grid
-    to trace rays on.
+    (``--beams``). A policy that carries the road as geometry has no beams of its
+    own, so those are read off the road's footprint only when ``show_beams`` says
+    the reading matters to the run - which is what a distillation from a beams
+    teacher does; an ordinary 3D run leaves them off, since nothing there reads
+    them. Failing both, they are the LiDAR BEV's own. A frame stack keeps its
+    newest frame last, so what is drawn is the current reading. None when there is
+    neither a beams channel, a road the run cares about, nor a grid to trace rays
+    on.
     """
     beams = p.get("beams")
     if beams is not None:
         return np.asarray(beams, float).reshape(-1, N_BEAMS)[-1] * LIDAR_MAX_DIST
+    if not show_beams:
+        return None
     road = p.get("road_front")
     if road is not None:
         road = np.asarray(road, float)
@@ -688,12 +692,12 @@ def _draw_panel(cv2, frame, p, traces, L):
         ty = ty1 + trace_gap
 
 
-def _render_frame(cv2, p, traces, L):
+def _render_frame(cv2, p, traces, L, show_beams=True):
     """Draw one frame (the 3D road view or the (road-corrected) LiDAR BEV with its
     road surface outlines and beams on the left, telemetry on the right) and
     return it as a uint8 BGR array."""
     frame = np.zeros((L.height, L.width, 3), np.uint8)
-    dists = _beam_dists(p)
+    dists = _beam_dists(p, show_beams)
     view = p.get("view3d")
     if view is not None:
         # in 3D mode the road model itself is the panel: the same quads the
@@ -829,10 +833,11 @@ class DebugWindow:
     snapshot and the put. ``close`` stops the thread and destroys the window.
     """
 
-    def __init__(self, title="drift debug", width=960):
+    def __init__(self, title="drift debug", width=960, show_beams=True):
         import cv2  # lazy: the window is optional, so don't import it otherwise
         self._cv2 = cv2
         self._title = title
+        self._show_beams = bool(show_beams)
         self._layout = make_layout(width)
         self._traces = make_traces()
         self._queue = queue.Queue(maxsize=1)
@@ -940,7 +945,8 @@ class DebugWindow:
             if payload is None:
                 break
             try:
-                frame = _render_frame(cv2, payload, self._traces, self._layout)
+                frame = _render_frame(cv2, payload, self._traces,
+                                      self._layout, self._show_beams)
                 if not shown:
                     _open_window(cv2, self._title)
                 cv2.imshow(self._title, frame)
@@ -1005,14 +1011,27 @@ class DebugWindowWrapper(gym.Wrapper):
     with no road at all, so the window never falls back to a grid the policy is
     not handed.
 
+    Beam rays are drawn whenever the policy is handed beams. In 3D mode they are
+    left off otherwise - a policy carried on road geometry is not reading beams -
+    unless the caller passes ``show_beams=True``, as a distillation run does when
+    its teacher reads beams.
+
         env = DebugWindowWrapper(env)
     """
 
-    def __init__(self, env, **window_kwargs):
+    def __init__(self, env, show_beams=None, **window_kwargs):
         super().__init__(env)
-        self.window = DebugWindow(**window_kwargs)
         self.crop = _env_bev_crop(env)
         self.view_3d = _env_wants_3d(env)
+        if show_beams is None:
+            # a policy handed the road as geometry has no beams of its own, so the
+            # rays drawn over it are derived rather than read: they are only worth
+            # showing when something in the run uses them, which the caller says
+            # with show_beams. A top-down run always shows its beams.
+            spaces = getattr(env.observation_space, "spaces", {})
+            show_beams = not self.view_3d or "beams" in spaces
+        self.show_beams = bool(show_beams)
+        self.window = DebugWindow(show_beams=self.show_beams, **window_kwargs)
 
     def _beams(self, obs):
         """The beams the observation already carries, so the window draws the
