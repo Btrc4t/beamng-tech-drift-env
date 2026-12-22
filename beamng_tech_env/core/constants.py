@@ -697,30 +697,30 @@ SPINE_FLATTEN_TOL_M = 0.5  # (m) sideways deviation a run may hide before bendin
 SPINE_WIDTH_TOL_M = 0.4  # (m) half-width change a run may hide before breaking
 SPINE_MAX_SEG_M = 25.0  # (m) longest stretch one spine segment may cover
 SPINE_MIN_SEG_M = 2.0  # (m) two nodes closer than this are one node
-# the road the model is handed is sampled on a fixed grid of route metres around
-# the car: every SPINE_NODE_STEP_M metres of route, SPINE_AHEAD_STEPS of them in
-# front and SPINE_BEHIND_STEPS of them behind, plus the car's own cross-section at
-# the car. That is what makes the channel predictable: row n of the front side is
-# always 5n metres ahead of the car and row n of the back side 5n metres behind it,
-# and the side ahead always starts with the pair of margin points of the line the
-# road makes through the middle of the car's base, so the model is never handed a
+# the road the model is handed is sampled on a ladder of route metres around the
+# car: the cross-section the road makes through the middle of the car's base at 0,
+# then lines whose distance from it grows by 1, 1, 2, 3, 5, 8, 13 and 21 metres of
+# route ahead, and by the first three of those steps behind. The ribbon is sampled
+# closely where steering is decided and more loosely further out. Row 0 of the front side is that line through the car and row n the
+# line SPINE_AHEAD_OFFSETS[n - 1] metres of route ahead of it; row n of the back
+# side is SPINE_BEHIND_OFFSETS[n - 1] metres behind, so the model is never handed a
 # road without the bit it is standing on
-SPINE_NODE_STEP_M = 5.0  # (m) of route between the waypoints the model is handed
-SPINE_AHEAD_STEPS = 12  # (steps) of road sampled in front of the car
-SPINE_BEHIND_STEPS = 3  # (steps) of road sampled behind it
-SPINE_AHEAD_NODES = SPINE_AHEAD_STEPS + 1  # (nodes) the front side, the car's own first
-SPINE_BEHIND_NODES = SPINE_BEHIND_STEPS  # (nodes) the back side
-SPINE_MAX_NODES = SPINE_AHEAD_NODES + SPINE_BEHIND_NODES  # (nodes) the whole channel
+SPINE_LINE_STEPS = (1, 1, 2, 3, 5, 8, 13, 21)  # (m) the gap between one line and the next
+SPINE_AHEAD_OFFSETS = np.cumsum(SPINE_LINE_STEPS)  # (m) 1, 2, 4, 7, 12, 20, 33, 54 ahead
+SPINE_BEHIND_LINES = 3  # (lines) of road sampled behind the car
+SPINE_BEHIND_OFFSETS = np.cumsum(SPINE_LINE_STEPS[:SPINE_BEHIND_LINES])  # (m) 1, 2, 4
+SPINE_AHEAD_LINES = len(SPINE_AHEAD_OFFSETS) + 1  # (lines) the front side, the car's own first
+SPINE_MAX_NODES = SPINE_AHEAD_LINES + SPINE_BEHIND_LINES  # (lines) the whole channel
 # how much of the road the world model carries around the car: a radius in
 # metres measured in a straight line from the car, in every direction. The road
 # is the part of the route that is actually that close to the car, not a fixed
 # slice of route ahead of it and behind it - a route that loops back within the
 # radius is still only carried as far as the car can see it
-SPINE_RADIUS_M = 60.0  # (m) straight-line distance from the car the road is carried to
+SPINE_RADIUS_M = float(SPINE_AHEAD_OFFSETS[-1])  # (m) the furthest line, 54 m of route
 # once that whole circle is gathered, the road behind the car is cut back to this
 # much route: behind only has to say where the car came from, the road ahead is
 # what the policy is driving into
-SPINE_BEHIND_M = SPINE_NODE_STEP_M * SPINE_BEHIND_STEPS  # (m) of route kept behind the car
+SPINE_BEHIND_M = float(SPINE_BEHIND_OFFSETS[-1])  # (m) of route kept behind the car
 # waypoints the radius cut or a busy junction leaves bunched within this much of
 # each other collapse into the last one of the bunch; a waypoint is dropped whole,
 # as its pair of margin points, never as one point of that pair
@@ -742,16 +742,20 @@ CAM_LOOK_AHEAD_M = 20.0  # (m) along the road the camera is aimed at
 CAM_FOV_DEG = 60.0  # (deg) the camera's vertical field of view
 CAM_NEAR_M = 0.3  # (m) anything closer than this to the camera is not drawn
 # the two observation channels that carry the road the route runs on (see
-# wrappers.Road3DWrapper): SPINE_AHEAD_NODES waypoints of the road in front of the
-# car and SPINE_BEHIND_NODES of the road behind it, each one a left and a right road
+# wrappers.Road3DWrapper): SPINE_AHEAD_LINES lines of the road in front of the car
+# and SPINE_BEHIND_LINES of the road behind it, each one a left and a right road
 # margin point in the car's own frame, scaled by SPINE_SCALE_M. The front side
 # starts with the cross-section the road makes through the middle of the car's base,
 # so its row 0 is always the road the car is standing on. A route that ends before
-# the grid reaches it leaves the spare rows at zero, which the renderer skips, so no
+# the ladder reaches it leaves the spare rows at zero, which the renderer skips, so no
 # node count or mask channel is needed next to them
-ROAD_FRONT_SHAPE = (SPINE_AHEAD_NODES, 2, 3)
-ROAD_BACK_SHAPE = (SPINE_BEHIND_NODES, 2, 3)
+ROAD_FRONT_SHAPE = (SPINE_AHEAD_LINES, 2, 3)
+ROAD_BACK_SHAPE = (SPINE_BEHIND_LINES, 2, 3)
 ROAD3D_LIMIT_M = 1.0  # (scaled units) the channels' +/- bound, one radius of road
+# every coordinate of the 3D road channels is rounded to this many metres, so the
+# model is handed the road on a tenth-of-a-metre grid rather than to the last
+# decimal the navigraph carries
+ROAD3D_STEP_M = 0.1  # (m) the grid the road's margin points are reported on
 # an agent-driven episode ends when the car has been off the road the route runs
 # on for this many steps in a row: it is no longer driving the road it was given,
 # and its reward is already 0 while it is.

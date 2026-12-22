@@ -1251,9 +1251,10 @@ class VehicleRig:
         "travel": (3,), "segments": K + M - 1}`` or None.
 
         ``edges`` is the road in front of the car and ``edges_back`` the road behind
-        it, each ordered outward from the car, sampled every SPINE_NODE_STEP_M (5 m)
-        of route: waypoint n of the front side is 5n metres ahead of the car and
-        waypoint n of the back side 5n metres behind it. Two points per waypoint, the
+        it, each ordered outward from the car, sampled on the ladder of route metres
+        the world model uses: the cross-section through the car, then 1, 2, 4, 7, 12,
+        20, 33 and 54 m of route ahead of it and 1, 2 and 4 m behind it. Two points
+        per line, the
         left and right margin of the road, in ``(forward, left, up)`` metres measured
         from the middle of the ego box's bottom face - the origin of the car frame, so
         the road under the car sits at ``up = 0`` and the car's eight corners ``ego``
@@ -1263,8 +1264,8 @@ class VehicleRig:
         is the unit vector of the direction the car is actually going (its heading
         turned by the drift angle), the axis the 3D view is aimed along.
 
-        A route that ends before the grid reaches it stops sampling, so the spare
-        waypoints are simply absent. Pure computation on the cached spine and the
+        A route that ends before the ladder reaches it stops sampling, so the spare
+        lines are simply absent. Pure computation on the cached spine and the
         cached State, so it costs one rotation and a few multiplies per call.
         """
         try:

@@ -33,15 +33,14 @@ import numpy as np
 from beamng_tech_env.core.constants import (
     BEV_N,
     LIDAR_MAX_DIST,
-    SPINE_AHEAD_STEPS,
+    SPINE_AHEAD_OFFSETS,
     SPINE_BEHIND_M,
-    SPINE_BEHIND_STEPS,
+    SPINE_BEHIND_OFFSETS,
     SPINE_FLATTEN_TOL_M,
     SPINE_MAX_NODES,
     SPINE_MAX_SEG_M,
     SPINE_MIN_SEG_M,
     SPINE_NODE_MIN_M,
-    SPINE_NODE_STEP_M,
     SPINE_RADIUS_M,
     SPINE_WIDTH_TOL_M,
     WORLD_SCHEMA,
@@ -223,7 +222,7 @@ class RoadSpine:
                     n - 1)
         end = min(max(int(np.searchsorted(arcs, hi, side="left")), start), n - 1)
         if start == end:
-            return RoadSpine(*self._slice_between(start, lo, hi)).spaced()
+            return RoadSpine(*self._slice_between(start, lo, hi)).spaced(keep_ends=True)
         pts = list(self.pts[start:end + 1])
         half = list(self.half[start:end + 1])
         up = list(self.up[start:end + 1])
@@ -233,9 +232,9 @@ class RoadSpine:
             pts[0], half[0], up[0], src[0], tan[0] = self._at_arc(lo, start)
         if self.s[end] > hi:
             pts[-1], half[-1], up[-1], src[-1], tan[-1] = self._at_arc(hi, end - 1)
-        return RoadSpine(pts, half, up, src, tan).spaced()
+        return RoadSpine(pts, half, up, src, tan).spaced(keep_ends=True)
 
-    def spaced(self, min_spacing=SPINE_NODE_MIN_M):
+    def spaced(self, min_spacing=SPINE_NODE_MIN_M, keep_ends=False):
         """A copy of the spine with waypoints bunched within ``min_spacing``
         metres collapsed to the last waypoint of the bunch.
 
@@ -245,7 +244,14 @@ class RoadSpine:
         into it, so only the last waypoint of a bunch is kept and every step of the
         chain left is a full spacing. A waypoint goes as a whole: it is the pair of
         margin points drawn as one quad, and a quad is never left with a single
-        point of that pair. Returns None when only one waypoint would be left.
+        point of that pair. A stretch shorter than the spacing is still a road, so its
+        two ends are kept rather than dropped; None comes back only when the spine has
+        fewer than two waypoints to begin with.
+
+        ``keep_ends`` holds on to the first waypoint as well. At the start of a
+        window that point is where the road was cut, and absorbing it into the next
+        one would pull the end of the ribbon inward, past the car it was gathered
+        around.
         """
         n = self.num_nodes
         if n < 2:
@@ -261,10 +267,14 @@ class RoadSpine:
             if gap(keep[-1], i) >= min_spacing:
                 keep.append(i)
         keep.reverse()
+        if keep_ends and keep[0] != 0 and gap(0, keep[0]) >= 0.1:
+            # the first waypoint of a window is where the road was cut, not a
+            # waypoint the simplification picked, so it stays: absorbing it would
+            # pull the end of the ribbon inward, short of the car it was gathered
+            # around. It is dropped only if it coincides with the next one
+            keep.insert(0, 0)
         if len(keep) < 2:
-            return None
-        if len(keep) < 2:
-            return None
+            keep = [0, n - 1]
         return RoadSpine([self.pts[i] for i in keep],
                          [self.half[i] for i in keep],
                          [self.up[i] for i in keep],
@@ -381,20 +391,18 @@ class RoadSpine:
         pt, half, side = self.cross_section(s)
         return np.stack([pt + side * half, pt - side * half])
 
-    def samples_around(self, s, ahead=SPINE_AHEAD_STEPS, behind=SPINE_BEHIND_STEPS,
-                       step=SPINE_NODE_STEP_M):
-        """The fixed grid of arc positions around the car: ``(ahead, behind)``.
+    def samples_around(self, s, ahead=SPINE_AHEAD_OFFSETS, behind=SPINE_BEHIND_OFFSETS):
+        """The ladder of route distances around the car: ``(ahead, behind)``.
 
-        Every ``step`` metres of route, ``ahead`` of them in front of ``s`` and
-        ``behind`` of them behind it, each list ordered outward from the car. A
-        route that ends before the grid reaches it simply gives no sample past its
-        end, so the channel's spare rows stay empty instead of repeating the last
-        waypoint of the road.
+        ``ahead`` and ``behind`` are metres outward from the car, nearest first, the
+        constant ladder widening as it runs out. A route that ends before the ladder
+        reaches it simply gives no sample past its end, so the channel's spare rows
+        stay empty instead of repeating the last waypoint of the road.
         """
         total = float(self.s[-1])
         s = min(max(float(s), 0.0), total)
-        front = [s + step * k for k in range(1, ahead + 1) if s + step * k <= total]
-        back = [s - step * k for k in range(1, behind + 1) if s - step * k >= 0.0]
+        front = [s + float(step) for step in ahead if s + float(step) <= total]
+        back = [s - float(step) for step in behind if s - float(step) >= 0.0]
         return front, back
 
     def cross_section(self, s):
@@ -493,9 +501,9 @@ def road_sides(spine, s, origin, axes):
 
     Returns ``(front, back)`` in the car's own frame: ``front`` starts with the
     cross-section the road makes through ``origin`` - the middle of the car's base -
-    and runs outward along the route SPINE_AHEAD_STEPS waypoints of SPINE_NODE_STEP_M
-    metres each, ``back`` runs the other way with SPINE_BEHIND_STEPS of them, nearest
-    waypoint first. A route that ends before the grid reaches it stops early, so the
+    and runs outward along the route at the ladder of metres in SPINE_AHEAD_OFFSETS,
+    ``back`` runs the other way at SPINE_BEHIND_OFFSETS, nearest waypoint first. A
+    route that ends before the ladder reaches it stops early, so the
     spare rows of the channel stay empty. The road's height is anchored at the car,
     so the surface under it sits in the car's ground plane, and the pair at the front
     of the channel is level with it: the line the two points make runs through the

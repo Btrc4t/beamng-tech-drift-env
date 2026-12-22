@@ -30,10 +30,12 @@ observations from the env:
   only the observation shrinks. A cut observation also carries ``rear_beams``,
   the five readings of the rear arc (REAR_BEAMS) taken off the whole grid, since
   the dropped rows are exactly the ground the image can no longer show.
-- **the road as geometry** (Road3DWrapper): the road the route runs on, sampled
-  every 5 m of route around the car - 12 waypoints in front of it and 3 behind it
-  (ROAD_FRONT_SHAPE and ROAD_BACK_SHAPE) - the front side always starting with the
-  cross-section the road makes through the middle of the car's base. Each waypoint
+- **the road as geometry** (Road3DWrapper): the road the route runs on, sampled on a
+  ladder of route metres around the car - the line through the car, then 1, 2, 4, 7,
+  12, 20, 33 and 54 m ahead of it and 1, 2 and 4 m behind (ROAD_FRONT_SHAPE and
+  ROAD_BACK_SHAPE), every coordinate rounded to a tenth of a metre. The front side
+  always starts with the cross-section the road makes through the middle of the car's
+  base. Each waypoint
   carries the road's left and right margin point in the car's own frame. The road is
   a curve in space with varying widths rather than a picture, and the debug window
   shows it as an actual 3D view instead of the top-down BEV. A dataset recorded
@@ -75,14 +77,14 @@ from beamng_tech_env.core.constants import (
     N_REAR_BEAMS,
     REAR_BEAMS,
     ROAD3D_LIMIT_M,
+    ROAD3D_STEP_M,
     ROAD_BACK_SHAPE,
     ROAD_FRONT_SHAPE,
     ROUTE_ANGLE_MAX,
     SPEED_TOLERANCE,
-    SPINE_AHEAD_STEPS,
+    SPINE_AHEAD_OFFSETS,
     SPINE_BEHIND_M,
-    SPINE_BEHIND_STEPS,
-    SPINE_NODE_STEP_M,
+    SPINE_BEHIND_OFFSETS,
     SPINE_RADIUS_M,
     SPINE_SCALE_M,
 )
@@ -151,12 +153,13 @@ def beam_ladder(dist) -> np.ndarray:
 
     Down rather than to the nearest step, so a beam never claims more free ground
     than it measured: a wall at 10.4 m still reads 10 m, and the full range stays
-    the full range. The small slack stops a distance that lands exactly on a step
-    from dropping to the one below it through rounding, and keeps the readings the
-    same however the same road is turned.
+    the full range. The slack in the rounding stops a distance that is meant to land
+    exactly on a step - 20 m of road, say - from slipping to the step below it
+    through float error, which would otherwise make the same road read differently
+    depending on how it was turned.
     """
     return np.floor(np.minimum(np.asarray(dist, np.float64), LIDAR_MAX_DIST)
-                    / BEAM_STEP_M + 1e-9) * BEAM_STEP_M
+                    / BEAM_STEP_M + 1e-4) * BEAM_STEP_M
 
 
 def bev_to_beams(bev) -> np.ndarray:
@@ -703,9 +706,11 @@ def road_space(obs_space: gym.spaces.Dict) -> gym.spaces.Dict:
     raster channels taken out.
 
     ``road_front`` is ROAD_FRONT_SHAPE and ``road_back`` ROAD_BACK_SHAPE: the road
-    sampled every SPINE_NODE_STEP_M (5 m) of route - 12 waypoints in front of the
-    car and 3 behind it, each one its left and right road margin point as
-    ``(forward, left, up)`` metres in the car's own frame, every metre divided by
+    sampled on the ladder of route metres around the car - the line through the car,
+    then 1, 2, 4, 7, 12, 20, 33 and 54 m ahead of it and 1, 2 and 4 m behind - each
+    one its left and right road margin point as
+    ``(forward, left, up)`` metres in the car's own frame, rounded to ROAD3D_STEP_M
+    (0.1 m) and every metre divided by
     SPINE_SCALE_M, the radius the road is carried to, so the furthest point the
     model can be handed reads 1.0. Row 0 of the front side is always the cross-section
     the road makes through the middle of the car's base, so the model is never handed
@@ -733,6 +738,16 @@ def neutral_road() -> dict:
                                ("road_back", ROAD_BACK_SHAPE))}
 
 
+def road_step(points) -> np.ndarray:
+    """Road margin points in metres, rounded onto the ROAD3D_STEP_M grid.
+
+    The rounding is done in metres, before the channel divides by SPINE_SCALE_M, so
+    every coordinate the model is handed is a whole tenth of a metre of road and the
+    ribbon keeps its proportions.
+    """
+    return np.round(np.asarray(points, float) / ROAD3D_STEP_M) * ROAD3D_STEP_M
+
+
 def road_channels(view) -> dict:
     """The ``road_front`` and ``road_back`` tensors from a rig's road_spine_view.
 
@@ -753,7 +768,8 @@ def road_channels(view) -> dict:
         count = min(edges.shape[0], channels[key].shape[0])
         if not count:
             continue
-        scaled = np.nan_to_num(edges[:count], nan=0.0, posinf=0.0, neginf=0.0)
+        scaled = road_step(np.nan_to_num(edges[:count], nan=0.0, posinf=0.0,
+                                        neginf=0.0))
         channels[key][:count] = np.clip(scaled / SPINE_SCALE_M,
                                         -ROAD3D_LIMIT_M, ROAD3D_LIMIT_M)
     return channels
@@ -787,10 +803,11 @@ def bev_to_road(bev, drift_angle=None, airspeed=None, gear=None) -> dict:
     values (``BEV_CORRIDOR_MIN`` to ``BEV_CORRIDOR_MAX``) sit below the lowest LiDAR
     return, so the cells between them are exactly that road. Walking the rows of the
     grid gives the left and right edge of the road at every distance from the car,
-    which is interpolated onto the same SPINE_NODE_STEP_M grid the live env samples
-    the road network at. The raster carries no height, so the road it describes lies
+    which is interpolated onto the same ladder of route metres the live env samples the
+    road network at and rounded to ROAD3D_STEP_M (0.1 m) like the live channels. The
+    raster carries no height, so the road it describes lies
     in the car's ground plane, and it reaches only as far as the grid does
-    (``LIDAR_MAX_DIST`` in every direction), so the waypoints past that stay empty.
+    (``LIDAR_MAX_DIST`` in every direction), so the lines past that stay empty.
 
     The grid the corridor is painted on is aligned with the direction the car is
     travelling, while the live channel is built in the car's own frame, so the two
@@ -824,8 +841,8 @@ def bev_to_road(bev, drift_angle=None, airspeed=None, gear=None) -> dict:
     left = LIDAR_MAX_DIST - first * cell
     right = LIDAR_MAX_DIST - (last + 1) * cell
     filled = band.any(axis=2)
-    front_at = [SPINE_NODE_STEP_M * k for k in range(1, SPINE_AHEAD_STEPS + 1)]
-    back_at = [-SPINE_NODE_STEP_M * k for k in range(1, SPINE_BEHIND_STEPS + 1)]
+    front_at = [float(off) for off in SPINE_AHEAD_OFFSETS]
+    back_at = [-float(off) for off in SPINE_BEHIND_OFFSETS]
     channels = neutral_road()
     channels["road_front"] = np.zeros((frames.shape[0],) + ROAD_FRONT_SHAPE, np.float32)
     channels["road_back"] = np.zeros((frames.shape[0],) + ROAD_BACK_SHAPE, np.float32)
@@ -851,10 +868,10 @@ def bev_to_road(bev, drift_angle=None, airspeed=None, gear=None) -> dict:
         if count:
             channels["road_back"][t][:count] = np.asarray(back[:count], float)
     for key in ROAD_KEYS:
-        channel = channels[key]
-        scaled = np.clip(np.nan_to_num(channel, nan=0.0, posinf=0.0, neginf=0.0)
-                         / SPINE_SCALE_M, -ROAD3D_LIMIT_M, ROAD3D_LIMIT_M)
-        channels[key] = scaled.astype(np.float32)
+        channel = road_step(np.nan_to_num(channels[key], nan=0.0, posinf=0.0,
+                                         neginf=0.0))
+        channels[key] = np.clip(channel / SPINE_SCALE_M, -ROAD3D_LIMIT_M,
+                                ROAD3D_LIMIT_M).astype(np.float32)
     if drift_angle is not None:
         # the corridor is rasterized on the travel-aligned grid; the model is handed
         # the road in the car's frame, so every frame is turned back by the angle its
@@ -912,7 +929,7 @@ def road_to_beams(front, back, travel=None) -> np.ndarray:
     """The beams read off the road's margin points instead of the LiDAR raster.
 
     ``front`` and ``back`` are the two ``road_front``/``road_back`` channels: two
-    margin points per waypoint, scaled by ``SPINE_SCALE_M``, in the car's own frame,
+    margin points per line, scaled by ``SPINE_SCALE_M``, in the car's own frame,
     each side ordered outward from the car. ``travel`` is the direction the bearings
     start from - the direction the car is travelling (see :func:`travel_direction`),
     which is the nose turned by the drift angle; without it the bearings start at the
@@ -983,14 +1000,16 @@ def road_to_beams(front, back, travel=None) -> np.ndarray:
 class Road3DWrapper(gym.Wrapper):
     """Add the road the route runs on to the observation as geometry.
 
-    The policy gets ``road_front`` and ``road_back``: the road sampled every
-    SPINE_NODE_STEP_M (5 m) of route around the car - 12 waypoints in front of it and
-    3 behind it - each one carrying the road's left and right margin point in the
+    The policy gets ``road_front`` and ``road_back``: the road sampled on a ladder of
+    route metres around the car - the line through the car, then 1, 2, 4, 7, 12, 20, 33
+    and 54 m of route ahead of it and 1, 2 and 4 m behind - each one carrying the
+    road's left and right margin point in the
     car's own frame, the origin being the middle of the bottom face of the car's
     bounding box, the axes its forward, left and up. The front side always starts with
     the cross-section the road makes through that origin, so the model is never handed
-    a road without the bit of it the car is standing on, and row n of either side is
-    always 5n metres from the car.
+    a road without the bit of it the car is standing on, and row n of the front side is
+    always SPINE_AHEAD_OFFSETS[n - 1] metres of route ahead of the car while row n of
+    the back side is SPINE_BEHIND_OFFSETS[n - 1] metres behind it.
     Consecutive waypoints join into quads, and the pair at the car closes the gap
     between the two sides, so the road is one connected curve in space whose width
     varies along it, and the height it carries is the road's real bank rather than a

@@ -140,9 +140,9 @@ def test_the_radius_is_measured_in_space_not_along_the_route():
     # it ends exactly where the road crosses the circle: the node beyond it is
     # moved onto the circle rather than dropped
     assert distances[-1] == pytest.approx(SPINE_RADIUS_M)
-    # the cut lands 4.7 m past the node before it, inside the spacing, so the two
-    # are one waypoint
-    assert window.num_nodes == spine.num_nodes - 1
+    # the cut lands 36 m past the node before it, far outside the spacing, so the
+    # road is carried as three waypoints: the car, the bend, the cut
+    assert window.num_nodes == 3
 
 
 def test_waypoints_bunched_within_the_spacing_collapse_to_the_last_one():
@@ -163,13 +163,14 @@ def test_waypoints_bunched_within_the_spacing_collapse_to_the_last_one():
     # a bunch is removed as a group of waypoints, never as one point of the pair
     # that makes a quad
     assert len(spine.margins()) - len(spaced.margins()) == 3
-    # every window comes out spaced, so a cut landing next to an existing node
-    # does not put a waypoint on top of it
+    # every window comes out spaced inside it, so a cut landing next to an existing
+    # node does not put a waypoint on top of it; the ends of the window are where the
+    # road is cut, so the first step of the chain may be shorter than the spacing
     route = _route([[float(i), 5.0 * np.sin(i / 18.0), 0.0] for i in range(1200)],
                    [3.0] * 1200)
     window = build_spine(route).window(600.0)
     gaps = np.linalg.norm(np.diff(window.pts, axis=0), axis=1)
-    assert gaps.min() >= SPINE_NODE_MIN_M
+    assert gaps[1:].min() >= SPINE_NODE_MIN_M
 
 
 def test_collapsing_close_waypoints_does_not_lose_the_road():

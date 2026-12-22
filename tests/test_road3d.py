@@ -16,18 +16,21 @@ import pytest
 from beamng_tech_env.core.constants import (
     BEAM_ANGLES,
     BEV_CORRIDOR_MAX,
+    BEV_CORRIDOR_MIN,
     BEV_N,
     LIDAR_MAX_DIST,
     N_BEAMS,
     ROAD3D_LIMIT_M,
+    ROAD3D_STEP_M,
     ROAD_BACK_SHAPE,
     ROAD_FRONT_SHAPE,
-    SPINE_AHEAD_NODES,
-    SPINE_AHEAD_STEPS,
+    SPINE_AHEAD_LINES,
+    SPINE_AHEAD_OFFSETS,
+    SPINE_BEHIND_LINES,
     SPINE_BEHIND_M,
-    SPINE_BEHIND_NODES,
-    SPINE_BEHIND_STEPS,
-    SPINE_NODE_STEP_M,
+    SPINE_BEHIND_OFFSETS,
+    SPINE_MAX_NODES,
+    SPINE_RADIUS_M,
     SPINE_SCALE_M,
 )
 from beamng_tech_env.core.world import (
@@ -53,9 +56,9 @@ _EGO = np.array([[2.3, 0.95, -0.2], [2.3, 0.95, 1.18], [2.3, -0.95, 1.18],
 
 def _road_spine(width=8.0, bank=0.0):
     """A straight road running along +x, wide enough and long enough for the whole
-    grid to be sampled, with its centerline through the origin."""
-    reach = SPINE_NODE_STEP_M * (SPINE_AHEAD_STEPS + SPINE_BEHIND_STEPS)
-    xs = np.arange(-reach, reach + 1.0, SPINE_NODE_STEP_M)
+    ladder to be sampled, with its centerline through the origin."""
+    reach = SPINE_RADIUS_M + SPINE_BEHIND_M
+    xs = np.arange(-reach, reach + 1.0, 1.0)
     return RoadSpine([[x, 0.0, bank] for x in xs], [width / 2.0] * len(xs))
 
 
@@ -80,13 +83,17 @@ def test_the_road_is_carried_as_two_channels_at_the_car():
     assert space.spaces["road_front"].shape == ROAD_FRONT_SHAPE
     assert space.spaces["road_back"].shape == ROAD_BACK_SHAPE
     assert space.spaces["road_front"].dtype == np.float32
-    # the grid the channels are sampled on: 12 waypoints in front of the car, 3
-    # behind it, plus the cross-section the road makes through the car itself
-    assert ROAD_FRONT_SHAPE == (SPINE_AHEAD_NODES, 2, 3)
-    assert ROAD_BACK_SHAPE == (SPINE_BEHIND_NODES, 2, 3)
-    assert SPINE_AHEAD_NODES == SPINE_AHEAD_STEPS + 1
-    assert SPINE_BEHIND_NODES == SPINE_BEHIND_STEPS
-    assert SPINE_NODE_STEP_M * SPINE_BEHIND_STEPS == SPINE_BEHIND_M
+    # the ladder the channels are sampled on: the line through the car, then eight
+    # lines ahead of it and four behind
+    assert ROAD_FRONT_SHAPE == (SPINE_AHEAD_LINES, 2, 3)
+    assert ROAD_BACK_SHAPE == (SPINE_BEHIND_LINES, 2, 3)
+    assert SPINE_AHEAD_LINES == len(SPINE_AHEAD_OFFSETS) + 1
+    assert SPINE_BEHIND_LINES == len(SPINE_BEHIND_OFFSETS)
+    assert list(SPINE_AHEAD_OFFSETS) == [1, 2, 4, 7, 12, 20, 33, 54]
+    assert list(SPINE_BEHIND_OFFSETS) == [1, 2, 4]
+    assert SPINE_MAX_NODES == SPINE_AHEAD_LINES + SPINE_BEHIND_LINES == 12
+    assert SPINE_AHEAD_OFFSETS[-1] == SPINE_RADIUS_M
+    assert SPINE_BEHIND_OFFSETS[-1] == SPINE_BEHIND_M
     # the road is now carried as geometry: no LiDAR picture of it, and no rear
     # beams read off that picture; a beams channel stays, since its readings come
     # off the road's margin points rather than off the image
@@ -113,10 +120,10 @@ def test_the_first_row_is_the_line_through_the_middle_of_the_car():
     """The pair heading the front channel is the road's own cross-section at the
     car: its midpoint is the middle of the car's base and its length is the width
     of the road there."""
-    front, back = road_sides(_road_spine(width=8.0), SPINE_NODE_STEP_M * 15,
+    front, back = road_sides(_road_spine(width=8.0), SPINE_RADIUS_M + SPINE_BEHIND_M,
                              np.zeros(3), np.eye(3))
-    assert front.shape[0] == SPINE_AHEAD_NODES
-    assert back.shape[0] == SPINE_BEHIND_NODES
+    assert front.shape[0] == SPINE_AHEAD_LINES
+    assert back.shape[0] == SPINE_BEHIND_LINES
     # the two points straddle the origin: the line they make runs through the car
     np.testing.assert_allclose(front[0].sum(axis=0), 0.0, atol=1e-9)
     assert np.linalg.norm(front[0, 0] - front[0, 1]) == pytest.approx(8.0)
@@ -133,11 +140,12 @@ def test_the_first_row_is_the_line_through_the_middle_of_the_car():
     np.testing.assert_allclose(np.cross(pair[0], pair[1]), 0.0, atol=1e-9)
 
 
-def test_the_waypoints_are_a_fixed_grid_of_route_metres():
-    """Row n of the front side is 5n metres ahead of the car and row n of the back
-    side 5n metres behind it, however the road's own waypoints are spaced."""
-    # the route's own waypoints are unevenly spaced: the grid still samples it at
-    # the same 5 m of route every row
+def test_the_lines_are_the_ladder_of_route_metres():
+    """Row 0 of the front side is the line through the car and row n the line
+    SPINE_AHEAD_OFFSETS[n - 1] metres along the route, the back side the same ladder
+    going the other way, however the road's own waypoints are spaced."""
+    # the route's own waypoints are unevenly spaced: the ladder still samples it at
+    # the same distances of route every row
     bumpy = RoadSpine([[-20.0, 0.0, 0.0], [-6.0, 0.0, 0.0], [0.0, 0.0, 0.0],
                        [7.0, 1.0, 0.0], [13.0, -2.0, 0.0], [30.0, 0.0, 0.0],
                        [75.0, 3.0, 0.0]], [4.0] * 7)
@@ -145,14 +153,13 @@ def test_the_waypoints_are_a_fixed_grid_of_route_metres():
     front_centres = (front[..., 0, :] + front[..., 1, :]) / 2.0
     back_centres = (back[..., 0, :] + back[..., 1, :]) / 2.0
     car_arc = float(bumpy.s[2])
-    expected = car_arc + SPINE_NODE_STEP_M * np.arange(SPINE_AHEAD_NODES)
-    # every row sits 5 m further along the route than the one before it, whatever
-    # the route's own waypoints look like
+    expected = np.concatenate([[car_arc], car_arc + SPINE_AHEAD_OFFSETS])
+    # every row sits where the ladder says, whatever the route's own waypoints look
+    # like: the gaps between them widen 1, 1, 2, 3, 5, 8, 13, 21 metres
     np.testing.assert_allclose([bumpy.arc_at(point) for point in front_centres],
                                expected, atol=1e-6)
     np.testing.assert_allclose([bumpy.arc_at(point) for point in back_centres],
-                               car_arc - SPINE_NODE_STEP_M
-                               * np.arange(1, SPINE_BEHIND_NODES + 1), atol=1e-6)
+                               car_arc - SPINE_BEHIND_OFFSETS, atol=1e-6)
     # a waypoint is the pair of margin points of the road at one distance along it
     np.testing.assert_allclose(np.linalg.norm(front[:, 0] - front[:, 1], axis=1),
                                8.0, atol=1e-6)
@@ -163,13 +170,32 @@ def test_the_waypoints_are_a_fixed_grid_of_route_metres():
     assert np.all(np.abs(back).sum(axis=(1, 2)) > 0.0)
 
 
+def test_the_road_is_reported_on_a_tenth_metre_grid():
+    """Every coordinate of the channels is a whole tenth of a metre of road, whether
+    the points came from the road network or from the painted corridor."""
+    def on_ladder(channel):
+        metres = channel * SPINE_SCALE_M
+        on_grid = metres / ROAD3D_STEP_M - np.round(metres / ROAD3D_STEP_M)
+        assert np.all(np.abs(on_grid) < 1e-6), metres
+
+    xs = np.arange(-20.0, 80.0, 3.7)
+    spine = RoadSpine([[x, 0.0, 0.0] for x in xs], [4.13] * len(xs))
+    for channel in road_channels(_view(spine, s=40.0)).values():
+        on_ladder(channel)
+    corridor = np.zeros((BEV_N, BEV_N), np.uint8)
+    corridor[18:46, 24:40] = BEV_CORRIDOR_MIN
+    for channel in bev_to_road(corridor).values():
+        on_ladder(channel)
+
+
 def test_a_route_that_ends_short_leaves_the_spare_rows_empty():
     spine = RoadSpine([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]], [3.0, 3.0])
     road = road_channels(_view(spine, s=0.0))
     assert road["road_front"].shape == ROAD_FRONT_SHAPE
-    # the car sits at the start of the road: its own cross-section plus 10 m of it
-    assert np.all(np.abs(road["road_front"][:3]).sum(axis=(1, 2)) > 0.0)
-    for row in road["road_front"][3:]:
+    # the car sits at the start of the road: its own cross-section plus the ladder
+    # lines the 10 m of road reaches, 1, 2, 4 and 7 m ahead
+    assert np.all(np.abs(road["road_front"][:5]).sum(axis=(1, 2)) > 0.0)
+    for row in road["road_front"][5:]:
         np.testing.assert_array_equal(row, 0.0)
     assert np.all(road["road_back"] == 0.0)
 
@@ -177,9 +203,9 @@ def test_a_route_that_ends_short_leaves_the_spare_rows_empty():
 def test_the_margin_points_are_scaled_by_the_radius_and_clipped():
     spine = RoadSpine([[0.0, 0.0, 0.0], [SPINE_SCALE_M, 0.0, 0.0]], [4.0, 4.0])
     road = road_channels(_view(spine, s=0.0))
-    # the last waypoint the grid reaches is the edge of the radius, on 1.0 of the
+    # the last line the ladder reaches is the edge of the radius, on 1.0 of the
     # channel, and its two margins are 4 m either side of the centerline
-    assert road["road_front"][12, 0, 0] == pytest.approx(1.0)
+    assert road["road_front"][ROAD_FRONT_SHAPE[0] - 1, 0, 0] == pytest.approx(1.0)
     assert road["road_front"][1, 0, 1] == pytest.approx(4.0 / SPINE_SCALE_M)
     assert road["road_front"][1, 1, 1] == pytest.approx(-4.0 / SPINE_SCALE_M)
     far = RoadSpine([[0.0, 0.0, 0.0], [30.0, 0.0, 0.0]], [200.0, 200.0])
@@ -217,23 +243,25 @@ def test_the_road_is_read_off_a_recorded_bev_corridor():
     # the car's own ground
     assert np.all(front[..., 2] == 0.0)
     assert np.all(back[..., 2] == 0.0)
-    # the grid only reaches 40 m, so the waypoints past that stay empty while the
-    # ones it does cover land on the 5 m grid
+    # the raster only reaches 40 m, so the ladder lines past that stay empty while
+    # the ones it does cover land where the ladder says
     real = np.nonzero(np.abs(front).sum(axis=(1, 2)) > 0.0)[0]
     assert real[0] == 0
     assert np.all(real == np.arange(real.size))
-    assert real[-1] < SPINE_AHEAD_STEPS
+    assert real[-1] < SPINE_AHEAD_LINES
+    ahead_at = np.concatenate([[0.0], SPINE_AHEAD_OFFSETS])[:real.size]
     np.testing.assert_allclose(front[real][:, 0, 0] * SPINE_SCALE_M,
-                               SPINE_NODE_STEP_M * real, atol=1e-3)
+                               ahead_at, atol=ROAD3D_STEP_M)
     np.testing.assert_allclose(front[real][:, 1, 0] * SPINE_SCALE_M,
-                               SPINE_NODE_STEP_M * real, atol=1e-3)
+                               ahead_at, atol=ROAD3D_STEP_M)
     assert front[real[-1], 0, 0] * SPINE_SCALE_M <= LIDAR_MAX_DIST
     # the margins are the edges of the painted corridor, about 8 m apart
     assert (front[real][:, 0, 1] - front[real][:, 1, 1]).max() * SPINE_SCALE_M > 6.0
-    # the road the raster describes reaches behind the car too, on the same grid
+    # the road the raster describes reaches behind the car too, on the same ladder
     behind = np.nonzero(np.abs(back).sum(axis=(1, 2)) > 0.0)[0]
     np.testing.assert_allclose(back[behind][:, 0, 0] * SPINE_SCALE_M,
-                               -SPINE_NODE_STEP_M * (behind + 1), atol=1e-3)
+                               -SPINE_BEHIND_OFFSETS[:behind.size],
+                               atol=ROAD3D_STEP_M)
     # nothing painted on the grid reads as no road at all
     empty = bev_to_road(np.zeros((1, BEV_N, BEV_N), np.uint8))
     assert np.all(np.concatenate(list(empty.values())) == 0.0)
@@ -385,14 +413,15 @@ def test_the_wrapper_adds_the_channels_from_the_rig():
     assert obs["road_front"].shape == ROAD_FRONT_SHAPE
     assert obs["road_back"].shape == ROAD_BACK_SHAPE
     # the cross-section under the car heads the front channel, and the road behind
-    # it starts 5 m back
+    # it starts 1 m back
     assert obs["road_front"][0, 0, 0] == pytest.approx(0.0)
     assert abs(obs["road_front"][0, 0, 1]) == pytest.approx(3.5 / SPINE_SCALE_M, rel=1e-5)
-    assert obs["road_back"][0, 0, 0] == pytest.approx(-5.0 / SPINE_SCALE_M, rel=1e-3)
-    # the road's own height above the ground plane is carried too: the spine rises
-    # from 0.2 m at the car to 0 m 40 m ahead
+    assert obs["road_back"][0, 0, 0] == pytest.approx(-1.0 / SPINE_SCALE_M, rel=1e-3)
+    # the road's own height above the ground plane is carried too, on the tenth
+    # metre grid: the spine falls from 0.2 m at the car to 0 m 40 m ahead, and the
+    # last line the ladder reaches is 33 m out, where the road is 0.165 m lower
     assert obs["road_front"][0, 0, 2] == pytest.approx(0.0)
-    assert obs["road_front"][8, 0, 2] == pytest.approx(-0.2 / SPINE_SCALE_M, rel=1e-3)
+    assert obs["road_front"][7, 0, 2] == pytest.approx(-0.2 / SPINE_SCALE_M, rel=1e-3)
 
 
 def test_a_road_computed_upstream_is_left_alone():
@@ -433,17 +462,18 @@ def test_the_rig_view_levels_the_road_with_the_car_and_reports_travel():
     rig._bev_rotation_angle = lambda drift=None: 45.0  # degrees, as the rig stores it
     view = rig.road_spine_view()
     assert view is not None
-    # the route is 40 m long, so the grid reaches 5, 10 ... 40 m ahead and nothing
-    # behind the car
-    assert view["edges"].shape == (9, 2, 3)
+    # the route is 40 m long, so the ladder reaches 1, 2, 4, 7, 12, 20 and 33 m
+    # ahead and nothing behind the car
+    assert view["edges"].shape == (8, 2, 3)
     assert view["edges_back"].shape == (0, 2, 3)
-    assert view["segments"] == 8
+    assert view["segments"] == 7
     # the box sinks 0.2 m below the road's own height at the car: the view lifts
     # the ribbon by that much, so the car rests on the surface it is drawn on
     np.testing.assert_allclose(view["edges"][0, 0], [0.0, 4.0, 0.0], atol=1e-9)
     np.testing.assert_allclose(view["edges"][0, 1], [0.0, -4.0, 0.0], atol=1e-9)
-    # the grade is kept: 40 m of arc ahead, the road is 1 m higher
-    np.testing.assert_allclose(view["edges"][8, 0], [40.0, 4.0, 1.0], rtol=1e-3)
+    # the grade is kept: the furthest line the ladder reaches is 33 m of arc ahead,
+    # where the road is 0.825 m higher than at the car
+    np.testing.assert_allclose(view["edges"][7, 0], [33.0, 4.0, 0.825], rtol=1e-3)
     box = view["ego"]
     assert box[:, 2].min() == pytest.approx(0.0)
     assert box[:, 0].max() == pytest.approx(2.3)
