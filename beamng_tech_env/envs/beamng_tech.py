@@ -44,6 +44,7 @@ from beamng_tech_env.core.constants import (
     ROUTE_SKIP_WAYPOINTS,
     ROUTE_WALK_LENGTH,
     ROUTE_WALK_MIN_ACCEPT_M,
+    ROUTE_WALK_SPAWN_OFFSET_M,
     SPAWN_ROUTE_OFFSET_M,
     STEERING_AXES,
     STEP_TIMEOUT,
@@ -131,6 +132,9 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         # position), which of them the game is currently shown, and how far the
         # stretch shown in-game reaches into that list
         self._route_sections = []
+        # how far along a walked route the car is dropped, worked out when the
+        # route is walked (see _plan_walk_route and _spawn_on_route)
+        self._spawn_arc = None
         self._section_shown = 0
         self._displayed_end = -1
         # AI mode settings (beamngpy's Vehicle.ai): True means the "span"
@@ -246,12 +250,13 @@ class BeamNGTechEnv(BeamNGBaseEnv):
             spawn_pos, spawn_quat, spawn_desc = self._spawn_pose(nav)
         # plan the route before spawning, skip its leading segment (the game's
         # pathfinding can start by running back over ground the route already
-        # covered, see _apply_route_skip), move the car a metre down the route
-        # (see _spawn_on_route) and re-orient the spawn to face the direction of
-        # the tail's first stretch of centerline (see _orient_to_route): the car
-        # sits at the route's start and faces along the route, whatever the
-        # checkpoint/waypoint's own orientation was. A missing route keeps the
-        # (already add_vehicle-convention) pose.
+        # covered, see _apply_route_skip), move the car down the route (a metre of
+        # a planned one, a few of a walked one, see _spawn_on_route) and re-orient
+        # the spawn to face the direction of the tail's first stretch of
+        # centerline (see _orient_to_route): the car sits at the route's start and
+        # faces along the route, whatever the checkpoint/waypoint's own
+        # orientation was. A missing route keeps the (already add_vehicle-
+        # convention) pose.
         self._plan_route(spawn_pos)
         spawn_pos, route_skipped = self._apply_route_skip(spawn_pos)
         if route_skipped:
@@ -353,7 +358,7 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         route = self.rig.route
         if route is None:
             return spawn_quat
-        to_gate = route.start_direction()
+        to_gate = route.direction_at(getattr(self, "_spawn_arc", None) or 0.0)
         if to_gate is None:
             return spawn_quat
         return _quat_from_dir_up(to_gate, (0.0, 0.0, 1.0))
@@ -396,9 +401,8 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                 return pos, quat, self.key
         keys = list(self.driver.waypoints.keys())
         if not keys:
-            raise _RoutePlanningFailed("no spawn pose: the navigraph has no "
-                                       "road segments and the scenario has no "
-                                       "waypoints")
+            raise RuntimeError("no spawn pose: the navigraph has no road "
+                               "segments and the scenario has no waypoints")
         self.key = keys[self.np_random.integers(len(keys))]
         wp = self.driver.waypoints[self.key]
         return (tuple(wp.pos), _scene_to_add_vehicle(wp.rot),
@@ -446,6 +450,27 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                                             p=weights / weights.sum()))
             return goals[draw:] + goals[:draw]
         return goals
+
+    def _give_up_route(self, reason):
+        """Say that this spawn has no route: retry once, then drive without one.
+
+        The route is planned before the car is spawned, so an unhandled failure
+        would leave the reset half done: the scenario already restarted and the
+        old vehicle is gone, and ``_finish_reset`` would then read the state of a
+        car that no longer exists. The first failure raises, which makes the
+        reset run again with a fresh spawn pin and a refetched navigraph; the
+        second one is accepted - the rig keeps no route (no centerline, NaN
+        distance, never a fallback centerline) and the episode is driven on the
+        pin as it is.
+        """
+        self.rig.set_route(None)
+        self._route_goal = None
+        if self._route_rereset_pending:
+            _dbg(f"reset: no route for this episode ({reason}); "
+                 "spawning the car without one")
+            return
+        raise _RoutePlanningFailed(reason)
+
     def _plan_walk_route(self, spawn_pos, nav):
         """Build the episode's route by walking connected road sections from the
         spawn, turning left or right at every junction and carrying straight on
@@ -456,28 +481,47 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         way, only the in-game display is fed a stretch of it at a time (see
         _show_route_in_game and _advance_route_sections), because the game's own
         navigation would pathfind its own way to the end of a walked route instead
-        of along the sections the walk took."""
+        of along the sections the walk took. Returns True when the walk was long
+        enough to be the route, False when the spawn sits on a stretch of road the
+        walk cannot get off, in which case the caller plans one with the game
+        instead of running the episode without a route."""
         path, arc = nav.walk_route(spawn_pos, ROUTE_WALK_LENGTH,
                                    rng=self.np_random)
         if arc[-1] < ROUTE_WALK_MIN_ACCEPT_M:
             # the spawn sits on a stretch of road the walk cannot get off, so the
-            # best walk from it is a stub: fail the planning, which makes the reset
-            # pick a different spawn pin (see reset's _RoutePlanningFailed handler)
+            # best walk from it is a stub: this spawn pin still makes a fine route
+            # through the game's planner
             _dbg(f"reset: the walk from {spawn_pos[0]:.0f},{spawn_pos[1]:.0f} "
-                f"reached only {arc[-1]:.0f} m of road, too short to be a route")
-            raise _RoutePlanningFailed(
-                f"the walk from {spawn_pos[0]:.0f},{spawn_pos[1]:.0f} reached only "
-                f"{arc[-1]:.0f} m of road")
+                f"reached only {arc[-1]:.0f} m of road, too short to be a route; "
+                "planning one with the game from that pin instead")
+            return False
         route = Route.from_points(nav, path[0], path, path[-1])
         self.rig.set_route(route)
         self._route_goal = path[-1]
         # one section per road walked, each ending at the junction it reaches
         self._route_sections = [(float(s), tuple(p))
                                 for s, p in zip(arc[1:], path[1:])]
+        # the spawn pin sits part way along a road section, not on a graph node,
+        # so the walk's opening leg is a straight line from the pin to the junction
+        # it turns at, which need not be road at all. The car is dropped where the
+        # walk leaves the section the pin sits on: the junction at which the next
+        # section begins (see _spawn_on_route)
+        start_seg = nav.nearest_segment(spawn_pos)
+        advance = None
+        for i in range(1, len(path) - 1):
+            mid = tuple((path[i][j] + path[i + 1][j]) / 2.0 for j in range(3))
+            if not nav.on_segment(mid, start_seg):
+                advance = float(arc[i])
+                break
+        # a walk that never leaves its opening section is one straight stretch of
+        # road, so a few metres of it is enough to put road behind the car
+        self._spawn_arc = (advance if advance is not None
+                           else min(float(arc[1]), ROUTE_WALK_SPAWN_OFFSET_M))
         self._section_shown = 0
         self._displayed_end = -1
         _dbg(f"reset: route walked ({route.length:.0f} m, "
             f"{len(self._route_sections)} sections)")
+        return True
 
     def _display_window(self, progress):
         """The stretch of a walked route to show in-game at a given progress: the
@@ -608,23 +652,40 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         enough to drive (core.roads.Route.trim), which costs a few array operations
         instead of another pathfinding round trip. After ROUTE_PLAN_ATTEMPTS pins
         the least doubled, longest route found is kept (a short route still works,
-        the episode just ends at the goal). The navigraph is fetched once and cached
+        the episode just ends at the goal). When route walking is on the route is
+        walked from the spawn pin instead (see :meth:`_plan_walk_route`), and a
+        walk that comes back with too little road falls back to this planner from
+        the same pin rather than leaving the episode routeless. The navigraph is
+        fetched once and cached
         (core.roads.get_navigraph) for the route's geometry. If every attempt
-        fails, raise _RoutePlanningFailed so the reset re-runs once (the worst
-        case) before giving up - the rig then has no route (no centerline, NaN
-        distance), never a fallback centerline."""
+        fails, the episode runs with no route at all (see :meth:`_give_up_route`):
+        the first failure makes the reset re-run once with a fresh spawn pin, the
+        second is accepted so the car still gets spawned."""
         self._route_sections = []
+        self._spawn_arc = None
         self._section_shown = 0
+        nav = None
         if self.route_walk:
             # a walked route needs only the road network, not the game's
             # pathfinding: the walk is built from the graph the navigraph carries
             nav = self._navigraph(refresh=self._nav_refresh_pending)
             self._nav_refresh_pending = False
             if nav is None:
-                raise _RoutePlanningFailed("route walking needs the road "
-                                          "network, which could not be fetched")
-            self._plan_walk_route(spawn_pos, nav)
-            return
+                self._give_up_route("route walking needs the road network, which "
+                                    "could not be fetched")
+                return
+            if self._plan_walk_route(spawn_pos, nav):
+                return
+            # a spawn on a stretch of road the walk cannot get off is not a dead
+            # end: the game plans a route from that pin instead, so the episode
+            # still has a route rather than none
+        self._plan_game_route(spawn_pos, nav)
+
+    def _plan_game_route(self, spawn_pos, nav=None):
+        """Plan the episode's route with the game's own pathfinding from the spawn
+        pin, ``nav`` being a road network already fetched (a walked route that
+        came out too short hands the spawn to this, rather than running the
+        episode with no route at all)."""
         best = None  # (too short, folds, length, route, goal): the fall-back route
         goals = None
         failed = False
@@ -633,12 +694,13 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                 time.sleep(1.0)
             failed = False
             try:
-                # a re-reset (route-planning failure) forces a fresh navigraph
-                # fetch on its first attempt (see reset's _RoutePlanningFailed
-                # handler); the flag is consumed here
-                refresh = attempt > 0 or self._nav_refresh_pending
-                self._nav_refresh_pending = False
-                nav = get_navigraph(self.beamng, refresh=refresh)
+                if nav is None or attempt > 0:
+                    # a re-reset (route-planning failure) forces a fresh navigraph
+                    # fetch on its first attempt (see reset's _RoutePlanningFailed
+                    # handler); the flag is consumed here
+                    refresh = attempt > 0 or self._nav_refresh_pending
+                    self._nav_refresh_pending = False
+                    nav = get_navigraph(self.beamng, refresh=refresh)
                 if goals is None:
                     goals = self._goal_pins(nav, spawn_pos)
                 if not goals or attempt >= len(goals):
@@ -690,9 +752,8 @@ class BeamNGTechEnv(BeamNGBaseEnv):
             if best is None or rank < best[:3]:
                 best = (rank[0], rank[1], rank[2], route, goal)
         if best is None:
-            self.rig.set_route(None)
-            self._route_goal = None
-            raise _RoutePlanningFailed("route planning failed after retries")
+            self._give_up_route("no route reachable from the spawn pin")
+            return
         _short, folds, _length, route, goal = best
         self.rig.set_route(route)
         self._route_goal = goal
@@ -821,25 +882,29 @@ class BeamNGTechEnv(BeamNGBaseEnv):
         return tuple(route.waypoints[0]), True
 
     def _spawn_on_route(self, spawn_pos):
-        """The spawn moved ``SPAWN_ROUTE_OFFSET_M`` metres down the route.
+        """The spawn moved along the route to where the car has road under it.
 
         The spawn pose is the route's first point, and the route's road surface -
         the raster the on-road test reads (see core.roads.Route.road_surface) -
         starts there, so a car dropped exactly on it has no road behind it: on a
         banked or sloping pin gravity alone slides it past that edge in a single
         step and the episode is reset before the car has done anything (see
-        _off_road_steps). One centerline step further along puts road on both
-        sides of the car. Only the plan moves: the centerline points sit on the
-        road surface while add_vehicle places the vehicle's reference point above
-        it, so the spawn's own height is kept. A spawn with no route, or a route
-        too short to step along, stays where it is."""
+        _off_road_steps). A little further along puts road on both sides of the
+        car. A walked route keeps its opening whole (see _apply_route_skip), so it
+        is advanced along rather than cut: the advance is the one _plan_walk_route
+        worked out, which runs to the junction where the section the spawn pin sat
+        on ends and the next one begins, and never goes back less than
+        SPAWN_ROUTE_OFFSET_M from the route's start. The car's height is the
+        route's at that point, since the advance can be a long way from the pin. A
+        spawn with no route, or a route too short to step along, stays where it is."""
         route = self.rig.route
         if route is None:
             return spawn_pos
-        point = route.point_at(SPAWN_ROUTE_OFFSET_M)
+        offset = max(self._spawn_arc or 0.0, SPAWN_ROUTE_OFFSET_M)
+        point = route.point_at(offset)
         if point is None:
             return spawn_pos
-        return (float(point[0]), float(point[1]), float(spawn_pos[2]))
+        return (float(point[0]), float(point[1]), float(point[2]))
 
     def _save_resume_pose(self):
         """Human mode: remember the end pose so the next reset resumes here.
@@ -1004,22 +1069,22 @@ class BeamNGTechEnv(BeamNGBaseEnv):
                     self._call_with_timeout(
                         self._reset_running_game, RESET_TIMEOUT, options)
                 except _RoutePlanningFailed:
-                    # the route could not be planned even after the retries
-                    # (fresh goals, refetched navigraph): re-run the reset
-                    # once - a fresh spawn and navigraph fetch may succeed -
-                    # before giving up (the rig then has no route: no
-                    # centerline, NaN distance, never a fallback centerline)
+                    # the road network gave no route for this spawn: re-run the
+                    # reset once - a fresh spawn pin and a refetched navigraph
+                    # may succeed. A planning failure on the re-run is accepted
+                    # where it happens (see _give_up_route), so the car is still
+                    # spawned and the episode runs with no route: no centerline,
+                    # NaN distance, never a fallback centerline
                     if self._route_rereset_pending:
-                        _dbg("reset: route planning failed again; "
-                             "continuing without a route")
-                    else:
-                        self._route_rereset_pending = True
-                        # make the re-run genuinely fresh: a new spawn pin
-                        # (picked by the reset's _spawn_pose) and a refetched
-                        # navigraph (consumed by _plan_route's first attempt)
-                        self._nav_refresh_pending = True
-                        _dbg("reset: route planning failed, re-running reset")
-                        continue
+                        raise RuntimeError(
+                            "reset found no spawn to plan a route from") from None
+                    self._route_rereset_pending = True
+                    # make the re-run genuinely fresh: a new spawn pin
+                    # (picked by the reset's _spawn_pose) and a refetched
+                    # navigraph (consumed by _plan_route's first attempt)
+                    self._nav_refresh_pending = True
+                    _dbg("reset: route planning failed, re-running reset")
+                    continue
                 self._route_rereset_pending = False
                 self.driver.reset_hang_count()
                 return self._finish_reset()

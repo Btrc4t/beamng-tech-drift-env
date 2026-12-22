@@ -1432,6 +1432,41 @@ class Navigraph:
         d2 = ((self._route_coords - pos) ** 2).sum(axis=1)
         return int(np.argmin(d2))
 
+    def nearest_segment(self, pos):
+        """The index of the road section nearest world position ``pos`` (3D
+        distance, so a position under an overpass belongs to the overpass, not
+        the road below it), or -1 when the network has no sections."""
+        pos = np.asarray(pos, float)
+        if self.a.shape[0] == 0:
+            return -1
+        ab = self.b - self.a
+        ap = pos - self.a
+        denom = np.maximum((ab * ab).sum(axis=1), 1e-9)
+        t = np.clip((ap * ab).sum(axis=1) / denom, 0.0, 1.0)
+        d2 = ((ap - t[:, None] * ab) ** 2).sum(axis=1)
+        return int(np.argmin(d2))
+
+    def on_segment(self, pos, seg, tol=ON_ROAD_TOL):
+        """Whether world position ``pos`` sits on road section ``seg``: within
+        ``tol`` metres outside the ribbon running between that section's
+        endpoints. Unlike :meth:`is_on_road`, which asks whether a point is on
+        *any* road, this asks whether it is still on one particular section -
+        used to tell how far a walked route runs along the section its spawn pin
+        sits on before reaching the next one (see
+        envs.beamng_tech.BeamNGTechEnv._plan_walk_route)."""
+        if seg < 0 or self.a.shape[0] == 0:
+            return False
+        pos = np.asarray(pos, float)
+        a, b = self.a[seg], self.b[seg]
+        ab = b - a
+        l2 = float((ab * ab).sum())
+        if l2 < 1e-12:
+            return float(np.linalg.norm(pos - a)) <= tol
+        t = np.clip(float(np.dot(pos - a, ab)) / l2, 0.0, 1.0)
+        d = float(np.linalg.norm(pos - (a + t * ab)))
+        hw = float(self.hw_a[seg] + t * (self.hw_b[seg] - self.hw_a[seg]))
+        return d - hw <= tol
+
     def _routing_lists(self):
         """The routing graph as python lists - adjacency offsets, neighbour node
         indices, per-edge lengths, one-way flags and in-nodes - built once from
@@ -3122,30 +3157,35 @@ class Route:
                 if nk >= 1e-9:
                     return dk / nk
         return None
-    def start_direction(self, dist=ROUTE_ORIENT_DIST):
-        """The unit direction (3D) a car spawning at the route's start should
-        face: the direction of the first ``dist`` metres of the centerline, as
-        the chord from the start to the point ``dist`` metres along the route.
-        The waypoints are targets a few metres apart plus one at every planned
-        graph node, so the second one can sit within a metre of the spawn and
-        its direction is noise, and the game's polyline can start with a short
-        stitch from the car to the nearest node that is not the direction the
-        route travels - reading the direction off the arc length instead of off
-        a polyline vertex avoids both. Falls back to the whole route when it is
-        shorter than ``dist``, to the tangent at ``dist`` when the chord is
-        degenerate (a route that doubles back within ``dist`` metres), and
-        returns None when there is no usable stretch."""
+    def direction_at(self, s, dist=ROUTE_ORIENT_DIST):
+        """The unit direction (3D) a car at ``s`` metres of arc along the route
+        should face: the chord from that point to the point ``dist`` metres
+        further along the centerline. The waypoints are targets a few metres
+        apart plus one at every planned graph node, so the next one can sit
+        within a metre of the car and its direction is noise, and a route can
+        begin with a short stitch from the car to the nearest node that is not
+        the direction the route travels - reading the direction off the arc
+        length instead of off a polyline vertex avoids both. Falls back to the
+        rest of the route when there is less than ``dist`` left, to the tangent
+        at ``s`` when the chord is degenerate (a route that doubles back within
+        ``dist`` metres), and returns None when there is no usable stretch.
+        """
         pts = self._pts
         cum = self._cum
         if pts.shape[0] < 2:
             return None
-        target = min(float(dist), float(cum[-1]))
-        d = self.point_at(target) - pts[0]
+        s = min(max(float(s), 0.0), float(cum[-1]))
+        target = min(s + float(dist), float(cum[-1]))
+        d = self.point_at(target) - self.point_at(s)
         n = float(np.linalg.norm(d))
         if n < 1e-6:
-            return self.tangent(pts[0], target)
+            return self.tangent(self.point_at(s), target)
         return d / n
 
+    def start_direction(self, dist=ROUTE_ORIENT_DIST):
+        """The direction a car spawning at the route's start faces - the same
+        chord read from the route's beginning (see :meth:`direction_at`)."""
+        return self.direction_at(0.0, dist)
     def update_gates(self, pos, travel=None):
         """Update the gate states (gate_states) from the car's world position
         ``pos``: a gate turns green (1) when the car's progress along the

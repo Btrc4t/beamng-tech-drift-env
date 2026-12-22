@@ -251,11 +251,13 @@ def test_off_the_road_can_be_tolerated():
         env.close()
 
 
-def test_the_spawn_sits_a_metre_down_the_route():
-    """The spawn is moved a metre along the route rather than dropped on its
-    first point: the route's road surface starts there, so a car exactly on it
-    has nothing behind it and gravity alone can slide it off the edge in one
-    step, resetting the episode before the car has done anything."""
+def test_the_spawn_is_moved_down_its_route():
+    """The spawn is moved along the route rather than dropped on its first point:
+    the route's road surface starts there, so a car exactly on it has nothing
+    behind it and gravity alone can slide it off the edge in one step, resetting
+    the episode before the car has done anything. A planned route gets that road
+    from the skip that cuts its opening; a walked route is driven whole, so it is
+    advanced along instead."""
     from beamng_tech_env.core.constants import SPAWN_ROUTE_OFFSET_M
     from beamng_tech_env.core.rig import VehicleRig
     from beamng_tech_env.core.roads import Route
@@ -266,20 +268,106 @@ def test_the_spawn_sits_a_metre_down_the_route():
         None, [(x, 0.0, 0.0) for x in range(21)]))
     env = object.__new__(BeamNGTechEnv)
     env.rig = rig
+    env._route_sections = []
+    env._spawn_arc = None
 
     spawn = env._spawn_on_route((0.0, 0.0, 0.6))
     assert spawn[0] == pytest.approx(SPAWN_ROUTE_OFFSET_M)
     assert spawn[1] == pytest.approx(0.0)
-    assert spawn[2] == 0.6  # the car's own height, not the road's
+    assert spawn[2] == pytest.approx(0.0)  # the route's height, not the pin's
 
     surface = rig.route.road_surface()
     assert not surface.contains((-1.0, 0.0, 0.0))     # behind the route's start
     assert surface.contains((spawn[0] - 0.5, 0.0, 0.0))  # road to slide back onto
 
+    # a walked route has no cut opening, so the car is placed further along it,
+    # with the road it walked still under and behind it
+    env._route_sections = [(10.0, (10.0, 0.0, 0.0)), (20.0, (20.0, 0.0, 0.0))]
+    env._spawn_arc = 10.0
+    spawn = env._spawn_on_route((0.0, 0.0, 0.6))
+    assert spawn[0] == pytest.approx(10.0)
+    assert surface.contains((spawn[0] - 1.0, 0.0, 0.0))
+    assert not surface.contains((spawn[0] - 10.0 - 1.0, 0.0, 0.0))
+
+    # the advance never leaves less than a metre of route behind the car
+    env._spawn_arc = 0.0
+    spawn = env._spawn_on_route((0.0, 0.0, 0.6))
+    assert spawn[0] == pytest.approx(SPAWN_ROUTE_OFFSET_M)
+
     # with no route there is nothing to move along: the pose is kept
     bare = object.__new__(BeamNGTechEnv)
     bare.rig = VehicleRig()
     assert bare._spawn_on_route((3.0, 4.0, 5.0)) == (3.0, 4.0, 5.0)
+
+
+def test_a_walked_spawn_skips_the_section_it_starts_on():
+    """A spawn pin sits part way along a road section rather than on a graph node,
+    so the walk's opening leg is a straight line from it to the junction the walk
+    turns at - road only at its ends. The car is dropped at the junction where that
+    section ends and the next one begins, never part way down that line, so it is
+    always on a road instead of in the yard beside one."""
+    from test_roads import _grid_nav, _navigraph_data
+
+    from beamng_tech_env.core.constants import ROUTE_WALK_SPAWN_OFFSET_M
+    from beamng_tech_env.core.roads import Navigraph
+    from beamng_tech_env.envs import beamng_tech as bt
+
+    # the pin's street meets the network only at a junction of a road crossing it
+    # 124 m away, so the opening leg is open ground
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (300, 0, 0), 2.0, "A", "B"),
+        ((120, 120, 0), (120, 420, 0), 2.0, "C", "D"),
+        ((120, 420, 0), (120, 720, 0), 2.0, "D", "E"),
+        ((120, 720, 0), (120, 1020, 0), 2.0, "E", "F")]))
+    env = bt.BeamNGTechEnv(route_walk=True)
+    try:
+        env.np_random = np.random.default_rng(2)
+        env._plan_walk_route((150.0, 0.0, 0.0), nav)
+        assert env._spawn_arc == pytest.approx(env._route_sections[0][0])
+        point = env.rig.route.point_at(env._spawn_arc)
+        assert nav.is_on_road(point)
+        assert not nav.on_segment(point, nav.nearest_segment((150.0, 0.0, 0.0)))
+    finally:
+        env.close()
+
+    # a pin part way along a street that runs on past its first junction is still
+    # dropped at the end of the section it sits on
+    nav = Navigraph(_navigraph_data([
+        ((0, 0, 0), (200, 0, 0), 4.0, "A", "B"),
+        ((200, 0, 0), (400, 0, 0), 4.0, "B", "C"),
+        ((400, 0, 0), (600, 0, 0), 4.0, "C", "D"),
+        ((600, 0, 0), (600, 200, 0), 4.0, "D", "E"),
+        ((600, 200, 0), (600, 400, 0), 4.0, "E", "F")]))
+    env = bt.BeamNGTechEnv(route_walk=True)
+    try:
+        env.np_random = np.random.default_rng(3)
+        env._plan_walk_route((100.0, 0.0, 0.0), nav)
+        assert env._spawn_arc == pytest.approx(100.0)
+        assert env._route_sections[0][1] == (200.0, 0.0, 0.0)
+    finally:
+        env.close()
+
+    # a walk that never leaves its opening section is one straight stretch of road,
+    # so the car only moves a few metres along it
+    nav = Navigraph(_navigraph_data([((0, 0, 0), (700, 0, 0), 4.0, "A", "B")]))
+    env = bt.BeamNGTechEnv(route_walk=True)
+    try:
+        env.np_random = np.random.default_rng(4)
+        env._plan_walk_route((100.0, 0.0, 0.0), nav)
+        assert env._spawn_arc == pytest.approx(ROUTE_WALK_SPAWN_OFFSET_M)
+    finally:
+        env.close()
+
+    # a pin on a grid road lands on the junction its own section ends at
+    env = bt.BeamNGTechEnv(route_walk=True)
+    try:
+        env.np_random = np.random.default_rng(5)
+        nav = _grid_nav()
+        env._plan_walk_route((25.0, 0.0, 0.0), nav)
+        assert env._spawn_arc == pytest.approx(env._route_sections[0][0])
+        assert nav.is_on_road(env.rig.route.point_at(env._spawn_arc))
+    finally:
+        env.close()
 
 
 def _drift_state(angle_deg, kph=50.0, time=0.0, pos=(0.0, 0.0, 0.5)):
@@ -431,6 +519,14 @@ def test_orient_to_route_faces_the_route_start_direction():
             assert q != pose
             fwd, _, _ = quat_to_axes(q)
             assert np.allclose(fwd, [-1.0, 0.0, 0.0], atol=1e-6)
+        # a spawn advanced down the route faces along it where it sits, not along
+        # the route's opening: at 110 m of arc the car is at node J, on the stretch
+        # running +Y
+        env._spawn_arc = 110.0
+        q = env._orient_to_route(route.point_at(110.0), pose_a)
+        fwd, _, _ = quat_to_axes(q)
+        assert np.allclose(fwd, [0.0, 1.0, 0.0], atol=1e-6)
+        env._spawn_arc = None
         # a gate a few decimetres off the spawn does not decide the heading
         route = Route.from_geometry(
             None, [(0.0, 0.0, 0.0), (50.0, 0.0, 0.0), (50.0, 50.0, 0.0)],
@@ -1152,6 +1248,109 @@ def test_plan_route_no_path_raises(monkeypatch):
             env._plan_route((0.0, 0.0, 0.0))
         assert env.rig.route is None
         assert env._route_goal is None
+    finally:
+        env.close()
+
+
+def test_planning_gives_up_after_one_retry(monkeypatch):
+    """A spawn with no route is retried once, then driven without one.
+
+    The route is planned before the car is spawned, so a failure that aborts the
+    reset halfway leaves a restarted scenario and no vehicle: the second failure
+    is accepted where it happens, so the spawn still runs and the episode simply
+    has no route."""
+    from beamng_tech_env.envs import beamng_tech as bt
+
+    env = bt.BeamNGTechEnv()
+    try:
+        env.np_random = np.random.default_rng(0)
+        monkeypatch.setattr(bt, "plan_route_game", lambda *a, **k: None)
+        monkeypatch.setattr(bt, "get_navigraph",
+                            lambda bng, refresh=False: None)
+        monkeypatch.setattr(bt.time, "sleep", lambda s: None)
+        with pytest.raises(bt._RoutePlanningFailed):
+            env._plan_route((0.0, 0.0, 0.0))
+        env._route_rereset_pending = True
+        env._plan_route((0.0, 0.0, 0.0))
+        assert env.rig.route is None
+        assert env._route_goal is None
+    finally:
+        env.close()
+
+
+def test_a_walk_with_nowhere_to_walk_plans_a_route_with_the_game(monkeypatch):
+    """A spawn whose best walk is a stub does not end up with no route at all:
+    the game's planner is asked for one from that pin, and the route the previous
+    episode left in the rig is replaced by it rather than cleared."""
+    from beamng_tech_env.core.roads import Route
+    from beamng_tech_env.envs import beamng_tech as bt
+
+    class _StubWalkNav:
+        def walk_route(self, start, length, rng=None):
+            return [(0.0, 0.0, 0.0), (73.0, 0.0, 0.0)], [0.0, 73.0]
+
+        def is_on_road(self, pos, tol=0.0, sel=None):
+            return True
+
+        def nearest_segment(self, pos):
+            return 0
+
+        def on_segment(self, pos, seg, tol=0.0):
+            return True
+
+    nav = _StubWalkNav()
+    env = bt.BeamNGTechEnv(route_walk=True)
+    planned = []
+
+    def _fake_game_plan(spawn_pos, passed_nav=None):
+        planned.append((spawn_pos, passed_nav))
+        env.rig.set_route(Route.from_geometry(
+            None, [(x, 0.0, 0.0) for x in range(21)]))
+        env._route_goal = (20.0, 0.0, 0.0)
+
+    network = [nav]
+    monkeypatch.setattr(env, "_navigraph",
+                        lambda refresh=False: network[-1])
+    monkeypatch.setattr(env, "_plan_game_route", _fake_game_plan)
+    try:
+        env.rig.set_route(Route.from_points(None, (0.0, 0.0, 0.0),
+                                           [(0.0, 0.0, 0.0), (800.0, 0.0, 0.0)],
+                                           (800.0, 0.0, 0.0)))
+        env._route_goal = (800.0, 0.0, 0.0)
+
+        env._plan_route((0.0, 0.0, 0.0))
+        assert planned == [((0.0, 0.0, 0.0), nav)]
+        assert env.rig.route is not None
+        assert env._route_goal == (20.0, 0.0, 0.0)
+        # a walk long enough to be a route never reaches the game's planner
+        planned.clear()
+        class _LongWalkNav(_StubWalkNav):
+            def walk_route(self, start, length, rng=None):
+                return ([(0.0, 0.0, 0.0), (500.0, 0.0, 0.0),
+                         (1000.0, 0.0, 0.0)], [0.0, 500.0, 1000.0])
+        network.append(_LongWalkNav())
+        env._plan_route((0.0, 0.0, 0.0))
+        assert not planned
+        assert env.rig.route.length >= 1000.0
+    finally:
+        env.close()
+
+
+def test_a_spawn_without_a_route_keeps_its_pose():
+    """With no route the spawn helpers leave the pin's own pose alone instead of
+    moving or turning the car along a centerline that does not exist."""
+    from beamng_tech_env.core.rpl import _quat_from_dir_up
+    from beamng_tech_env.envs.beamng_tech import BeamNGTechEnv
+
+    env = BeamNGTechEnv()
+    try:
+        quat = _quat_from_dir_up((1.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+        spawn, skipped = env._apply_route_skip((10.0, 20.0, 3.0))
+        assert not skipped
+        assert spawn == (10.0, 20.0, 3.0)
+        assert env._spawn_on_route(spawn) == spawn
+        assert np.allclose(env._orient_to_route(spawn, quat), quat)
+        env._show_route_in_game()
     finally:
         env.close()
 

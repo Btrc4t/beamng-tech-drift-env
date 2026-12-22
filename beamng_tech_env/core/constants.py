@@ -133,6 +133,12 @@ ROUTE_SKIP_TURN_ANGLE = 90.0
 # OFFROAD_TERMINATION_STEPS). A metre down the centerline puts road on both
 # sides of the car (see BeamNGTechEnv._spawn_on_route)
 SPAWN_ROUTE_OFFSET_M = 1.0  # (m of route)
+# how far (metres of route) down a walked route the car is placed when the walk
+# never leaves the section its spawn pin sits on - a route that is one straight
+# stretch of road, where running the whole of it would leave the car nothing to
+# drive (see BeamNGTechEnv._plan_walk_route and _spawn_on_route). Otherwise the
+# car is dropped at the junction where that section ends and the next begins
+ROUTE_WALK_SPAWN_OFFSET_M = 5.0  # (m of route)
 # how close (metres) two stretches of the same route have to be for the route to
 # be counted as running back over ground it already ran through. The car's BEV
 # scan reaches LIDAR_MAX_DIST metres in every direction, so stretches further
