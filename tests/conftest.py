@@ -41,6 +41,37 @@ def _game_available():
     return True, ""
 
 
+@pytest.fixture(scope="session", autouse=True)
+def no_game_unless_selected(request):
+    """Refuse every game connection in a run that collected no game test.
+
+    A test that takes the ``env`` fixture joins whatever game is already
+    listening on the tcom port and restarts its scenario, which is exactly what
+    a "no game" run must not do to a game a training run is using. The marker
+    already keeps the game tests out of such a run; this makes it a hard
+    boundary, so a test that reaches for the live env by accident fails loudly
+    instead of quietly driving into the running game.
+    """
+    if any(item.get_closest_marker("game") for item in request.session.items):
+        yield
+        return
+
+    from beamng_tech_env.core.game import GameDriver
+
+    original = GameDriver.connect
+
+    def refused(self):
+        raise RuntimeError(
+            "this run selected no game test: refusing to connect to BeamNG "
+            "(run with -m game to allow it)")
+
+    GameDriver.connect = refused
+    try:
+        yield
+    finally:
+        GameDriver.connect = original
+
+
 @pytest.fixture(scope="session")
 def env():
     """One shared environment (and game) for the whole test session.
