@@ -87,9 +87,11 @@ def test_the_road_is_carried_as_two_channels_at_the_car():
     assert SPINE_AHEAD_NODES == SPINE_AHEAD_STEPS + 1
     assert SPINE_BEHIND_NODES == SPINE_BEHIND_STEPS
     assert SPINE_NODE_STEP_M * SPINE_BEHIND_STEPS == SPINE_BEHIND_M
-    # the road is now carried as geometry: no LiDAR picture, no beams read off it
+    # the road is now carried as geometry: no LiDAR picture of it, and no rear
+    # beams read off that picture; a beams channel stays, since its readings come
+    # off the road's margin points rather than off the image
     assert "bev" not in space.spaces
-    assert "beams" not in space.spaces
+    assert "beams" in space.spaces
     assert "rear_beams" not in space.spaces
     assert "rpm" in space.spaces
 
@@ -535,23 +537,66 @@ def test_the_wrapper_takes_the_raster_channels_out_of_the_observation():
     wrapped = Road3DWrapper(_RasterEnv())
     obs, _ = wrapped.reset()
     obs, _, _, _, _ = wrapped.step(np.zeros(2, np.float32))
-    assert set(obs) == {"rpm", "road_front", "road_back"}
+    assert set(obs) == {"rpm", "beams", "road_front", "road_back"}
     assert obs["road_front"].shape == ROAD_FRONT_SHAPE
     assert obs["road_back"].shape == ROAD_BACK_SHAPE
-    assert wrapped.observation_space.spaces.keys() == {"rpm", "road_front", "road_back"}
+    assert wrapped.observation_space.spaces.keys() == {
+        "rpm", "beams", "road_front", "road_back"}
 
 
-def test_the_road_geometry_wrapper_refuses_a_raster_below_it():
-    """The beams and the cut BEV are read off the BEV image, which a road-as-
-    geometry episode no longer builds at all, so stacking them under the road
-    channels is a layout that cannot run: it is refused where it is built rather
-    than failing on a missing key mid-episode."""
+def test_the_road_geometry_wrapper_refuses_a_cut_bev_below_it():
+    """A cut BEV is read off the BEV image, which a road-as-geometry episode no
+    longer builds at all, so stacking it under the road channels is a layout that
+    cannot run: it is refused where it is built rather than failing on a missing
+    key mid-episode. The beams are not refused: they read the road's margin
+    points, so they do not need the image."""
     from beamng_tech_env.wrappers import BeamsWrapper, QuarterBEVWrapper
 
     with pytest.raises(ValueError, match="BEV image"):
-        Road3DWrapper(BeamsWrapper(_FakeEnv()))
-    with pytest.raises(ValueError, match="BEV image"):
         Road3DWrapper(QuarterBEVWrapper(_FakeEnv()))
+    Road3DWrapper(BeamsWrapper(_FakeEnv()))
+
+
+def test_beams_under_the_road_are_the_road_beams():
+    """--road-3d and --beams together: the beams the policy is handed are the
+    road's own readings, and the LiDAR raster they used to come from is not
+    needed for them."""
+    from beamng_tech_env.wrappers import BeamsWrapper
+
+    spine = _road_spine(width=8.0)
+    view = _view(spine)
+    rig = types.SimpleNamespace(road_spine_view=lambda: view, bev_needed=True)
+
+    class _Game(gym.Env):
+        def __init__(self):
+            super().__init__()
+            self.rig = rig
+            self.observation_space = gym.spaces.Dict({
+                "bev": gym.spaces.Box(0, 255, (1, BEV_N, BEV_N), np.uint8),
+                "drift_angle": gym.spaces.Box(-math.pi, math.pi, (1,),
+                                             np.float32)})
+            self.action_space = gym.spaces.Box(-1.0, 1.0, (2,), np.float32)
+
+        def reset(self, seed=None, options=None):
+            bev = np.zeros((1, BEV_N, BEV_N), np.uint8)
+            bev[0, 4, 32] = 200       # a wall beside the road the LiDAR sees
+            return {"bev": bev, "drift_angle": np.array([0.0], np.float32)}, {}
+
+        def step(self, action):
+            return self.reset()[0], 0.0, False, False, {}
+
+    channels = road_channels(view)
+    ahead = int(np.argmin(np.abs(BEAM_ANGLES)))
+    expected = road_to_beams(channels["road_front"], channels["road_back"],
+                             view["travel"])
+    obs, _ = Road3DWrapper(BeamsWrapper(_Game())).reset()
+    assert "bev" not in obs and "beams" in obs
+    np.testing.assert_allclose(obs["beams"], expected, atol=1e-6)
+    # the opt-in reading still comes off the raster, and the wall beside the road
+    # cuts it where the road's own beams are not cut at all
+    raster = Road3DWrapper(BeamsWrapper(_Game(), lidar=True)).reset()[0]["beams"]
+    assert expected[ahead] == pytest.approx(1.0)
+    assert raster[ahead] < expected[ahead]
 
 
 def test_a_road_geometry_rig_builds_no_bev_at_all():

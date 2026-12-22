@@ -5,12 +5,15 @@ observations from the env:
 
 - **beams** (BeamsWrapper): 20 radial distances sweeping the whole circle -
   15 above the BEV's horizon row (the half the car is driving into, 12 degrees
-  apart) and 5 behind it (36 degrees apart), from the BEV center to the first
-  obstacle, cut short where the road the route runs on ends. The car is not painted in the BEV (its own body returns are dropped
-  at the point-cloud stage, see obs.lidar_bev), so no car mask is subtracted:
-  a return in the car's region is a real obstacle (a wall right at the car's
-  edge). A reading is the first return along the beam's centre ray: the grid
-  the beams read is the LiDAR BEV as it is, with nothing painted behind a hit.
+  apart) and 5 behind it (36 degrees apart). By default a beam reads the road:
+  how far its bearing runs along the road the route is on before leaving it, cut
+  at the LiDAR range, read off the road's margin points, so the same beams come
+  out whatever else the observation carries. ``--lidar-beams`` makes them read
+  the LiDAR picture instead: from the BEV center to the first obstacle, cut
+  short where the road the route runs on ends. The car is not painted in the BEV
+  (its own body returns are dropped at the point-cloud stage, see obs.lidar_bev),
+  so no car mask is subtracted: a return in the car's region is a real obstacle
+  (a wall right at the car's edge).
 - **route channels** (RouteObsWrapper): the attack angle on the route
   centerline, the turn of the stretch of route just ahead of the car, and how
   far its airspeed is from the speed the route asks for at this pose - the
@@ -193,12 +196,83 @@ def rear_beams(bev) -> np.ndarray:
     return bev_to_beams(bev)[..., REAR_BEAMS]
 
 
-def obs_to_beams(obs: dict) -> np.ndarray:
+def obs_to_beams(obs: dict, rig=None, lidar: bool = False) -> np.ndarray:
     """The 20 beams of a Dict observation (or of a batch of them, each obs an
-    array), from the (road-corrected) LiDAR BEV: the distance to the first
-    raised return. A single obs (a (1, n, n) BEV) gives (20,); a batch gives
-    (..., 20). The result is CPU numpy, like the other observation channels."""
-    return bev_to_beams(obs["bev"])
+    array).
+
+    By default they are the road's own beams (see :func:`road_beams`): the
+    distance at which each bearing leaves the road the route runs on, read off
+    the road's margin points. With ``lidar`` they are read off the LiDAR BEV
+    instead - the distance to the first raised return along each ray, cut where
+    the route's road ends - which is what the beams measured before the road was
+    carried as geometry. An observation with no road to read falls back to the
+    image: a rig with no route, or a recording made without the road channels,
+    still gets the road the corridor painted on its BEV describes. A single pose
+    gives (20,), a batch of poses (..., 20).
+    """
+    if lidar:
+        return (bev_to_beams(obs["bev"]) if isinstance(obs, dict) and "bev" in obs
+                else np.ones(N_BEAMS, dtype=np.float32))
+    beams = road_beams(rig)
+    if beams is None:
+        beams = road_beams_of(obs)
+    if beams is None and isinstance(obs, dict) and "bev" in obs:
+        # the corridor the env paints on the BEV is the route's road, so a
+        # recording that kept no geometry still has a road to read
+        beams = road_beams_of(bev_to_road(obs["bev"], obs.get("drift_angle"),
+                                           obs.get("airspeed"), obs.get("gear")))
+    return np.ones(N_BEAMS, dtype=np.float32) if beams is None else beams
+
+
+def road_beams(rig) -> np.ndarray | None:
+    """The beams of the road a rig carries as geometry, or None when the rig has
+    no road to read.
+
+    Each of the 20 bearings reads the distance at which its ray leaves the road's
+    footprint (see :func:`road_to_beams`), on the bearings and scale the beams
+    always use, measured from the direction the car is travelling. Unlike the
+    LiDAR beams there is no obstacle to hit: the reading is the road, and a
+    bearing that runs along it to the end of the range reads 1.0.
+    """
+    if rig is None:
+        return None
+    try:
+        view = rig.road_spine_view() if hasattr(rig, "road_spine_view") else None
+        if not view:
+            return None
+        channels = road_channels(view)
+        return road_to_beams(channels["road_front"], channels["road_back"],
+                            view.get("travel"))
+    except Exception:
+        return None
+
+
+def road_beams_of(obs: dict) -> np.ndarray | None:
+    """The beams of an observation that carries the road as channels.
+
+    The road channels hold their frames either as their own axis (what
+    :func:`bev_to_road` returns for a recorded episode) or along the last axis,
+    three numbers per waypoint each (how SB3 stacks a (13, 2, 3) channel), so each
+    frame is split back out and read on its own. A single pose gives (20,), a
+    batch of poses (poses, 20), oldest frame first. None when the observation
+    carries no road.
+    """
+    if not isinstance(obs, dict) or "road_front" not in obs:
+        return None
+    front = np.asarray(obs["road_front"])
+    back = np.asarray(obs.get("road_back", np.zeros((0, 2, 3))))
+    travel = travel_direction(obs)
+    if front.ndim == 4:                       # (frames, waypoints, 2, 3)
+        return np.stack([road_to_beams(front[i], back[i], travel)
+                         for i in range(front.shape[0])]).astype(np.float32)
+    frames = max(front.shape[-1] // 3, 1)
+    if frames == 1:
+        return road_to_beams(front, back, travel)
+    return np.stack([road_to_beams(front[..., 3 * i:3 * i + 3],
+                                   back[..., 3 * i:3 * i + 3], travel)
+                     for i in range(frames)]).astype(np.float32)
+
+
 
 
 def rig_of(env: gym.Env):
@@ -225,21 +299,25 @@ def beams_space(obs_space: gym.spaces.Dict, use_beams: bool = True) -> gym.space
 class BeamsWrapper(gym.Wrapper):
     """Swap the BEV image in a Dict observation for 20 ultrasonic beams.
 
-    The wrapped env is untouched (it still produces the BEV, which the
-    TensorBoard callback and the data collector keep using); only the
-    observation handed to the policy changes: "bev" is replaced by "beams"
-    (20 floats in [0, 1]): the first raised return along each ray of the
-    (road-corrected) LiDAR BEV, on the bearings and scale the beams always
-    used.
+    The wrapped env is untouched; only the observation handed to the policy
+    changes: "bev" is replaced by "beams" (20 floats in [0, 1]). The beams read
+    the road by default - the distance at which each bearing leaves the road the
+    route runs on, off the road's margin points (see :func:`road_beams`) - so
+    they say the same thing whatever else the observation carries. Pass
+    ``lidar=True`` (``--lidar-beams``) for the older reading: the first raised
+    LiDAR return along each ray of the road-corrected BEV, which measures the
+    obstacles beside the road as well as the road itself. With no road to read
+    (no route, an env with no rig) the beams fall back to the image either way.
     """
 
-    def __init__(self, env: gym.Env):
+    def __init__(self, env: gym.Env, lidar: bool = False):
         super().__init__(env)
+        self.lidar = bool(lidar)
         self.observation_space = beams_space(env.observation_space, use_beams=True)
 
     def _swap(self, obs):
         obs = dict(obs)
-        obs["beams"] = obs_to_beams(obs)
+        obs["beams"] = obs_to_beams(obs, rig_of(self.env), lidar=self.lidar)
         obs.pop("bev", None)
         return obs
 
@@ -329,9 +407,10 @@ class BEVCropWrapper(gym.Wrapper):
     behind it.
     """
 
-    def __init__(self, env: gym.Env, crop="half"):
+    def __init__(self, env: gym.Env, crop="half", lidar: bool = False):
         super().__init__(env)
         self.crop = crop if crop in ("half", "quarter") else "full"
+        self.lidar = bool(lidar)
         space = bev_crop_space(env.observation_space, self.crop)
         image = space.spaces.get("bev")
         self.shape = image.shape if image is not None else None
@@ -342,7 +421,9 @@ class BEVCropWrapper(gym.Wrapper):
                 or self.shape is None or "bev" not in obs:
             return obs
         obs = dict(obs)
-        obs["rear_beams"] = rear_beams(obs["bev"])
+        beams = None if self.lidar else road_beams(rig_of(self.env))
+        obs["rear_beams"] = (beams[REAR_BEAMS] if beams is not None
+                             else rear_beams(obs["bev"]))
         obs["bev"] = crop_bev(obs["bev"], self.crop)
         return obs
 
@@ -587,9 +668,10 @@ class RouteObsWrapper(gym.Wrapper):
 
 
 # the raster channels Road3DWrapper takes out of the observation: once the road
-# is carried as geometry, the LiDAR picture of it and the beams read off that
-# picture are the same information in a denser, less usable form
-ROAD3D_RASTER_KEYS = ("bev", "beams", "rear_beams")
+# is carried as geometry there is no LiDAR picture of it left to build. The beams
+# are not one of them - they are read off the road's own margin points, so a
+# beams channel a BeamsWrapper below produced survives the image going away
+ROAD3D_RASTER_KEYS = ("bev", "rear_beams")
 # the road's margin points are carried in two channels, one per side of the car:
 # the road in front of it and the road behind it
 ROAD_KEYS = ("road_front", "road_back")
@@ -608,9 +690,10 @@ def road_space(obs_space: gym.spaces.Dict) -> gym.spaces.Dict:
     the road makes through the middle of the car's base, so the model is never handed
     a road without the bit of it the car is standing on. All three axes share one
     divisor, so the ribbon's bank and width keep their true proportions. The BEV
-    image, the ultrasonic beams and the rear beams a cut BEV keeps are dropped: the
-    ribbon describes the road the car is meant to drive on, and what is left of the
-    observation is that road plus the car's own telemetry.
+    image and the rear beams a cut BEV keeps are dropped: the ribbon describes the
+    road the car is meant to drive on, and what is left of the observation is that
+    road plus the car's own telemetry. A beams channel a wrapper below produced
+    stays, since those beams are read off the road itself rather than off the image.
     """
     space = {k: v for k, v in obs_space.spaces.items()
              if k not in ROAD3D_RASTER_KEYS}
@@ -696,7 +779,9 @@ def bev_to_road(bev, drift_angle=None, airspeed=None, gear=None) -> dict:
     read off the road network. Without them the points stay grid-aligned.
     """
     image = np.asarray(bev)
-    single = image.ndim <= 3
+    # one frame in any shape gives one road; a stack of frames gives one road per
+    # frame, laid out along the leading axis like a stacked observation channel
+    single = image.ndim == 2 or (image.ndim == 3 and image.shape[0] == 1)
     rows = image.shape[-2]
     frames = image.reshape(-1, rows, image.shape[-1])
     cell = 2.0 * LIDAR_MAX_DIST / rows
@@ -890,23 +975,24 @@ class Road3DWrapper(gym.Wrapper):
     flattened top-down guess. Waypoints past the end of the road hold nothing and read
     as zeros, and the 3D view leaves them out, so the ribbon stops where the road does.
 
-    The wrapper takes the raster channels out of the observation: the BEV image,
-    the beams and the rear beams are dropped, so what the policy gets is the road
-    as geometry plus the car's own telemetry. It also turns the raster off on the
+    The wrapper takes the raster channels out of the observation: the BEV image
+    and the rear beams are dropped, so what the policy gets is the road as
+    geometry plus the car's own telemetry. It also turns the raster off on the
     rig below it (``rig.bev_needed = False``), so the LiDAR cloud is never binned
     and the corridor never painted - there is nothing left that could read them.
     The env's own space loses the BEV key with it, so the frame the rig returns
-    and the space describing it still agree.
+    and the space describing it still agree. A beams channel a wrapper below
+    produced is kept: the beams are read off the road's margin points, not off
+    the image, so they do not need the raster this mode stops building.
     The reward is untouched: its on-road test is the car's position against the
     route's own road surface, a separate raster.
 
     ``view_3d`` is set on the wrapper so a debug window above it draws that ribbon in
-    3D where the BEV square would be. It refuses to sit on top of a beams or BEV-cut
-    wrapper: those read the image this mode stops building.
+    3D where the BEV square would be. It refuses to sit on top of a BEV-cut
+    wrapper: that one reads the image this mode stops building.
 
         env = Road3DWrapper(env)   # obs: + "road_front" (13, 2, 3) and
-                                   #          "road_back" (3, 2, 3),
-                                   #          - "bev"/"beams"
+                                   #          "road_back" (3, 2, 3), - "bev"
     """
 
     view_3d = True
@@ -916,13 +1002,13 @@ class Road3DWrapper(gym.Wrapper):
         raster_below = []
         node = env
         while node is not None:
-            if isinstance(node, (BeamsWrapper, BEVCropWrapper)):
+            if isinstance(node, BEVCropWrapper):
                 raster_below.append(type(node).__name__)
             node = getattr(node, "env", None)
         if raster_below:
             raise ValueError(
                 "the road as geometry cannot sit on top of "
-                f"{', '.join(raster_below)}: those wrappers read the BEV image, "
+                f"{', '.join(raster_below)}: that wrapper reads the BEV image, "
                 "and this mode stops the rig from building it at all")
         rig = rig_of(env)
         if rig is not None:

@@ -1,6 +1,10 @@
 """Unit tests for the ultrasonic beams (no game needed)."""
+import math
+import types
+
 import gymnasium as gym
 import numpy as np
+import pytest
 from gymnasium import spaces
 
 from beamng_tech_env.core.constants import (
@@ -27,6 +31,7 @@ from beamng_tech_env.wrappers import (
     crop_bev,
     obs_to_beams,
     rear_beams,
+    road_beams,
 )
 
 CELL = 2.0 * LIDAR_MAX_DIST / BEV_N   # the BEV's cell size, in metres
@@ -314,20 +319,24 @@ def test_beams_on_corrected_lidar():
     assert np.all(bev_to_beams(correct_lidar_bev(bev, road)) == 1.0)
 
 
-# -- obs_to_beams (the (road-corrected) LiDAR BEV) -------------------------
+# -- obs_to_beams (the road by default, the LiDAR BEV with --lidar-beams) ---
 
 def test_obs_to_beams_uses_lidar_bev():
-    # a street-level LiDAR BEV reads full range, an all-obstacle BEV hits everywhere
-    assert np.all(obs_to_beams({"bev": _bev()}) == 1.0)
-    assert np.all(obs_to_beams({"bev": _bev(255)}) < 1.0)
+    # with the flag: a street-level LiDAR BEV reads full range, an all-obstacle
+    # BEV hits everywhere. Without it the beams read the road, and a grid with no
+    # corridor painted on it has no road to cut them at all
+    assert np.all(obs_to_beams({"bev": _bev()}, lidar=True) == 1.0)
+    assert np.all(obs_to_beams({"bev": _bev(255)}, lidar=True) < 1.0)
+    assert np.all(obs_to_beams({"bev": _bev(255)}) == 1.0)
 
 
 def test_obs_to_beams_batched():
-    # a batch of obs (each an array) gives (T, 20)
+    # a batch of obs (each an array) gives (T, 20) either way
     obs = {"bev": np.stack([_bev(), _bev(255)])}
-    beams = obs_to_beams(obs)
+    beams = obs_to_beams(obs, lidar=True)
     assert beams.shape == (2, N_BEAMS)
     assert np.all(beams[0] == 1.0) and np.all(beams[1] < 1.0)
+    assert obs_to_beams(obs).shape == (2, N_BEAMS)
 
 
 class _FakeEnv(gym.Env):
@@ -384,3 +393,71 @@ def test_agent_observation_channels_are_numpy():
     assert all(isinstance(value, np.ndarray) for value in obs.values()), backend
     beams = obs_to_beams({"bev": np.zeros((BEV_N, BEV_N), np.uint8)})
     assert isinstance(beams, np.ndarray), type(beams).__name__
+
+
+def test_beams_read_the_road_a_rig_carries():
+    """The default beams are the road's own: a rig carrying the road's margin
+    points gives, for every bearing, how far that bearing runs along the road
+    before leaving it, cut at the LiDAR range.
+
+    A road 8 m wide running from 10 m behind the car to 20 m in front of it cuts
+    the beam pointing straight ahead at 20 m and the one 84 degrees to the left at
+    the road's own edge, and nothing else is needed to compute them: there is no
+    LiDAR in the picture.
+    """
+    view = {"edges": np.array([[[0.0, 4.0, 0.0], [0.0, -4.0, 0.0]],
+                               [[20.0, 4.0, 0.0], [20.0, -4.0, 0.0]]]),
+            "edges_back": np.array([[[-5.0, 4.0, 0.0], [-5.0, -4.0, 0.0]],
+                                    [[-10.0, 4.0, 0.0], [-10.0, -4.0, 0.0]]]),
+            "travel": np.array([1.0, 0.0, 0.0])}
+    rig = types.SimpleNamespace(road_spine_view=lambda: view)
+    beams = road_beams(rig)
+    ahead = int(np.argmin(np.abs(BEAM_ANGLES)))
+    side = int(np.argmin(np.abs(BEAM_ANGLES - 84.0)))
+    assert beams[ahead] == pytest.approx(20.0 / LIDAR_MAX_DIST)
+    assert beams[side] == pytest.approx(
+        4.0 / math.sin(math.radians(84.0)) / LIDAR_MAX_DIST)
+    assert road_beams(None) is None
+
+
+def test_an_observation_with_no_road_reads_the_full_range():
+    """Nothing to cut the beams: an env with no rig and no corridor painted on
+    its BEV gives the full range, the way the raster always did."""
+    assert np.all(obs_to_beams({}) == 1.0)
+    assert np.all(obs_to_beams({"bev": _bev()}) == 1.0)
+    assert np.all(obs_to_beams({}, lidar=True) == 1.0)
+
+
+def test_the_beams_wrapper_follows_the_flag_not_the_observation():
+    """The beams say the same thing whatever the observation carries.
+
+    The same env, wrapped with and without --lidar-beams: the default reads the
+    road the rig carries as geometry, the opt-in reads the LiDAR picture, and
+    neither depends on whether the BEV image is still in the observation.
+    """
+    view = {"edges": np.array([[[0.0, 4.0, 0.0], [0.0, -4.0, 0.0]],
+                               [[20.0, 4.0, 0.0], [20.0, -4.0, 0.0]]]),
+            "edges_back": np.array([[[-5.0, 4.0, 0.0], [-5.0, -4.0, 0.0]]]),
+            "travel": np.array([1.0, 0.0, 0.0])}
+    bev = np.zeros((1, BEV_N, BEV_N), np.uint8)
+    bev[0, MID - 10, MID] = 200       # a wall beside the road, off it
+
+    class _Game(gym.Env):
+        def __init__(self):
+            super().__init__()
+            self.rig = types.SimpleNamespace(road_spine_view=lambda: view)
+            self.observation_space = spaces.Dict({
+                "bev": spaces.Box(0, 255, (1, BEV_N, BEV_N), np.uint8)})
+            self.action_space = spaces.Box(-1.0, 1.0, (2,), np.float32)
+
+        def reset(self, seed=None, options=None):
+            return {"bev": bev}, {}
+
+        def step(self, action):
+            return self.reset()[0], 0.0, False, False, {}
+
+    road = BeamsWrapper(_Game()).reset()[0]["beams"]
+    raster = BeamsWrapper(_Game(), lidar=True).reset()[0]["beams"]
+    ahead = int(np.argmin(np.abs(BEAM_ANGLES)))
+    assert road[ahead] == pytest.approx(20.0 / LIDAR_MAX_DIST)
+    assert raster[ahead] < road[ahead]      # the wall the road beams ignore
