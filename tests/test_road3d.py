@@ -610,3 +610,51 @@ def test_a_road_geometry_rig_builds_no_bev_at_all():
     assert "bev" not in wrapped.observation_space.spaces
     assert set(("road_front", "road_back")) <= set(
         wrapped.observation_space.spaces)
+
+
+def test_a_rig_wanted_as_geometry_builds_no_lidar(monkeypatch):
+    """A rig whose observation carries no raster gets no LiDAR at all.
+
+    The game scans every sensor it has in each tick of its per-frame sensor
+    pass, whether or not anyone reads the point cloud, and keeps tens of
+    megabytes of shared memory open for it. A road-as-geometry policy never
+    reads a cloud, so the sensor is not created; a run that changes its mind
+    about the raster still gets one, because _build_bev makes it on demand.
+    """
+    from beamng_tech_env.core import rig as rig_module
+    from beamng_tech_env.core.rig import VehicleRig
+
+    built = []
+
+    class _RecordLidar:
+        point_cloud_shmem = None
+        colour_shmem = None
+
+        def __init__(self, *args, **kwargs):
+            built.append((args, kwargs))
+
+        def remove(self):
+            pass
+
+    monkeypatch.setattr(rig_module, "Lidar", _RecordLidar)
+    vehicle = types.SimpleNamespace(
+        is_connected=lambda: True,
+        connect=lambda beamng: None,
+        set_shift_mode=lambda mode: None,
+        queue_lua_command=lambda lua, response=False: 540.0,
+        sensors=types.SimpleNamespace(attach=lambda name, sensor: None),
+    )
+
+    rig = VehicleRig()
+    rig.bev_needed = False
+    rig.attach(vehicle, object())
+    assert rig.lidar is None
+    assert built == [], "a rig with no BEV channel still created a LiDAR"
+
+    # the same rig asked back for a raster makes the sensor on demand
+    rig.bev_needed = True
+    rig._make_lidar()
+    assert rig.lidar is not None and len(built) == 1
+
+    rig.remove_lidar()
+    assert rig.lidar is None

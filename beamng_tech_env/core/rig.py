@@ -226,6 +226,36 @@ class VehicleRig:
                 except Exception:
                     pass
 
+    def _make_lidar(self):
+        """Attach this vehicle's LiDAR, unless the rig already has one.
+
+        The point cloud is read from shared memory (the game writes it to
+        /dev/shm, read in poll_lidar_points). The sensor runs whether or not
+        anyone reads it: the game scans it in every tick of its per-frame
+        sensor pass and keeps 48 MB of shared memory open for it, so a rig
+        whose observation carries no raster builds it only if something asks
+        for the cloud after the fact.
+        """
+        if self.lidar is not None or self.vehicle is None or self.beamng is None:
+            return
+        self.lidar = Lidar(
+            "roof",
+            self.beamng,
+            self.vehicle,                        # attached to the car -> rides with it
+            requested_update_time= 1.0/LIDAR_HZ, # 20 Hz
+            pos=(0.0, 0.0, 1.5),                 # on the roof, in vehicle space
+            vertical_resolution=LIDAR_RES_V,
+            vertical_angle=LIDAR_V_ANGLE,
+            frequency=LIDAR_HZ,
+            max_distance=LIDAR_MAX_DIST,
+            density=LIDAR_DENSITY,
+            is_360_mode=True,                    # full 360 degrees
+            is_rotate_mode=False,
+            is_using_shared_memory=True,
+            is_visualised=False,
+            is_streaming=True,
+        )
+
     def attach(self, vehicle, beamng, human_mode=False, connect=True):
         """Attach the sensor suite to ``vehicle`` and (optionally) connect it.
 
@@ -284,25 +314,10 @@ class VehicleRig:
         # no AdvancedIMU: acc/angvel are derived from the State sensor in
         # update_imu, which saves one blocking round trip per step
 
-        # The LiDAR point cloud is read from shared memory (the game writes it
-        # to /dev/shm, read in poll_lidar_points).
-        self.lidar = Lidar(
-            "roof",
-            beamng,
-            vehicle,                             # attached to the car -> rides with it
-            requested_update_time= 1.0/LIDAR_HZ, # 20 Hz
-            pos=(0.0, 0.0, 1.5),                 # on the roof, in vehicle space
-            vertical_resolution=LIDAR_RES_V,
-            vertical_angle=LIDAR_V_ANGLE,
-            frequency=LIDAR_HZ,
-            max_distance=LIDAR_MAX_DIST,
-            density=LIDAR_DENSITY,
-            is_360_mode=True,                    # full 360 degrees
-            is_rotate_mode=False,
-            is_using_shared_memory=True,
-            is_visualised=False,
-            is_streaming=True,
-        )
+        # A LiDAR the rig never reads is still a LiDAR the game runs: see
+        # _make_lidar.
+        if self.bev_needed:
+            self._make_lidar()
 
     def reset(self):
         """Drop the current vehicle and clear all per-vehicle state."""
@@ -837,12 +852,11 @@ class VehicleRig:
             if self.vehicle is not None and self._route is not None:
                 if s is None:
                     s = getattr(self, "_route_s", None)
-                state = self.vehicle.state
-                pos = np.asarray(state["pos"], float)
-                fwd, left = car_grid_axes(state, angle=self._bev_rotation_angle())
-                rc = self._route_centerline_grid(pos, fwd, left, s=s)
-                if rc is not None:
-                    return float(rc[1])
+                pos = np.asarray(self.vehicle.state["pos"], float)
+                # the distance is a scalar: rasterising the line onto the BEV
+                # grid (what road_centerline needs for the panel) would build
+                # the polyline and its inside test for a number
+                return float(self._route.centerline_distance(pos, s))
         except Exception:
             pass
         return float("nan")
@@ -1409,6 +1423,7 @@ class VehicleRig:
         state = self.vehicle.state
         rot = car_bev_rotation(state, up=self._bev_up())
         angle = self._bev_rotation_angle(drift)
+        self._make_lidar()
         pc = self._remove_road_surface(self.poll_lidar_points(), rot, drift)
         bev_grid = lidar_bev(
             pc, state, drift, n=BEV_N, rot=rot,
