@@ -20,8 +20,8 @@ from beamng_tech_env.core.constants import (
     BEV_N,
     LIDAR_MAX_DIST,
     N_BEAMS,
+    QUANT_STEP_M,
     ROAD3D_LIMIT_M,
-    ROAD3D_STEP_M,
     ROAD_BACK_SHAPE,
     ROAD_FRONT_SHAPE,
     SPINE_AHEAD_LINES,
@@ -175,7 +175,7 @@ def test_the_road_is_reported_on_a_tenth_metre_grid():
     the points came from the road network or from the painted corridor."""
     def on_ladder(channel):
         metres = channel * SPINE_SCALE_M
-        on_grid = metres / ROAD3D_STEP_M - np.round(metres / ROAD3D_STEP_M)
+        on_grid = metres / QUANT_STEP_M - np.round(metres / QUANT_STEP_M)
         assert np.all(np.abs(on_grid) < 1e-6), metres
 
     xs = np.arange(-20.0, 80.0, 3.7)
@@ -251,9 +251,9 @@ def test_the_road_is_read_off_a_recorded_bev_corridor():
     assert real[-1] < SPINE_AHEAD_LINES
     ahead_at = np.concatenate([[0.0], SPINE_AHEAD_OFFSETS])[:real.size]
     np.testing.assert_allclose(front[real][:, 0, 0] * SPINE_SCALE_M,
-                               ahead_at, atol=ROAD3D_STEP_M)
+                               ahead_at, atol=QUANT_STEP_M)
     np.testing.assert_allclose(front[real][:, 1, 0] * SPINE_SCALE_M,
-                               ahead_at, atol=ROAD3D_STEP_M)
+                               ahead_at, atol=QUANT_STEP_M)
     assert front[real[-1], 0, 0] * SPINE_SCALE_M <= LIDAR_MAX_DIST
     # the margins are the edges of the painted corridor, about 8 m apart
     assert (front[real][:, 0, 1] - front[real][:, 1, 1]).max() * SPINE_SCALE_M > 6.0
@@ -261,7 +261,7 @@ def test_the_road_is_read_off_a_recorded_bev_corridor():
     behind = np.nonzero(np.abs(back).sum(axis=(1, 2)) > 0.0)[0]
     np.testing.assert_allclose(back[behind][:, 0, 0] * SPINE_SCALE_M,
                                -SPINE_BEHIND_OFFSETS[:behind.size],
-                               atol=ROAD3D_STEP_M)
+                               atol=QUANT_STEP_M)
     # nothing painted on the grid reads as no road at all
     empty = bev_to_road(np.zeros((1, BEV_N, BEV_N), np.uint8))
     assert np.all(np.concatenate(list(empty.values())) == 0.0)
@@ -352,9 +352,9 @@ def test_the_forward_beam_points_where_the_car_is_going():
     beams = road_to_beams(front, back, [np.cos(theta), np.sin(theta)])
     ahead = int(np.argmin(np.abs(BEAM_ANGLES)))          # straight down the travel
     nose = int(np.argmin(np.abs(BEAM_ANGLES + drift)))   # straight at the nose
-    # direction is cut at the margin (4.21 m, reported as 4 m) while the one the nose
-    # points at runs along it
-    assert beams[ahead] == pytest.approx(4.0 / LIDAR_MAX_DIST)
+    # direction is cut at the margin (4.21 m, reported as 4.2 m) while the one the
+    # nose points at runs along it
+    assert beams[ahead] == pytest.approx(4.2 / LIDAR_MAX_DIST)
     assert beams[nose] == pytest.approx(1.0)
     # without a travel direction the bearings start at the nose, which for a road
     # running along the nose is the full range

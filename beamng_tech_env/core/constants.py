@@ -634,11 +634,12 @@ LIDAR_DENSITY = 50  # point density (1 = dense, 100 = sparse)
 BEAM_FRONT = 15  # beams above the horizon row (BEV row BEV_N // 2)
 BEAM_REAR = 5    # beams below it, pointing back
 N_BEAMS = BEAM_FRONT + BEAM_REAR
-# how coarsely a beam is reported: the measured distance is rounded down to this
-# many metres, so the 20 readings take BEAM_STEPS values on a fixed ladder rather
-# than sliding continuously through the float range
-BEAM_STEP_M = 0.5
-BEAM_STEPS = int(LIDAR_MAX_DIST / BEAM_STEP_M)  # 80 readings, 0.0 to the full range
+# every distance the model is handed is reported on one grid: a beam's reading is
+# rounded down onto it and the road's margin points are rounded to it, so nothing
+# finer than a tenth of a metre reaches the policy and the 20 readings take
+# BEAM_STEPS values on a fixed ladder rather than sliding through the float range
+QUANT_STEP_M = 0.1  # (m) the grid every distance handed to the model is rounded to
+BEAM_STEPS = int(LIDAR_MAX_DIST / QUANT_STEP_M)  # 400 readings, 0.0 to the full range
 BEAM_ANGLES = np.sort(((np.concatenate((
     (np.arange(BEAM_FRONT) - (BEAM_FRONT - 1) / 2) * (180.0 / BEAM_FRONT),
     180.0 + (np.arange(BEAM_REAR) - (BEAM_REAR - 1) / 2) * (180.0 / BEAM_REAR),
@@ -752,10 +753,6 @@ CAM_NEAR_M = 0.3  # (m) anything closer than this to the camera is not drawn
 ROAD_FRONT_SHAPE = (SPINE_AHEAD_LINES, 2, 3)
 ROAD_BACK_SHAPE = (SPINE_BEHIND_LINES, 2, 3)
 ROAD3D_LIMIT_M = 1.0  # (scaled units) the channels' +/- bound, one radius of road
-# every coordinate of the 3D road channels is rounded to this many metres, so the
-# model is handed the road on a tenth-of-a-metre grid rather than to the last
-# decimal the navigraph carries
-ROAD3D_STEP_M = 0.1  # (m) the grid the road's margin points are reported on
 # an agent-driven episode ends when the car has been off the road the route runs
 # on for this many steps in a row: it is no longer driving the road it was given,
 # and its reward is already 0 while it is.

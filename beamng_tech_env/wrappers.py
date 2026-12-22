@@ -9,8 +9,9 @@ observations from the env:
   how far its bearing runs along the road the route is on before leaving it, cut
   at the LiDAR range, read off the road's margin points, so the same beams come
   out whatever else the observation carries. Every reading is rounded down to
-  ``BEAM_STEP_M`` (0.5 m), so a beam takes one of BEAM_STEPS values on a fixed
-  ladder instead of sliding continuously through the float range.
+  ``QUANT_STEP_M`` (0.1 m), the same grid the road's margin points sit on, so a
+  beam takes one of BEAM_STEPS values on a fixed ladder instead of sliding
+  continuously through the float range.
   ``--lidar-beams`` makes them read
   the LiDAR picture instead: from the BEV center to the first obstacle, cut
   short where the road the route runs on ends. The car is not painted in the BEV
@@ -65,7 +66,6 @@ from beamng_tech_env.core.constants import (
     AIRSPEED_MAX_KPH,
     ANGLE_MAX,
     BEAM_ANGLES,
-    BEAM_STEP_M,
     BEV_CORRIDOR_MAX,
     BEV_CORRIDOR_MIN,
     BEV_N,
@@ -75,9 +75,9 @@ from beamng_tech_env.core.constants import (
     MAX_GEAR,
     N_BEAMS,
     N_REAR_BEAMS,
+    QUANT_STEP_M,
     REAR_BEAMS,
     ROAD3D_LIMIT_M,
-    ROAD3D_STEP_M,
     ROAD_BACK_SHAPE,
     ROAD_FRONT_SHAPE,
     ROUTE_ANGLE_MAX,
@@ -149,23 +149,23 @@ def _beam_table_for(rows_n, cols_n):
 
 
 def beam_ladder(dist) -> np.ndarray:
-    """A measured distance in metres, rounded down onto the BEAM_STEP_M ladder.
+    """A measured distance in metres, rounded down onto the QUANT_STEP_M ladder.
 
     Down rather than to the nearest step, so a beam never claims more free ground
-    than it measured: a wall at 10.4 m still reads 10 m, and the full range stays
+    than it measured: a wall at 10.46 m still reads 10.4 m, and the full range stays
     the full range. The slack in the rounding stops a distance that is meant to land
     exactly on a step - 20 m of road, say - from slipping to the step below it
     through float error, which would otherwise make the same road read differently
     depending on how it was turned.
     """
     return np.floor(np.minimum(np.asarray(dist, np.float64), LIDAR_MAX_DIST)
-                    / BEAM_STEP_M + 1e-4) * BEAM_STEP_M
+                    / QUANT_STEP_M + 1e-4) * QUANT_STEP_M
 
 
 def bev_to_beams(bev) -> np.ndarray:
     """First-obstacle distance per beam, normalized to [0, 1] (1 = no hit).
 
-    Each reading is rounded down onto the BEAM_STEP_M ladder (see
+    Each reading is rounded down onto the QUANT_STEP_M ladder (see
     :func:`beam_ladder`), so a beam takes one of BEAM_STEPS values instead of a
     continuous distance.
 
@@ -709,7 +709,7 @@ def road_space(obs_space: gym.spaces.Dict) -> gym.spaces.Dict:
     sampled on the ladder of route metres around the car - the line through the car,
     then 1, 2, 4, 7, 12, 20, 33 and 54 m ahead of it and 1, 2 and 4 m behind - each
     one its left and right road margin point as
-    ``(forward, left, up)`` metres in the car's own frame, rounded to ROAD3D_STEP_M
+    ``(forward, left, up)`` metres in the car's own frame, rounded to QUANT_STEP_M
     (0.1 m) and every metre divided by
     SPINE_SCALE_M, the radius the road is carried to, so the furthest point the
     model can be handed reads 1.0. Row 0 of the front side is always the cross-section
@@ -739,13 +739,13 @@ def neutral_road() -> dict:
 
 
 def road_step(points) -> np.ndarray:
-    """Road margin points in metres, rounded onto the ROAD3D_STEP_M grid.
+    """Road margin points in metres, rounded onto the QUANT_STEP_M grid.
 
     The rounding is done in metres, before the channel divides by SPINE_SCALE_M, so
     every coordinate the model is handed is a whole tenth of a metre of road and the
     ribbon keeps its proportions.
     """
-    return np.round(np.asarray(points, float) / ROAD3D_STEP_M) * ROAD3D_STEP_M
+    return np.round(np.asarray(points, float) / QUANT_STEP_M) * QUANT_STEP_M
 
 
 def road_channels(view) -> dict:
@@ -804,7 +804,7 @@ def bev_to_road(bev, drift_angle=None, airspeed=None, gear=None) -> dict:
     return, so the cells between them are exactly that road. Walking the rows of the
     grid gives the left and right edge of the road at every distance from the car,
     which is interpolated onto the same ladder of route metres the live env samples the
-    road network at and rounded to ROAD3D_STEP_M (0.1 m) like the live channels. The
+    road network at and rounded to QUANT_STEP_M (0.1 m) like the live channels. The
     raster carries no height, so the road it describes lies
     in the car's ground plane, and it reaches only as far as the grid does
     (``LIDAR_MAX_DIST`` in every direction), so the lines past that stay empty.
@@ -937,7 +937,7 @@ def road_to_beams(front, back, travel=None) -> np.ndarray:
     is ignored - a beam is a line in the car's ground plane, and only the ribbon's
     footprint decides how far it reaches. For each of the bearings the reading is the
     distance at which the ray leaves that footprint, cut at ``LIDAR_MAX_DIST`` and
-    rounded down onto the BEAM_STEP_M ladder, so a
+    rounded down onto the QUANT_STEP_M ladder, so a
     bearing running along a road that stretches past the range reads the full range,
     and a car standing off the road reads nothing. What the raster also measures - the
     first return off the road - has no counterpart in pure geometry, so these beams

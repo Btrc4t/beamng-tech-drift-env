@@ -9,13 +9,13 @@ from gymnasium import spaces
 from beamng_tech_env.core.constants import (
     BEAM_FRONT,
     BEAM_REAR,
-    BEAM_STEP_M,
     BEV_CORRIDOR_MIN,
     BEV_CURB_LEVEL,
     BEV_N,
     BEV_ROAD_LEVEL,
     LIDAR_MAX_DIST,
     N_BEAMS,
+    QUANT_STEP_M,
     REAR_BEAMS,
 )
 from beamng_tech_env.core.obs import (
@@ -70,8 +70,8 @@ def test_a_beam_stops_where_the_road_raster_ends():
     bev = _bev()
     bev[0, 24:41, 30:35] = BEV_CORRIDOR_MIN     # the road, ending 11 rows ahead
     beams = bev_to_beams(bev)
-    # the ray leaves the corridor 10.5 m out, already a step on the ladder
-    assert beams[AHEAD] == pytest.approx(10.5 / LIDAR_MAX_DIST)
+    # the ray leaves the corridor 10.625 m out, and the ladder reads it as 10.6 m
+    assert beams[AHEAD] == pytest.approx(10.6 / LIDAR_MAX_DIST)
     assert beams[AHEAD] < 1.0
     # a beam leaving the side of the road stops at that edge too
     assert 0.0 < beams[5] < 1.0
@@ -87,8 +87,8 @@ def test_an_obstacle_on_the_road_beats_the_road_edge():
     bev[0, row, col] = 255
     beams = bev_to_beams(bev)
     assert beams[AHEAD] < edge
-    # the wall's cell is 4.375 m out, reported as 4 m on the half metre ladder
-    assert beams[AHEAD] == pytest.approx(4.0 / LIDAR_MAX_DIST)
+    # the wall's cell is 4.375 m out, reported as 4.3 m on the tenth metre ladder
+    assert beams[AHEAD] == pytest.approx(4.3 / LIDAR_MAX_DIST)
 
 
 def test_a_frame_without_a_road_raster_reads_full_range():
@@ -421,9 +421,10 @@ def test_beams_read_the_road_a_rig_carries():
     assert road_beams(None) is None
 
 
-def test_beams_are_reported_on_a_half_metre_ladder():
-    """Every reading is a multiple of BEAM_STEP_M, and an edge moved by less than a
-    step is invisible to the bearing that crosses it.
+def test_beams_are_reported_on_a_tenth_metre_ladder():
+    """Every reading is a multiple of QUANT_STEP_M, the same grid the road's margin
+    points sit on, and an edge moved by less than a step is invisible to the bearing
+    that crosses it.
     """
     def _edges(width):
         return {"edges": np.array([[[0.0, width, 0.0], [0.0, -width, 0.0]],
@@ -435,17 +436,17 @@ def test_beams_are_reported_on_a_half_metre_ladder():
         return types.SimpleNamespace(road_spine_view=lambda: _edges(width))
 
     side = int(np.argmin(np.abs(BEAM_ANGLES - 84.0)))
-    # that bearing crosses the margin at 4.12 m and at 4.42 m, and the ladder reads
-    # both of them as 4 m
-    assert road_beams(_rig(4.1))[side] == pytest.approx(4.0 / LIDAR_MAX_DIST)
-    assert road_beams(_rig(4.4))[side] == pytest.approx(4.0 / LIDAR_MAX_DIST)
+    # that bearing crosses the margin just past 4.1 m for both of these widths, so
+    # the ladder reads them the same
+    assert road_beams(_rig(4.1))[side] == pytest.approx(4.1 / LIDAR_MAX_DIST)
+    assert road_beams(_rig(4.14))[side] == pytest.approx(4.1 / LIDAR_MAX_DIST)
     # a whole step further out is seen
-    assert road_beams(_rig(4.6))[side] == pytest.approx(4.5 / LIDAR_MAX_DIST)
+    assert road_beams(_rig(4.2))[side] == pytest.approx(4.2 / LIDAR_MAX_DIST)
     narrow = road_beams(_rig(4.1))
     for beams in (narrow, bev_to_beams(_bev()), obs_to_beams({"bev": _bev()})):
         metres = beams * LIDAR_MAX_DIST
-        on_ladder = metres / BEAM_STEP_M - np.round(metres / BEAM_STEP_M)
-        assert np.all(np.abs(on_ladder) < 1e-6), beams
+        on_ladder = metres / QUANT_STEP_M - np.round(metres / QUANT_STEP_M)
+        assert np.all(np.abs(on_ladder) < 1e-3), beams  # float32 readings
 
 
 def test_an_observation_with_no_road_reads_the_full_range():
