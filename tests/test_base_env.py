@@ -21,6 +21,7 @@ from beamng_tech_env.core.constants import (
     DRIFT_REWARD_MAX,
     IDEAL_SPEED_MAX_KPH,
     OFFROAD_REWARD_MULT,
+    REVERSE_PROGRESS_MULT,
     SPAWN_DAMAGE_STEPS,
     SPEED_REWARD_MAX,
     SPEED_TOLERANCE,
@@ -1973,9 +1974,10 @@ def test_route_progress_follows_the_stretch_the_car_is_on():
 
 def test_reversing_reward_is_the_alignment_gain():
     """While reversing, the reward is the gain in alignment with the route
-    centerline (the attack angle's magnitude closing), not the drift/distance
-    formula; the damage penalty and the off-road multiplier still apply, a step
-    that swings further away is punished, and the per-step gain is capped."""
+    centerline (the attack angle's magnitude closing) plus a discounted charge for
+    the route progress the car lost, not the drift formula; the damage penalty and
+    the off-road multiplier still apply, a step that swings further away is
+    punished, and the per-step gain is capped."""
     env = BeamNGBaseEnv()
     try:
         def step(prev_angle, curr_angle, reversing, dmg_delta=0.0,
@@ -1993,8 +1995,8 @@ def test_reversing_reward_is_the_alignment_gain():
         total, comps = step(120.0, 80.0, reversing=True)
         assert comps["attack_delta"] == pytest.approx(40.0)
         assert comps["align_reward"] == pytest.approx(ALIGN_REWARD_RATE * 40.0)
-        assert comps["drift_reward"] > 0.0
-        assert comps["distance_reward"] > 0.0
+        assert comps["drift_reward"] == 0.0  # a reversing car is not drifting the route
+        assert comps["distance_reward"] == 0.0  # forward progress is not credited
         assert total == pytest.approx(ALIGN_REWARD_RATE * 40.0)
         # the sign of the attack angle does not matter, only its magnitude
         total, comps = step(-120.0, -80.0, reversing=True)
@@ -2005,6 +2007,17 @@ def test_reversing_reward_is_the_alignment_gain():
         total, comps = step(80.0, 120.0, reversing=True)
         assert comps["attack_delta"] == pytest.approx(-40.0)
         assert total == pytest.approx(-ALIGN_REWARD_RATE * 40.0)
+        # backing up along the route is charged, discounted, on top of the realign
+        env.current.update(distance=1.0, score=200.0, damage=0.0, route_progress=9.0,
+                          on_road=True, reversing=True, attack_angle=80.0)
+        env.previous.update(route_progress=10.0, score=100.0, damage=0.0,
+                            attack_angle=120.0)
+        total, comps = env._compute_reward()
+        assert comps["wp_delta"] == pytest.approx(-1.0)
+        assert comps["distance_reward"] == pytest.approx(
+            -WAYPOINT_RATE * REVERSE_PROGRESS_MULT)
+        assert total == pytest.approx(ALIGN_REWARD_RATE * 40.0
+                                      - WAYPOINT_RATE * REVERSE_PROGRESS_MULT)
         # a tangent flip at a junction can swing the angle nearly 180 deg in one
         # step; only ALIGN_REWARD_MAX_DELTA of it is paid
         total, comps = step(175.0, 0.0, reversing=True)

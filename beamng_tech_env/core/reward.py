@@ -17,6 +17,7 @@ from beamng_tech_env.core.constants import (
     DRIVING_REWARD,
     DRIVING_THROTTLE_MIN,
     OFFROAD_REWARD_MULT,
+    REVERSE_PROGRESS_MULT,
     REWARD_DEADBAND,
     SPEED_REWARD_MAX,
     SPEED_TOLERANCE,
@@ -119,14 +120,16 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
     anything between gives the step back part of what its driving earned off the
     road.
     ``reversing``: the car moves backwards (the drift data's ``reversing``
-    flag). A reversing car cannot make route progress, so the drift and
-    distance terms are dropped and the reward becomes the alignment gain
-    instead: ``attack_delta``, the amount (degrees) the attack angle on the
-    centerline closed this step (positive when the car rotates back toward the
-    route, negative when it swings further away - it is a difference of a
-    potential, so it cannot be farmed by oscillating). It is capped to +/-
-    ALIGN_REWARD_MAX_DELTA per step, because the nearest route segment can flip
-    direction at a junction and swing the angle by nearly 180 deg in one step.
+    flag). A reversing car is not driving the route, so the drift and speed terms
+    are dropped and forward progress earns nothing; what it is paid for is
+    ``attack_delta``, the amount (degrees) the attack angle on the centerline
+    closed this step (positive when the car rotates back toward the route,
+    negative when it swings further away - it is a difference of a potential, so
+    it cannot be farmed by oscillating), and what it is charged for is the route
+    progress it lost, at REVERSE_PROGRESS_MULT of the rate a forward step is
+    paid. The alignment gain is capped to +/- ALIGN_REWARD_MAX_DELTA per step,
+    because the nearest route segment can flip direction at a junction and swing
+    the angle by nearly 180 deg in one step.
     The damage penalty is all that survives a step that takes damage, and the
     off-road multiplier scales the driving terms, never that penalty.
     ``off_route``: the car is not on the route this step - no line through it
@@ -221,9 +224,13 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
         drift_reward = distance_reward = align_reward = speed_reward = 0.0
         wp_delta = 0.0
     elif reversing:
-        # backing up is not driving the route, so the speed the route asks for
-        # says nothing about what the car should be doing
+        # backing up is not driving the route: no drift, no speed matching and no
+        # credit for forward progress, but the progress the car lost along the
+        # route is still charged, discounted by REVERSE_PROGRESS_MULT, and the
+        # step is paid for the angle it wins back toward the centerline
+        drift_reward = 0.0
         speed_reward = 0.0
+        distance_reward = distance_reward * REVERSE_PROGRESS_MULT if wp_delta < 0.0 else 0.0
 
     # a step that takes damage earns nothing else: the hit cancels whatever the
     # car was otherwise doing along the route, so the step is scored on the
@@ -267,7 +274,7 @@ def compute_reward(distance, drift_score, dmg_delta, wp_delta=0.0,
     if reversing:
         # a car moving backwards is not driving the route, so its speed is not
         # the route's speed either: only the alignment gain counts
-        total = (align_reward + drive_reward) * reward_mult + dmg_reward
+        total = (align_reward + distance_reward + drive_reward) * reward_mult + dmg_reward
     else:
         total = (drift_reward + distance_reward + speed_reward + drive_reward) * reward_mult + dmg_reward
     # deadband: a total smaller than REWARD_DEADBAND in magnitude is noise, not

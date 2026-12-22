@@ -396,17 +396,22 @@ IDLE_SPAWN_CHANGE_CHANCE = 0.05  # probability, per idle-truncated episode
 # makes an off-road step worth nothing. Raising it above 0 gives an off-road
 # step back some of its reward
 OFFROAD_REWARD_MULT = 0.0
-# reversing (the drift data's ``reversing`` flag) replaces the reward instead of
-# scaling it: a car moving backwards can't make route progress, so its reward is
-# how much the attack angle on the centerline closed this step (see
-# reward.compute_reward). A 90 deg realign is worth 1.8 reward, about two metres
-# of forward progress.
+# reversing (the drift data's ``reversing`` flag) replaces the route reward
+# instead of scaling it: a car moving backwards earns nothing for drifting or for
+# forward progress, is paid for how much the attack angle on the centerline closed
+# this step (see reward.compute_reward), and is charged for backing up along the
+# route at REVERSE_PROGRESS_MULT of the rate a forward step is paid. A 90 deg
+# realign is worth 1.8 reward, about two metres of forward progress.
 ALIGN_REWARD_RATE = 0.02  # reward per degree of attack-angle reduction
 # how much attack-angle change a single step may pay for. The attack angle is
 # measured against the route segment nearest the car, so a tangent flip at a
 # junction (or a spin) can change it by close to 180 deg in one step; without a
 # cap that single step would out-earn a whole episode of driving.
 ALIGN_REWARD_MAX_DELTA = 45.0  # deg per step
+# a reversing step keeps this fraction of the charge for route progress it lost:
+# backing up out of a hairpin is not free, but it is not charged as hard as a
+# forward step that drove the wrong way would be
+REVERSE_PROGRESS_MULT = 0.5  # (fraction of WAYPOINT_RATE) charged for lost progress while reversing
 
 # tcom has no protocol-level timeout: if the game wedges in an internal
 # blocking state (scenario restart, vehicle spawn, vehicle connection),
