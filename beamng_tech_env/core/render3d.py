@@ -167,6 +167,52 @@ def _clip_near(poly, near):
     return np.asarray(kept)
 
 
+def car_geometry(base, height=None, steer=0.0):
+    """The car's hull as one cloud of vertices plus the faces that index it.
+
+    Returns ``(verts, faces, normals, centres, kinds)``: ``verts`` the ``(M, 3)``
+    corners in car-frame metres, ``faces`` the index of each face into it,
+    ``normals`` and ``centres`` the plane and the middle of every face, and
+    ``kind`` per face. Everything the panel needs for one car is built with a
+    handful of array operations rather than a per-face walk, which is what keeps
+    the frame cheap: the normals of the baked hull are known at import time and
+    only have to be carried through the stretch and the wheel turn here.
+    """
+    base = np.asarray(base, float)
+    length = float(base[:, 0].max() - base[:, 0].min())
+    width = float(base[:, 1].max() - base[:, 1].min())
+    height = float(height) if height is not None else _CAR_HEIGHT_M
+    if length <= 0.0 or width <= 0.0 or height <= 0.0:
+        return None
+    origin = np.array([float(base[:, 0].mean()), float(base[:, 1].mean()), 0.0])
+    scale = np.array([length, width, height])
+
+    parts = [origin + _BODY_VERTS * scale]
+    faces = [list(idx) for idx, _ in FACES]
+    # a face normal stretches the opposite way to the surface it belongs to
+    normals = [_BODY_NORMALS / scale]
+    centres = [origin + _BODY_CENTRES * scale]
+
+    cos, sin = np.cos(steer), np.sin(steer)
+    turn = np.array([[cos, -sin, 0.0], [sin, cos, 0.0], [0.0, 0.0, 1.0]])
+    local = _TYRE_VERTS * scale
+    normal = _TYRE_NORMALS / scale
+    centre = _TYRE_CENTRES * scale
+    for k, place in enumerate(_TYRE_PLACES):
+        # the tyre is turned about the vertical line through its axle, in metres,
+        # so the angle is the angle the wheels of the car actually take
+        turned = place[0] > 0.0 and steer != 0.0
+        parts.append(origin + place * scale + (local @ turn.T if turned else local))
+        faces.extend([i + len(parts[0]) + _TYRE_VERTS.shape[0] * k
+                      for i in idx] for idx in TYRE_FACES)
+        normals.append(normal @ turn.T if turned else normal)
+        centres.append(origin + place * scale + (centre @ turn.T if turned else centre))
+
+    kinds = [kind for _, kind in FACES] + ["wheel"] * (len(_TYRE_PLACES) * len(TYRE_FACES))
+    return (np.concatenate(parts), faces, np.concatenate(normals),
+            np.concatenate(centres), kinds)
+
+
 def car_faces(base, height=None, steer=0.0):
     """The car standing on the road, from the four corners of its base.
 
@@ -178,30 +224,11 @@ def car_faces(base, height=None, steer=0.0):
     ``steer`` is the road-wheel angle (radians, positive to the left) the front
     tyres are turned by; the rear ones keep pointing straight ahead.
     """
-    base = np.asarray(base, float)
-    length = float(base[:, 0].max() - base[:, 0].min())
-    width = float(base[:, 1].max() - base[:, 1].min())
-    height = float(height) if height is not None else _CAR_HEIGHT_M
-    if length <= 0.0 or width <= 0.0 or height <= 0.0:
+    geometry = car_geometry(base, height, steer)
+    if geometry is None:
         return []
-    origin = np.array([float(base[:, 0].mean()), float(base[:, 1].mean()), 0.0])
-    scale = np.array([length, width, height])
-
-    body = origin + _BODY_VERTS * scale
-    faces = [(body[list(idx)], kind) for idx, kind in FACES]
-    for place in _TYRE_PLACES:
-        # the tyre is turned about the vertical line through its axle, in metres,
-        # so the angle is the angle the wheels of the car actually take
-        axle = origin + place * scale
-        local = _TYRE_VERTS * scale
-        if place[0] > 0.0 and steer:
-            cos, sin = np.cos(steer), np.sin(steer)
-            local = np.stack([local[:, 0] * cos - local[:, 1] * sin,
-                              local[:, 0] * sin + local[:, 1] * cos,
-                              local[:, 2]], axis=1)
-        tyre = axle + local
-        faces.extend((tyre[list(idx)], "wheel") for idx in TYRE_FACES)
-    return faces
+    verts, faces, _, _, kinds = geometry
+    return [(verts[idx], kind) for idx, kind in zip(faces, kinds)]
 
 
 def _outward(verts):
@@ -210,74 +237,89 @@ def _outward(verts):
     return np.cross(fan, verts[2:] - verts[0]).sum(axis=0)
 
 
-def _paint_face(cv2, img, zbuffer, screen, color, edge, depth, normal, point, eye,
-                basis, focal, cx, cy, width, height):
+def _unit(verts):
+    normal = _outward(verts)
+    length = float(np.linalg.norm(normal))
+    return normal / length if length > 1e-9 else normal
+
+
+# the hull and the tyre are fixed, so their faces' normals and middles are worked
+# out once here in fractions of the car and only carried through the stretch and
+# the wheel turn for each frame (see car_geometry)
+_BODY_NORMALS = np.array([_unit(np.array([VERTS[i] for i in idx])) for idx, _ in FACES])
+_BODY_CENTRES = np.array([np.array([VERTS[i] for i in idx]).mean(axis=0)
+                          for idx, _ in FACES])
+_TYRE_NORMALS = np.array([_unit(np.array([TYRE_VERTS[i] for i in idx]))
+                          for idx in TYRE_FACES])
+_TYRE_CENTRES = np.array([np.array([TYRE_VERTS[i] for i in idx]).mean(axis=0)
+                          for idx in TYRE_FACES])
+
+
+def _paint_face(cv2, img, zbuffer, region, pts, color, edge, depth, normal, point,
+                eye, basis, focal, cx, cy):
     """Fill one face of the car only where it is the nearest surface at each pixel.
 
-    ``normal`` and ``point`` are the face's plane in the car frame, ``screen`` its
-    projected corners. The depth of the plane at a pixel comes from the plane
-    equation, so a face loses only the pixels a nearer face already covers rather
-    than the whole face, which is what keeps a tyre solid where a panel behind it
-    would otherwise show through.
+    ``pts`` are the face's projected corners, held inside the frame, and ``region``
+    the ``(x, y)`` origin of ``zbuffer``, which covers only the patch of the panel
+    the car occupies rather than the whole frame. ``normal`` and ``point`` are the
+    face's plane in the car frame. The depth of the plane at a pixel comes from the
+    plane equation, so a face loses only the pixels a nearer face already covers
+    rather than the whole face, which is what keeps a tyre solid where a panel
+    behind it would otherwise show through.
     """
-    x0 = max(int(screen[:, 0].min()) - 1, 0)
-    x1 = min(int(screen[:, 0].max()) + 2, width)
-    y0 = max(int(screen[:, 1].min()) - 1, 0)
-    y1 = min(int(screen[:, 1].max()) + 2, height)
+    ox, oy = region
+    width, height = zbuffer.shape[1], zbuffer.shape[0]
+    x0 = max(int(pts[:, 0].min()) - ox, 0)
+    x1 = min(int(pts[:, 0].max()) + 1 - ox, width)
+    y0 = max(int(pts[:, 1].min()) - oy, 0)
+    y1 = min(int(pts[:, 1].max()) + 1 - oy, height)
     if x1 <= x0 or y1 <= y0:
         return
-    # the corners are held inside the patch, each axis on its own: clipping both
-    # columns against the x bounds would collapse the face into a band
-    pts = np.stack([np.clip(screen[:, 0], x0 - 1, x1),
-                    np.clip(screen[:, 1], y0 - 1, y1)], axis=1)
-    pts = (pts - np.array([x0, y0])).astype(np.int32).reshape(-1, 1, 2)
+    pts = (pts - np.array([ox + x0, oy + y0])).astype(np.int32).reshape(-1, 1, 2)
     patch = np.zeros((y1 - y0, x1 - x0), np.uint8)
     cv2.fillPoly(patch, [pts], 255)
     along = float(normal @ basis[0])
     sideways = normal @ basis[1]
     vertical = normal @ basis[2]
     start = float(normal @ (point - eye))
-    rows = (cy - np.arange(y0, y1)) / focal
-    cols = (np.arange(x0, x1) - cx) / focal
+    rows = (cy - (oy + np.arange(y0, y1, dtype=np.float32))) / focal
+    cols = (ox + np.arange(x0, x1, dtype=np.float32) - cx) / focal
     # a pixel sees the plane where the ray through it meets it: the ray runs from
     # the eye along ``forward + cols * right + rows * up``, so the distance along
     # it is where the plane equation is satisfied
-    along_pixel = along + rows[:, None] * vertical + cols[None, :] * sideways
     if abs(along) < 1e-6:
-        plane_depth = np.full(patch.shape, depth)
+        plane_depth = np.full(patch.shape, depth, np.float32)
     else:
-        plane_depth = np.where(np.abs(along_pixel) > 1e-6, start / along_pixel, depth)
-    shown = (patch > 0) & (plane_depth < zbuffer[y0:y1, x0:x1])
+        slant = (rows * vertical)[:, None] + (cols * sideways)[None, :] + along
+        plane_depth = np.where(np.abs(slant) > 1e-6, start / slant, depth)
+    cells = zbuffer[y0:y1, x0:x1]
+    shown = (patch > 0) & (plane_depth < cells)
     if not shown.any():
         return
-    pixels = img[y0:y1, x0:x1]
+    pixels = img[oy + y0:oy + y1, ox + x0:ox + x1]
     pixels[shown] = color
-    zbuffer[y0:y1, x0:x1][shown] = plane_depth[shown]
+    cells[shown] = plane_depth[shown]
     outline = np.zeros_like(patch)
     cv2.polylines(outline, [pts], True, 255, 1)
     pixels[(outline > 0) & shown] = edge
 
 
-def _faces(road, ego, car_height=None, steer=0.0):
-    """Every drawable face as ``(vertices, kind)`` in car-frame metres.
+def _car_from_ego(ego, car_height, steer):
+    """The car's geometry from whatever the view carries about it.
 
-    The road contributes one trapezoid per spine segment, the car its hull and its
-    four tyres, the front ones turned by ``steer``. Nothing else is drawn: the
-    world the model carries is exactly these two shapes.
+    ``ego`` is the four corners of the face the car stands on, or an older view's
+    eight box corners, from which the base and the height to the roof are read.
     """
-    faces = []
-    for quad in np.asarray(road, float):
-        if quad.shape[0] >= 3:
-            faces.append((quad, "road"))
-    if ego is not None:
-        ego = np.asarray(ego, float)
-        if ego.ndim == 2 and ego.shape[0] >= 4:
-            lowest = ego[:, 2] <= float(ego[:, 2].min()) + 1e-9
-            base = ego[lowest] if int(lowest.sum()) >= 4 else ego[:4]
-            height = float(ego[:, 2].max() - ego[:, 2].min()) if ego.shape[0] > 4 \
-                else car_height
-            faces.extend(car_faces(base, height, steer))
-    return faces
+    if ego is None:
+        return None
+    ego = np.asarray(ego, float)
+    if ego.ndim != 2 or ego.shape[0] < 4:
+        return None
+    lowest = ego[:, 2] <= float(ego[:, 2].min()) + 1e-9
+    base = ego[lowest] if int(lowest.sum()) >= 4 else ego[:4]
+    height = float(ego[:, 2].max() - ego[:, 2].min()) if ego.shape[0] > 4 \
+        else car_height
+    return car_geometry(base, height, steer)
 
 
 def _clip_segment(cam, near):
@@ -362,44 +404,78 @@ def render_view(cv2, road, ego, width, height, travel=None, beams=None,
     wheel = float(steering) if steering is not None else 0.0
     steer = -np.deg2rad(min(max(wheel, -1.0), 1.0) * _STEER_MAX_DEG) \
         if np.isfinite(wheel) else 0.0
-    for verts, kind in _faces(road, ego, car_height, steer):
-        verts = np.asarray(verts, float)
-        # the hull is closed, so half of its faces point away from the camera:
-        # painting them would let the underside of the car cover the roof
-        normal = None
-        if kind != "road":
-            normal = _outward(verts)
-            if normal @ (eye - verts.mean(axis=0)) <= 0.0:
-                continue
-        rel = verts - eye
-        cam = np.stack([rel @ forward, rel @ right, rel @ up], axis=1)
-        clipped = _clip_near(cam, CAM_NEAR_M)
-        if clipped.shape[0] < 3:
-            continue
-        depth = float(clipped[:, 0].mean())
-        # the nearer a face is, the brighter it reads: the road right at the
-        # car stands out and the ribbon fades toward the horizon
+    basis = np.stack([forward, right, up])  # rows are the camera's own axes
+
+    def shade(kind, depth):
+        """The colour of a face, brighter the nearer it is to the camera.
+
+        The road right at the car stands out and the ribbon fades toward the
+        horizon, which is what makes the surface read as a road rather than a flat
+        sheet.
+        """
         lift = 1.0 - min(max(depth, 0.0) / _DEPTH_LIGHT_M, 1.0)
-        base = _FACE_COLORS.get(kind, _EGO_FACE)
-        color = tuple(int(min(255.0, c + lift * 60.0)) for c in base)
-        screen = np.stack([cx + focal * clipped[:, 1] / clipped[:, 0],
-                           cy - focal * clipped[:, 2] / clipped[:, 0]], axis=1)
-        # a face seen edge-on projects to a line: filling it would paint nothing
-        # but stroking it would, so it is dropped rather than drawn as a spurious
-        # edge
+        return tuple(int(min(255.0, c + lift * 60.0))
+                     for c in _FACE_COLORS.get(kind, _EGO_FACE))
+
+    for quad in road:
+        cam = (quad - eye) @ basis.T
+        if cam[:, 0].min() < CAM_NEAR_M:
+            cam = _clip_near(cam, CAM_NEAR_M)
+            if cam.shape[0] < 3:
+                continue
+        screen = np.stack([cx + focal * cam[:, 1] / cam[:, 0],
+                           cy - focal * cam[:, 2] / cam[:, 0]], axis=1)
+        # a segment too short to cover a pixel is left out rather than drawn as a
+        # line at the horizon
         area = 0.5 * abs(float(np.sum(screen[:-1, 0] * screen[1:, 1]
-                                      - screen[1:, 0] * screen[:-1, 1])))
+                                     - screen[1:, 0] * screen[:-1, 1])))
         if area < 1.0:
             continue
-        edge = _ROAD_EDGE if kind == "road" else _EDGE_COLORS.get(kind, _EGO_EDGE)
-        if kind == "road":
-            road_faces.append((depth, screen, color, edge))
-        else:
-            car_faces_list.append((depth, screen, color, edge, normal, verts[0]))
+        depth = float(cam[:, 0].mean())
+        road_faces.append((depth,
+                           np.clip(screen, -4.0 * width, 4.0 * width).astype(np.int32),
+                           shade("road", depth), _ROAD_EDGE))
+
+    car = _car_from_ego(ego, car_height, steer)
+    if car is not None:
+        verts, faces, normals, centres, kinds = car
+        # every corner of the hull goes into camera space in one go, and the faces
+        # are slices of that array rather than projections of their own
+        cam = (verts - eye) @ basis.T
+        corners = np.empty((verts.shape[0], 2), float)
+        corners[:, 0] = cx + focal * cam[:, 1] / cam[:, 0]
+        corners[:, 1] = cy - focal * cam[:, 2] / cam[:, 0]
+        # the hull is closed, so roughly half of its faces point away from the
+        # camera: painting them would let the underside of the car cover the roof
+        facing = np.einsum("ij,ij->i", normals, eye - centres)
+        for i, idx in enumerate(faces):
+            if facing[i] <= 0.0:
+                continue
+            face = cam[idx]
+            if face[:, 0].min() < CAM_NEAR_M:
+                face = _clip_near(face, CAM_NEAR_M)
+                if face.shape[0] < 3:
+                    continue
+                screen = np.stack([cx + focal * face[:, 1] / face[:, 0],
+                                   cy - focal * face[:, 2] / face[:, 0]], axis=1)
+            else:
+                screen = corners[idx]
+            # a face seen edge-on projects to a line: filling it would paint
+            # nothing but stroking it would, so it is dropped rather than drawn as
+            # a spurious edge
+            area = 0.5 * abs(float(np.sum(screen[:-1, 0] * screen[1:, 1]
+                                         - screen[1:, 0] * screen[:-1, 1])))
+            if area < 1.0:
+                continue
+            clipped = np.clip(screen, -4.0 * width, 4.0 * width).astype(np.int32)
+            depth = float(face[:, 0].mean())
+            kind = kinds[i]
+            car_faces_list.append((depth, clipped, shade(kind, depth),
+                                   _EDGE_COLORS.get(kind, _EGO_EDGE),
+                                   normals[i], verts[idx[0]]))
 
     img = np.full((height, width, 3), _SKY, np.uint8)
-    for _, screen, color, edge in sorted(road_faces, key=lambda f: -f[0]):
-        pts = np.clip(screen, -4.0 * width, 4.0 * width).astype(np.int32)
+    for _, pts, color, edge in sorted(road_faces, key=lambda f: -f[0]):
         pts = pts.reshape(-1, 1, 2)
         cv2.fillPoly(img, [pts], color)
         cv2.polylines(img, [pts], True, edge, 1, cv2.LINE_AA)
@@ -409,12 +485,19 @@ def render_view(cv2, road, ego, width, height, travel=None, beams=None,
     # on screen, so they are settled pixel by pixel against a depth buffer
     # rather than by painter order: a tyre that stands proud of the panel under
     # it covers that panel, and a panel behind a tyre never shows through it
-    zbuffer = np.full((height, width), np.inf)
-    basis = np.stack([forward, right, up])
-    for depth, screen, color, edge, normal, point in sorted(
-            car_faces_list, key=lambda f: -f[0]):
-        _paint_face(cv2, img, zbuffer, screen, color, edge, depth, normal, point,
-                    eye, basis, focal, cx, cy, width, height)
+    if car_faces_list:
+        xs = np.concatenate([f[1][:, 0] for f in car_faces_list])
+        ys = np.concatenate([f[1][:, 1] for f in car_faces_list])
+        ox = max(int(xs.min()) - 1, 0)
+        oy = max(int(ys.min()) - 1, 0)
+        region_w = min(int(xs.max()) + 2, width) - ox
+        region_h = min(int(ys.max()) + 2, height) - oy
+        zbuffer = np.full((region_h, region_w), np.inf, np.float32)
+        basis = np.stack([forward, right, up])
+        for depth, pts, color, edge, normal, point in sorted(
+                car_faces_list, key=lambda f: -f[0]):
+            _paint_face(cv2, img, zbuffer, (ox, oy), pts, color, edge, depth,
+                        normal, point, eye, basis, focal, cx, cy)
     if beams is not None:
         _draw_beams(cv2, img, beams, eye, forward, right, up, focal, cx, cy)
     return img
