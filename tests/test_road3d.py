@@ -36,6 +36,8 @@ from beamng_tech_env.core.constants import (
 from beamng_tech_env.core.world import (
     BOX_BOTTOM,
     RoadSpine,
+    box_extents,
+    ground_base,
     ground_box,
     road_sides,
     to_car_frame,
@@ -70,7 +72,8 @@ def _view(spine, s=None, origin=None, axes=None):
         if origin is None else np.asarray(origin, float)
     axes = np.eye(3) if axes is None else np.asarray(axes, float)
     front, back = road_sides(spine, origin, axes)
-    return {"edges": front, "edges_back": back, "ego": ground_box(_EGO),
+    return {"edges": front, "edges_back": back, "ego": ground_base(_EGO),
+            "car_height": float(box_extents(_EGO)[2]),
             "travel": np.array([1.0, 0.0, 0.0]),
             "segments": int(front.shape[0] - 1 + back.shape[0])}
 
@@ -472,10 +475,10 @@ def test_a_road_computed_upstream_is_left_alone():
 
 
 def test_the_rig_view_levels_the_road_with_the_car_and_reports_travel():
-    """VehicleRig.road_spine_view: the two sides of the road and the ego box in the
-    car frame whose origin is the middle of the box's bottom face, with the road's
-    height anchored at the car so the surface under it is the plane the box stands
-    on, and the view aimed along the direction the car is going. The rig's game
+    """VehicleRig.road_spine_view: the two sides of the road and the face the car
+    stands on, in the car frame whose origin is the middle of that face, with the
+    road's height anchored at the car so the surface under it is the plane the car
+    rests on, and the view aimed along the direction the car is going. The rig's game
     calls are stubbed, so this runs without BeamNG."""
     from beamng_tech_env.core.rig import VehicleRig
 
@@ -505,9 +508,11 @@ def test_the_rig_view_levels_the_road_with_the_car_and_reports_travel():
     # where the road is 0.825 m higher than at the car
     np.testing.assert_allclose(view["edges"][7, 0], [33.0, 4.0, 0.825], rtol=1e-3)
     box = view["ego"]
+    assert box.shape == (4, 3)  # the base only, not the whole bounding box
     assert box[:, 2].min() == pytest.approx(0.0)
     assert box[:, 0].max() == pytest.approx(2.3)
     assert box[:, 1].max() == pytest.approx(0.95)
+    assert view["car_height"] == pytest.approx(1.38)
     # the camera's direction: heading (1, 0, 0) turned by the 45 deg drift angle
     np.testing.assert_allclose(view["travel"],
                                [math.cos(math.pi / 4), math.sin(math.pi / 4), 0.0],

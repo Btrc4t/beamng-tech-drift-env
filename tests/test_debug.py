@@ -685,10 +685,9 @@ def test_wrapper_extras_use_rig():
             return {"edges": np.array([[[0.0, 4.0, 0.0], [0.0, -4.0, 0.0]],
                                         [[20.0, 4.0, 0.0], [20.0, -4.0, 0.0]]]),
                     "edges_back": np.array([[[-10.0, 4.0, 0.0], [-10.0, -4.0, 0.0]]]),
-                    "ego": np.array([[2.3, 0.95, 0.0], [2.3, 0.95, 1.38],
-                                     [2.3, -0.95, 1.38], [2.3, -0.95, 0.0],
-                                     [-2.3, 0.95, 0.0], [-2.3, 0.95, 1.38],
-                                     [-2.3, -0.95, 1.38], [-2.3, -0.95, 0.0]]),
+                    "ego": np.array([[2.3, 0.95, 0.0], [2.3, -0.95, 0.0],
+                                     [-2.3, -0.95, 0.0], [-2.3, 0.95, 0.0]]),
+                    "car_height": 1.38,
                     "segments": 2}
 
     env = _FakeEnv()
@@ -743,16 +742,15 @@ def test_wrapper_extras_use_rig():
 
 def test_render_frame_paints_the_3d_road_view_where_the_bev_was():
     """With a 3D road payload, the left panel is the perspective view of the
-    ribbon and the car's box, not the top-down grid."""
+    ribbon and the car, not the top-down grid."""
     from beamng_tech_env.core.render3d import _SKY
     L = make_layout(960)
     edges = np.array([[[x, 4.0, 0.0], [x, -4.0, 0.0]]
                       for x in range(-20, 30, 10)])
     view = {"edges": edges,
-            "ego": np.array([[2.3, 0.95, 0.0], [2.3, 0.95, 1.38],
-                             [2.3, -0.95, 1.38], [2.3, -0.95, 0.0],
-                             [-2.3, 0.95, 0.0], [-2.3, 0.95, 1.38],
-                             [-2.3, -0.95, 1.38], [-2.3, -0.95, 0.0]]),
+            "ego": np.array([[2.3, 0.95, 0.0], [2.3, -0.95, 0.0],
+                             [-2.3, -0.95, 0.0], [-2.3, 0.95, 0.0]]),
+            "car_height": 1.38,
             "segments": len(edges) - 1}
     bev = np.full((1, BEV_N, BEV_N), 128, np.uint8)
     frame = _render_frame(cv2, _payload(bev=bev, view3d=view), make_traces(), L)
@@ -765,7 +763,8 @@ def test_render_frame_paints_the_3d_road_view_where_the_bev_was():
     # and the payload keeps the shapes the renderer needs
     payload = _payload_from(_obs(bev=bev), None, 0.0, bev, view3d=view)
     assert payload["view3d"]["points"].shape == (len(edges), 2, 3)
-    assert payload["view3d"]["ego"].shape == (8, 3)
+    assert payload["view3d"]["ego"].shape == (4, 3)
+    assert payload["view3d"]["car_height"] == pytest.approx(1.38)
     assert payload["view3d"]["segments"] == len(edges) - 1
     assert _payload_from(_obs(bev=bev), None, 0.0, bev)["view3d"] is None
 
@@ -782,11 +781,11 @@ def test_the_3d_view_draws_the_beam_reads():
     spine = RoadSpine([[x, 0.0, 0.0] for x in range(-15, 61, 5)], [4.0] * 16)
     front, back = road_sides(spine, np.zeros(3), np.eye(3))
     channels = road_channels({"edges": front, "edges_back": back})
-    ego = np.array([[2.3, 0.95, 0.0], [2.3, 0.95, 1.38], [2.3, -0.95, 1.38],
-                    [2.3, -0.95, 0.0], [-2.3, 0.95, 0.0], [-2.3, 0.95, 1.38],
-                    [-2.3, -0.95, 1.38], [-2.3, -0.95, 0.0]])
+    ego = np.array([[2.3, 0.95, 0.0], [2.3, -0.95, 0.0],
+                    [-2.3, -0.95, 0.0], [-2.3, 0.95, 0.0]])
     travel = np.array([0.0, 1.0, 0.0])  # the car is sliding sideways
-    view = {"edges": front, "edges_back": back, "ego": ego, "travel": travel,
+    view = {"edges": front, "edges_back": back, "ego": ego, "car_height": 1.38,
+            "travel": travel,
             "segments": front.shape[0] - 1 + back.shape[0]}
     payload = _payload_from(channels, None, 0.0, None, view3d=view)
     assert payload["road_front"].shape == channels["road_front"].shape

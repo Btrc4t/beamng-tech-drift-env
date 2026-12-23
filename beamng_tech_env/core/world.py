@@ -833,6 +833,18 @@ def ground_box(local):
     return np.asarray(local, float) - ground_origin(local)
 
 
+def ground_base(local):
+    """The four corners of the face the car stands on, as ``(4, 3)`` metres.
+
+    The same box as :func:`ground_box`, cut down to its bottom face: the
+    footprint the car's body is built from, with the middle of that face at the
+    origin, which is the point every road and car point is measured from. The
+    corners keep the game's order, so the outline is a ring rather than a crossed
+    quadrilateral.
+    """
+    return np.asarray(local, float)[list(BOX_BOTTOM)] - ground_origin(local)
+
+
 def to_car_frame(points, origin, axes):
     """World points -> car-frame ``(forward, left, up)`` metres about ``origin``.
 

@@ -53,7 +53,7 @@ from beamng_tech_env.core.world import (
     build_spine,
     ego_local_corners,
     fetch_ego_corners,
-    ground_box,
+    ground_base,
     ground_point,
     road_sides,
 )
@@ -1248,8 +1248,8 @@ class VehicleRig:
 
     def road_spine_view(self):
         """The road the world model carries, in the car's own frame:
-        ``{"edges": (K, 2, 3), "edges_back": (M, 2, 3), "ego": (8, 3),
-        "travel": (3,), "segments": K + M - 1}`` or None.
+        ``{"edges": (K, 2, 3), "edges_back": (M, 2, 3), "ego": (4, 3),
+        "car_height": float, "travel": (3,), "segments": K + M - 1}`` or None.
 
         ``edges`` is the road in front of the car and ``edges_back`` the road behind
         it, each ordered outward from the car, sampled on the ladder of route metres
@@ -1258,10 +1258,12 @@ class VehicleRig:
         it and 1, 2 and 4 m behind it. Two points per line, the left and right margin
         of the road, in ``(forward, left, up)`` metres measured from the middle of the
         ego box's bottom face - the origin of the car frame, so the road under the car
-        sits at ``up = 0`` and the car's eight corners ``ego`` stand on that plane.
-        Every line, the first one included, is the road's own cross-section there:
-        square to the road and tilted with its bank, never a line drawn across the
-        car with the road's width put on it, which would hand the model road where
+        sits at ``up = 0``. ``ego`` is the four corners of the face the car stands on:
+        the footprint the 3D panel builds its body from, rather than the whole
+        bounding box, and ``car_height`` the metres from that face to the roof. Every
+        line of the road, the first one included, is the road's own cross-section
+        there: square to the road and tilted with its bank, never a line drawn across
+        the car with the road's width put on it, which would hand the model road where
         there is none. ``travel`` is the unit vector of the direction the car is
         actually going (its heading turned by the drift angle), the axis the 3D view
         is aimed along.
@@ -1304,7 +1306,9 @@ class VehicleRig:
             # can be used as a direction
             theta = np.deg2rad(self._bev_rotation_angle())
             travel = np.array([np.cos(theta), np.sin(theta), 0.0], float)
-            return {"edges": front, "edges_back": back, "ego": ground_box(local_box),
+            return {"edges": front, "edges_back": back,
+                    "ego": ground_base(local_box),
+                    "car_height": float(box_extents(local_box)[2]),
                     "travel": travel, "segments": segments,
                     "draw_edges": draw_front, "draw_edges_back": draw_back}
         except Exception:

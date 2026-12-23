@@ -1,10 +1,10 @@
 """The 3D view's maths and its rasterizer, without a game or a display.
 
-``camera_basis`` builds the camera in the car frame, ``_clip_near`` cuts faces
-at the near plane, and ``render_view`` projects the road quads and the ego box
-and paints them far-to-near. The tests check the geometry (perspective, depth
-order, what falls outside the view) and that a frame is cheap enough to draw
-every tick.
+``camera_basis`` builds the camera in the car frame, ``_clip_near`` cuts faces at
+the near plane, ``car_faces`` builds the car from the corners of the face it stands
+on, and ``render_view`` projects the road quads and that car and paints them
+far-to-near. The tests check the geometry (perspective, depth order, what falls
+outside the view) and that a frame is cheap enough to draw every tick.
 """
 import time
 
@@ -22,6 +22,7 @@ from beamng_tech_env.core.render3d import (
     _SKY,
     _clip_near,
     camera_basis,
+    car_faces,
     quads_from_points,
     render_view,
     road_quads,
@@ -34,6 +35,8 @@ cv2 = pytest.importorskip("cv2")
 _EGO = np.array([[2.3, 0.95, 0.0], [2.3, 0.95, 1.38], [2.3, -0.95, 1.38],
                  [2.3, -0.95, 0.0], [-2.3, 0.95, 0.0], [-2.3, 0.95, 1.38],
                  [-2.3, -0.95, 1.38], [-2.3, -0.95, 0.0]], float)
+# the face that box stands on, which is all the 3D panel needs to build the car
+_BASE = _EGO[[0, 3, 7, 4]]
 
 
 def _road(width=8.0, ahead=60.0, behind=20.0, step=5.0):
@@ -232,30 +235,62 @@ def test_the_view_runs_down_the_road_the_car_is_going_along():
     assert side_on[0] > 320.0 + 60.0
 
 
+def test_the_car_is_a_body_a_cabin_and_four_tyres():
+    """The car the panel draws is built from the corners of its base: a body
+    extruded up to the beltline, a narrower cabin on top of it, and a tyre at each
+    corner, all of it inside the bounding box the game reports."""
+    faces = car_faces(_BASE, 1.38)
+    assert len(faces) > 6
+    kinds = {kind for _, kind in faces}
+    assert kinds == {"car", "glass", "wheel"}
+    assert sum(kind == "wheel" for _, kind in faces) == 4
+    assert sum(kind == "glass" for _, kind in faces) >= 2
+    for verts, kind in faces:
+        assert verts[:, 2].min() >= -1e-9
+        assert verts[:, 2].max() <= 1.38 + 1e-9
+        assert verts[:, 0].max() <= 2.3 + 1e-9 and verts[:, 0].min() >= -2.3 - 1e-9
+        assert verts[:, 1].max() <= 0.95 + 1e-9 and verts[:, 1].min() >= -0.95 - 1e-9
+        if kind == "wheel":
+            assert verts[:, 2].min() == 0.0  # the tyre stands on the road
+    assert not car_faces(np.zeros((4, 3)), 1.38)
+
+
+def test_the_car_is_rounded_in_rather_than_a_box():
+    """The body is chamfered at its corners and the cabin is narrower than it, so
+    the car paints strictly less than the bounding box the game reports around it."""
+    size = 640
+    box = np.array([[[2.3, -0.95, 0.0], [2.3, 0.95, 0.0], [2.3, 0.95, 1.38],
+                     [2.3, -0.95, 1.38]],
+                    [[-2.3, -0.95, 0.0], [-2.3, 0.95, 0.0], [-2.3, 0.95, 1.38],
+                     [-2.3, -0.95, 1.38]],
+                    [[-2.3, -0.95, 1.38], [-2.3, 0.95, 1.38], [2.3, 0.95, 1.38],
+                     [2.3, -0.95, 1.38]],
+                    [[-2.3, -0.95, 0.0], [-2.3, 0.95, 0.0], [2.3, 0.95, 0.0],
+                     [2.3, -0.95, 0.0]],
+                    [[-2.3, -0.95, 0.0], [-2.3, -0.95, 1.38], [2.3, -0.95, 1.38],
+                     [2.3, -0.95, 0.0]],
+                    [[-2.3, 0.95, 0.0], [-2.3, 0.95, 1.38], [2.3, 0.95, 1.38],
+                     [2.3, 0.95, 0.0]]])
+    def painted(img):
+        return int((img != _SKY).any(axis=2).sum())
+    car = render_view(cv2, np.empty((0, 4, 3)), _BASE, size, size, car_height=1.38)
+    assert painted(render_view(cv2, box, None, size, size)) > painted(car)
+    assert len({tuple(c) for c in car.reshape(-1, 3)}) > 20  # body, glass, tyres
+
+
 def test_the_road_the_car_sits_on_never_cuts_the_car():
-    """A road segment between the camera and the car is nearer than the box, but
-    it is the surface the car rests on: painting it over the box would slice a
-    piece off the car, so the car is drawn last."""
+    """A road segment between the camera and the car is nearer than the car, but
+    it is the surface the car rests on: painting it over the car would slice a
+    piece off it, so the car is drawn last. The outlined pixels of the car are left
+    out, since an anti-aliased edge blends with whatever lies under it."""
     quads = np.array([[[-30.0, -6.0, 0.0], [-30.0, 6.0, 0.0],
                        [30.0, 6.0, 0.0], [30.0, -6.0, 0.0]]])
-    ego = np.array([[2.3, 0.95, 0.0], [2.3, -0.95, 0.0], [-2.3, -0.95, 0.0],
-                    [-2.3, 0.95, 0.0], [2.3, 0.95, 1.38], [2.3, -0.95, 1.38],
-                    [-2.3, -0.95, 1.38], [-2.3, 0.95, 1.38]])
     size = 640
-    img = render_view(cv2, quads, ego, size, size)
-    eye, forward, right, up, focal = camera_basis(size)
-
-    def project(point):
-        rel = np.asarray(point, float) - eye
-        depth = float(rel @ forward)
-        return (int(round(size / 2.0 + focal * (rel @ right) / depth)),
-                int(round(size / 2.0 - focal * (rel @ up) / depth)))
-
-    rear = [project(c) for c in ego[2:4][::-1]]  # the face the camera sees
-    mask = np.zeros((size, size), np.uint8)
-    cv2.fillPoly(mask, [np.array(rear, np.int32).reshape(-1, 1, 2)], 1)
-    inside = np.nonzero(mask)
-    assert inside[0].size
-    road_only = render_view(cv2, quads, None, size, size)
-    covered = (road_only[inside[0], inside[1]] != img[inside[0], inside[1]]).any(1)
-    assert covered.all()  # every pixel of that face is the car, not the road
+    alone = render_view(cv2, np.empty((0, 4, 3)), _BASE, size, size, car_height=1.38)
+    img = render_view(cv2, quads, _BASE, size, size, car_height=1.38)
+    body = cv2.erode(((alone != _SKY).any(axis=2) * 255).astype(np.uint8),
+                     np.ones((3, 3), np.uint8), iterations=2)
+    inside = np.nonzero(body)
+    assert inside[0].size > 1000
+    np.testing.assert_array_equal(img[inside[0], inside[1]],
+                                  alone[inside[0], inside[1]])

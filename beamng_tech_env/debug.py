@@ -45,7 +45,7 @@ from beamng_tech_env.core.constants import (
     STEERING_AXES,
     pedals_from_action,
 )
-from beamng_tech_env.core.world import ground_box
+from beamng_tech_env.core.world import box_extents, ground_base
 from beamng_tech_env.wrappers import BEAM_ANGLES, bev_to_beams, road_to_beams
 
 __all__ = ["DebugWindow", "DebugWindowWrapper", "make_layout"]
@@ -341,39 +341,43 @@ def _view_from_observation(obs, rig):
     if back.ndim != 3 or back.shape[1:] != (2, 3):
         back = np.zeros((0, 2, 3), float)
     ego = None
+    car_height = None
     travel = None
     if rig is not None:
         try:
             local = rig.ego_local_box()
             if local is not None:
-                ego = ground_box(local)
+                ego = ground_base(local)
+                car_height = float(box_extents(local)[2])
             theta = np.deg2rad(rig._bev_rotation_angle())
             travel = np.array([np.cos(theta), np.sin(theta), 0.0], float)
         except Exception:
-            pass   # no pose to place the box on: the panel is just empty sky
+            pass   # no pose to place the car on: the panel is just empty sky
     # a waypoint with nothing in it is its two margin points left at zero, so the
     # number of filled ones is how much road there is to draw
     filled = int((front != 0).any(axis=(1, 2)).sum()
                  + (back != 0).any(axis=(1, 2)).sum())
     return {"edges": front * SPINE_SCALE_M, "edges_back": back * SPINE_SCALE_M,
-            "ego": ego, "travel": travel, "segments": max(filled - 1, 0)}
+            "ego": ego, "car_height": car_height, "travel": travel,
+            "segments": max(filled - 1, 0)}
 
 
 def _draw_view3d(cv2, frame, view, L, beams=None):
     """The 3D road view in the panel the BEV would occupy.
 
     ``view`` is the rig's road_spine_view dict: the road in front of the car and the
-    road behind it as the margin points of their waypoints, plus the ego box's
-    corners, all in the car's own frame with the middle of the box's bottom face at
-    the origin, level with the road surface at the car. They are rasterized from a
-    camera behind and above the car aimed along the direction it is travelling, so
-    the panel shows the road as the model sees it: a ribbon of connected quads tilting
-    with the bank, with the car's bounding box standing on it and turned by its drift
-    angle. Where the rig gives it, the ribbon is drawn from the denser chain
-    (``draw_edges``) rather than the channel's ladder lines, so a tight bend follows
-    the road instead of the chord across its corner. Waypoints carrying no road - the
-    empty slots of the fixed-size channels - are left out, so the ribbon stops where
-    the road does instead of running back through the car. ``beams`` is the ``(N, 2, 3)`` start and end point of every beam
+    road behind it as the margin points of their waypoints, plus the four corners of
+    the face the car stands on and the metres from it to the roof, all in the car's own
+    frame with the middle of that face at the origin, level with the road surface at the
+    car. They are rasterized from a camera behind and above the car aimed along the
+    direction it is travelling, so the panel shows the road as the model sees it: a
+    ribbon of connected quads tilting with the bank, with the car's body, cabin and
+    tyres standing on it and turned by its drift angle. Where the rig gives it, the
+    ribbon is drawn from the denser chain (``draw_edges``) rather than the channel's
+    ladder lines, so a tight bend follows the road instead of the chord across its
+    corner. Waypoints carrying no road - the empty slots of the fixed-size channels -
+    are left out, so the ribbon stops where the road does instead of running back
+    through the car. ``beams`` is the ``(N, 2, 3)`` start and end point of every beam
     ray, drawn over the road so the readings the model is handed are visible, not just
     the surface they run along.
     """
@@ -387,7 +391,8 @@ def _draw_view3d(cv2, frame, view, L, beams=None):
     else:
         road = front if front is not None else view.get("quads")
     frame[:L.bev_px, :L.bev_px] = render3d.render_view(
-        cv2, road, view.get("ego"), L.bev_px, L.bev_px, view.get("travel"), beams)
+        cv2, road, view.get("ego"), L.bev_px, L.bev_px, view.get("travel"), beams,
+        view.get("car_height"))
 
 
 def _draw_ego_box(cv2, img, box, L):
@@ -793,6 +798,8 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
                              and len(view3d["edges_back"]) else None),
                     "ego": (np.asarray(view3d["ego"], float)
                             if view3d.get("ego") is not None else None),
+                    "car_height": (float(view3d["car_height"])
+                                   if view3d.get("car_height") else None),
                     "travel": np.asarray(view3d.get("travel"), float)
                     if view3d.get("travel") is not None else None,
                     "segments": int(view3d.get("segments", 0))}),
