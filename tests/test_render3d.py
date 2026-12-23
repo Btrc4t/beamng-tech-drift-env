@@ -1,16 +1,18 @@
 """The 3D view's maths and its rasterizer, without a game or a display.
 
 ``camera_basis`` builds the camera in the car frame, ``_clip_near`` cuts faces at
-the near plane, ``car_faces`` builds the car from the corners of the face it stands
-on, and ``render_view`` projects the road quads and that car and paints them
-far-to-near. The tests check the geometry (perspective, depth order, what falls
-outside the view) and that a frame is cheap enough to draw every tick.
+the near plane, ``car_faces`` scales the baked low-poly hull to the face the car
+stands on, and ``render_view`` projects the road quads and that car and paints them
+far-to-near, settling the car's own overlapping faces against a depth buffer. The
+tests check the geometry (perspective, depth order, what falls outside the view) and
+that a frame is cheap enough to draw every tick.
 """
 import time
 
 import numpy as np
 import pytest
 
+from beamng_tech_env.core.car_mesh import FACES, TYRE_FACES
 from beamng_tech_env.core.constants import (
     CAM_BACK_M,
     CAM_HEIGHT_M,
@@ -21,6 +23,7 @@ from beamng_tech_env.core.constants import (
 from beamng_tech_env.core.render3d import (
     _SKY,
     _clip_near,
+    _outward,
     camera_basis,
     car_faces,
     quads_from_points,
@@ -235,29 +238,67 @@ def test_the_view_runs_down_the_road_the_car_is_going_along():
     assert side_on[0] > 320.0 + 60.0
 
 
-def test_the_car_is_a_body_a_cabin_and_four_tyres():
-    """The car the panel draws is built from the corners of its base: a body
-    extruded up to the beltline, a narrower cabin on top of it, and a tyre at each
-    corner, all of it inside the bounding box the game reports."""
+def test_the_car_is_the_baked_hull_with_four_tyres():
+    """The panel's car is the low-poly hull baked into the package, stretched to
+    the box the game reports: a body with its greenhouse, the six faces of that
+    greenhouse in glass, and a tyre standing on the road at each corner."""
     faces = car_faces(_BASE, 1.38)
-    assert len(faces) > 6
+    assert len(faces) == len(FACES) + 4 * len(TYRE_FACES)
     kinds = {kind for _, kind in faces}
     assert kinds == {"car", "glass", "wheel"}
-    assert sum(kind == "wheel" for _, kind in faces) == 4
-    assert sum(kind == "glass" for _, kind in faces) >= 2
+    glass = [v for v, kind in faces if kind == "glass"]
+    assert len(glass) == 6  # the windscreen, the rear glass and the two side rows
+    wheels = [v for v, kind in faces if kind == "wheel"]
+    assert len(wheels) == 4 * len(TYRE_FACES)  # each tyre is a solid prism
+    assert any(v[:, 2].min() == pytest.approx(0.0) for v in wheels)
+    for verts in wheels:
+        assert verts[:, 2].min() >= -1e-9  # no tyre sinks through the road
     for verts, kind in faces:
         assert verts[:, 2].min() >= -1e-9
         assert verts[:, 2].max() <= 1.38 + 1e-9
-        assert verts[:, 0].max() <= 2.3 + 1e-9 and verts[:, 0].min() >= -2.3 - 1e-9
-        assert verts[:, 1].max() <= 0.95 + 1e-9 and verts[:, 1].min() >= -0.95 - 1e-9
-        if kind == "wheel":
-            assert verts[:, 2].min() == 0.0  # the tyre stands on the road
+        if kind != "wheel":
+            assert verts[:, 0].max() <= 2.3 + 1e-9 and verts[:, 0].min() >= -2.3 - 1e-9
+            assert verts[:, 1].max() <= 0.95 + 1e-9
+    roof = [v for v, kind in faces if kind == "car" and np.allclose(v[:, 2], 1.38)]
+    assert roof and roof[0][:, 0].max() < 2.3  # the roof is smaller than the base
+    assert max(abs(v[:, 1]).max() for v in wheels) > 0.9  # the tyres stand proud
     assert not car_faces(np.zeros((4, 3)), 1.38)
 
 
+def test_the_steering_turns_the_front_tyres_only():
+    """The front tyres swing with the steering the model is handed, while the rear
+    ones keep pointing straight ahead, so the panel shows the car turned rather
+    than sliding."""
+    straight = car_faces(_BASE, 1.38)
+    turned = car_faces(_BASE, 1.38, np.deg2rad(50.0))
+
+    def axles(faces):
+        wheels = [v for v, kind in faces if kind == "wheel"]
+        front = [v for v in wheels if float(v[:, 0].mean()) > 0.0]
+        back = [v for v in wheels if float(v[:, 0].mean()) <= 0.0]
+        return front, back
+
+    front_s, back_s = axles(straight)
+    front_t, back_t = axles(turned)
+    assert len(front_s) == len(front_t) == len(back_s) == len(back_t) == 20
+    for still, swung in zip(back_s, back_t):
+        np.testing.assert_allclose(still, swung)  # the rear axle does not move
+    assert max(float(np.abs(s - t).max()) for s, t in zip(front_s, front_t)) > 0.2
+    # the axle of a turned tyre no longer points straight out to the side
+    for group in (front_t[:10], front_t[10:]):
+        cap = group[5]
+        assert len(cap) == 8  # the flat face of the tyre
+        axis = _outward(cap) / np.linalg.norm(_outward(cap))
+        assert abs(axis[0]) > 0.5
+    for group in (front_s[:10], front_s[10:]):
+        axis = _outward(group[5]) / np.linalg.norm(_outward(group[5]))
+        assert abs(axis[0]) < 1e-6
+
+
 def test_the_car_is_rounded_in_rather_than_a_box():
-    """The body is chamfered at its corners and the cabin is narrower than it, so
-    the car paints strictly less than the bounding box the game reports around it."""
+    """The hull is narrower at the roof than at the road and lower at the nose and
+    tail than at the greenhouse, so the car paints strictly less than the bounding
+    box the game reports around it."""
     size = 640
     box = np.array([[[2.3, -0.95, 0.0], [2.3, 0.95, 0.0], [2.3, 0.95, 1.38],
                      [2.3, -0.95, 1.38]],
@@ -273,9 +314,11 @@ def test_the_car_is_rounded_in_rather_than_a_box():
                      [2.3, 0.95, 0.0]]])
     def painted(img):
         return int((img != _SKY).any(axis=2).sum())
-    car = render_view(cv2, np.empty((0, 4, 3)), _BASE, size, size, car_height=1.38)
+    car = render_view(cv2, np.empty((0, 4, 3)), _BASE, size, size,
+                      np.array([0.707, 0.707, 0.0]), car_height=1.38)
     assert painted(render_view(cv2, box, None, size, size)) > painted(car)
-    assert len({tuple(c) for c in car.reshape(-1, 3)}) > 20  # body, glass, tyres
+    assert len({tuple(c) for c in car.reshape(-1, 3)} - {_SKY}) > 4
+    # more than one flat silhouette: body, glass, tyres and their outlines
 
 
 def test_the_road_the_car_sits_on_never_cuts_the_car():

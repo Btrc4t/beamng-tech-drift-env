@@ -163,6 +163,9 @@ class VehicleRig:
         # read_wheel_data); (4, 3) or None. Feeds the wheel-plane normal
         # (the BEV's up axis, see _bev_up).
         self._wheel_pos = None
+        # the normalised wheel position of the last observation, in [-1, 1]: the
+        # 3D panel turns the front tyres by it (see road_spine_view)
+        self._steering = 0.0
         # per-step cache (keyed on the State time and pose, see _step_key): the
         # two on-road determinations (the car's position against the route's
         # road surface, and against any road the navigraph knows) and the
@@ -1249,7 +1252,8 @@ class VehicleRig:
     def road_spine_view(self):
         """The road the world model carries, in the car's own frame:
         ``{"edges": (K, 2, 3), "edges_back": (M, 2, 3), "ego": (4, 3),
-        "car_height": float, "travel": (3,), "segments": K + M - 1}`` or None.
+        "car_height": float, "travel": (3,), "segments": K + M - 1,
+        "steering": float}`` or None.
 
         ``edges`` is the road in front of the car and ``edges_back`` the road behind
         it, each ordered outward from the car, sampled on the ladder of route metres
@@ -1260,7 +1264,9 @@ class VehicleRig:
         ego box's bottom face - the origin of the car frame, so the road under the car
         sits at ``up = 0``. ``ego`` is the four corners of the face the car stands on:
         the footprint the 3D panel builds its body from, rather than the whole
-        bounding box, and ``car_height`` the metres from that face to the roof. Every
+        bounding box, and ``car_height`` the metres from that face to the roof.
+        ``steering`` is the normalised wheel position of the last observation, in
+        [-1, 1], which the 3D panel turns the front tyres by. Every
         line of the road, the first one included, is the road's own cross-section
         there: square to the road and tilted with its bank, never a line drawn across
         the car with the road's width put on it, which would hand the model road where
@@ -1310,6 +1316,7 @@ class VehicleRig:
                     "ego": ground_base(local_box),
                     "car_height": float(box_extents(local_box)[2]),
                     "travel": travel, "segments": segments,
+                    "steering": getattr(self, "_steering", 0.0),
                     "draw_edges": draw_front, "draw_edges_back": draw_back}
         except Exception:
             return None
@@ -1389,6 +1396,13 @@ class VehicleRig:
         # (see bev_needed): a road-as-geometry policy is handed no raster
         bev = self._build_bev(drift) if self.bev_needed else None
 
+        # the wheel position the car actually has, normalised to the wheel lock:
+        # cached so the 3D panel can turn the front tyres with it without asking
+        # the game again (see road_spine_view)
+        steering = float(np.clip(wheel_position_deg(e.get("steering", 0.0))
+                                 / self.steering_wheel_lock, -1.0, 1.0))
+        self._steering = steering
+
         obs = {
             "rpm":         np.clip(np.array([e["rpm"] / e["maxrpm"]], np.float32), 0.0, 1.0),
             "imu_acc":     acc,
@@ -1398,9 +1412,7 @@ class VehicleRig:
             "is_shifting": np.array([1.0 if e["is_shifting"] else 0.0], np.float32),
             "gear":        np.array([(float(e["gear"]) + 1.0) / (MAX_GEAR + 1.0)], np.float32),
             "ffb":         np.array([self.read_ffb()], np.float32),
-            "steering":    np.clip(np.array([wheel_position_deg(e.get("steering", 0.0))
-                                            / self.steering_wheel_lock],
-                                           np.float32), -1.0, 1.0),
+            "steering":    np.array([steering], np.float32),
         }
         if bev is not None:
             obs["bev"] = bev

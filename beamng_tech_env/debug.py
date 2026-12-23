@@ -343,6 +343,14 @@ def _view_from_observation(obs, rig):
     ego = None
     car_height = None
     travel = None
+    # the steering channel is the normalised wheel position the model is handed,
+    # newest frame last; the panel turns the front tyres by it
+    steering = 0.0
+    channel = obs.get("steering")
+    if channel is not None:
+        values = np.asarray(channel, float).reshape(-1)
+        if values.size and np.isfinite(values[-1]):
+            steering = float(values[-1])
     if rig is not None:
         try:
             local = rig.ego_local_box()
@@ -359,7 +367,7 @@ def _view_from_observation(obs, rig):
                  + (back != 0).any(axis=(1, 2)).sum())
     return {"edges": front * SPINE_SCALE_M, "edges_back": back * SPINE_SCALE_M,
             "ego": ego, "car_height": car_height, "travel": travel,
-            "segments": max(filled - 1, 0)}
+            "steering": steering, "segments": max(filled - 1, 0)}
 
 
 def _draw_view3d(cv2, frame, view, L, beams=None):
@@ -371,8 +379,9 @@ def _draw_view3d(cv2, frame, view, L, beams=None):
     frame with the middle of that face at the origin, level with the road surface at the
     car. They are rasterized from a camera behind and above the car aimed along the
     direction it is travelling, so the panel shows the road as the model sees it: a
-    ribbon of connected quads tilting with the bank, with the car's body, cabin and
-    tyres standing on it and turned by its drift angle. Where the rig gives it, the
+    ribbon of connected quads tilting with the bank, with the baked low-poly hull of
+    a car standing on it - body, greenhouse and four tyres, the front pair turned by
+    the steering - and turned by its drift angle. Where the rig gives it, the
     ribbon is drawn from the denser chain (``draw_edges``) rather than the channel's
     ladder lines, so a tight bend follows the road instead of the chord across its
     corner. Waypoints carrying no road - the empty slots of the fixed-size channels -
@@ -392,7 +401,7 @@ def _draw_view3d(cv2, frame, view, L, beams=None):
         road = front if front is not None else view.get("quads")
     frame[:L.bev_px, :L.bev_px] = render3d.render_view(
         cv2, road, view.get("ego"), L.bev_px, L.bev_px, view.get("travel"), beams,
-        view.get("car_height"))
+        view.get("car_height"), view.get("steering"))
 
 
 def _draw_ego_box(cv2, img, box, L):
@@ -802,6 +811,8 @@ def _payload_from(obs, action, reward, bev, outlines=None, centerline=None,
                                    if view3d.get("car_height") else None),
                     "travel": np.asarray(view3d.get("travel"), float)
                     if view3d.get("travel") is not None else None,
+                    "steering": (float(view3d["steering"])
+                                 if view3d.get("steering") is not None else 0.0),
                     "segments": int(view3d.get("segments", 0))}),
         "road_front": (np.asarray(obs["road_front"], float)
                        if obs.get("road_front") is not None else None),

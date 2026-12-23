@@ -2180,3 +2180,37 @@ def test_first_steps_after_a_spawn_cannot_reward_negatively():
         assert total < 0.0 and comps["spawn_grace"] is False
     finally:
         env.close()
+
+
+def test_the_rig_hands_back_every_channel_the_space_declares():
+    """A channel that the observation space declares but the rig does not put in
+    the observation is not a warning: the passive env checker asserts on it at
+    reset, so a run dies on the first reset. Every key the rig returns is
+    checked against the space it belongs to, shape, dtype and bounds included.
+
+    The BEV is the one key a road-as-geometry env legitimately leaves out, so
+    the rig is asked for an observation with the raster switched off.
+    """
+    from beamng_tech_env.core.rig import VehicleRig
+    from beamng_tech_env.envs.base import make_observation_space
+
+    rig = VehicleRig()
+    rig.vehicle = SimpleNamespace(
+        state={"pos": [0.0, 0.0, 5.0], "vel": [10.0, 0.0, 0.0],
+               "dir": [1.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0], "time": 1.0},
+        sensors={"electrics": {"rpm": 1500.0, "maxrpm": 6000.0, "gear": 3,
+                               "is_shifting": False, "steering": 0.0}},
+    )
+    rig.read_ffb = lambda: 0.0
+    rig.bev_needed = False
+    space = make_observation_space()
+
+    obs = rig.get_obs()
+    assert set(obs) == set(space.spaces) - {"bev"}, (
+        f"rig obs keys {sorted(obs)} != space keys {sorted(space.spaces)}")
+    for key, value in obs.items():
+        box = space.spaces[key]
+        assert value.shape == box.shape, f"{key}: {value.shape} != {box.shape}"
+        assert value.dtype == box.dtype, f"{key}: {value.dtype} != {box.dtype}"
+        assert np.all(value >= box.low) and np.all(value <= box.high), \
+            f"{key}: {value} outside the space"
