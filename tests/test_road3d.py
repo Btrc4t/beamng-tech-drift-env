@@ -64,11 +64,12 @@ def _road_spine(width=8.0, bank=0.0):
 
 def _view(spine, s=None, origin=None, axes=None):
     """A road view in the shape VehicleRig.road_spine_view returns, for a car whose
-    frame is the world frame, so the numbers stay easy to read."""
-    origin = np.zeros(3) if origin is None else np.asarray(origin, float)
+    frame is the world frame, so the numbers stay easy to read. ``s`` is how far
+    along the road that car sits; without it it stands at the middle of it."""
+    origin = spine.surface_at(float(spine.s[-1] / 2.0) if s is None else float(s))[0] \
+        if origin is None else np.asarray(origin, float)
     axes = np.eye(3) if axes is None else np.asarray(axes, float)
-    s = float(spine.s[-1] / 2.0) if s is None else float(s)
-    front, back = road_sides(spine, s, origin, axes)
+    front, back = road_sides(spine, origin, axes)
     return {"edges": front, "edges_back": back, "ego": ground_box(_EGO),
             "travel": np.array([1.0, 0.0, 0.0]),
             "segments": int(front.shape[0] - 1 + back.shape[0])}
@@ -116,32 +117,61 @@ def test_no_road_reads_as_both_channels_empty():
     assert np.all(road_to_beams(road["road_front"], road["road_back"]) == 1.0)
 
 
-def test_the_first_row_is_the_line_through_the_middle_of_the_car():
+def test_the_first_row_is_the_road_where_the_car_is_on_the_route():
     """The pair heading the front channel is the road's own cross-section at the
-    car: its midpoint is the middle of the car's base and its length is the width
-    of the road there."""
-    front, back = road_sides(_road_spine(width=8.0), SPINE_RADIUS_M + SPINE_BEHIND_M,
-                             np.zeros(3), np.eye(3))
+    car's place on the route: its length is the width of the road there, and a road
+    the car has left stays where the road is instead of being drawn across the car."""
+    front, back = road_sides(_road_spine(width=8.0), np.zeros(3), np.eye(3))
     assert front.shape[0] == SPINE_AHEAD_LINES
     assert back.shape[0] == SPINE_BEHIND_LINES
-    # the two points straddle the origin: the line they make runs through the car
+    # the car sits on the centerline, so the cross-section straddles it
     np.testing.assert_allclose(front[0].sum(axis=0), 0.0, atol=1e-9)
     assert np.linalg.norm(front[0, 0] - front[0, 1]) == pytest.approx(8.0)
     # the cross-section is level with the car, not tilted by the road
     assert front[0, 0, 2] == pytest.approx(0.0)
     assert front[0, 1, 2] == pytest.approx(0.0)
-    # a road the car is standing beside still gives the pair along the line through
-    # the car, both margins on the same side of it
+    # a road 20 m to the car's left is handed as that road, both margins 20 m away:
+    # nothing is invented over the empty ground the car is standing on
     beside = RoadSpine([[x, 20.0, 0.0] for x in np.arange(-20.0, 80.0, 5.0)],
                        [4.0] * 20)
-    pair = road_sides(beside, 100.0, np.zeros(3), np.eye(3))[0][0]
+    pair = road_sides(beside, np.zeros(3), np.eye(3))[0][0]
     assert np.all(pair[:, 1] > 0.0)
     assert np.linalg.norm(pair[0] - pair[1]) == pytest.approx(8.0)
-    np.testing.assert_allclose(np.cross(pair[0], pair[1]), 0.0, atol=1e-9)
+    np.testing.assert_allclose(sorted(pair[:, 1]), [16.0, 24.0], atol=1e-9)
+
+
+def test_the_first_line_runs_across_the_road_not_across_the_car():
+    """The line the front channel starts with is the road's cross-section at the
+    place the middle of the car's base falls on the road: its midpoint is that
+    projection, its direction is the road's sideways direction however the car is
+    pointing, and a banked road tilts it with the bank instead of laying it flat in
+    the car's ground plane."""
+    theta = np.deg2rad(30.0)
+    axes = np.array([[np.cos(theta), -np.sin(theta), 0.0],
+                     [np.sin(theta), np.cos(theta), 0.0],
+                     [0.0, 0.0, 1.0]])
+    origin = np.array([50.0, -3.0, 0.0])          # 3 m to the right of the road
+    front, _ = road_sides(RoadSpine([[x, 0.0, 0.0] for x in np.arange(0.0, 100.0, 5.0)],
+                                    [4.0] * 20), origin, axes)
+    foot = np.array([50.0, 0.0, 0.0])            # the base centre projected on the road
+    np.testing.assert_allclose((front[0, 0] + front[0, 1]) / 2.0,
+                               to_car_frame(foot, origin, axes), atol=1e-9)
+    # square to the road, which is 30 degrees off the car's own nose
+    line = front[0, 0] - front[0, 1]
+    np.testing.assert_allclose(line / np.linalg.norm(line),
+                               np.array([math.sin(theta), math.cos(theta), 0.0]),
+                               atol=1e-9)
+    # a road banked 20 degrees hands the same two points at different heights
+    bank = math.radians(20.0)
+    up = [[0.0, math.sin(bank), math.cos(bank)] for _ in range(20)]
+    banked, _ = road_sides(RoadSpine([[x, 0.0, 0.0] for x in np.arange(0.0, 100.0, 5.0)],
+                                     [4.0] * 20, up), origin, axes)
+    assert banked[0, 0, 2] != pytest.approx(banked[0, 1, 2], abs=1e-6)
+    assert abs(banked[0, 0, 2] - banked[0, 1, 2]) == pytest.approx(2 * 4.0 * math.sin(bank))
 
 
 def test_the_lines_are_the_ladder_of_route_metres():
-    """Row 0 of the front side is the line through the car and row n the line
+    """Row 0 of the front side is the cross-section at the car and row n the line
     SPINE_AHEAD_OFFSETS[n - 1] metres along the route, the back side the same ladder
     going the other way, however the road's own waypoints are spaced."""
     # the route's own waypoints are unevenly spaced: the ladder still samples it at
@@ -149,7 +179,7 @@ def test_the_lines_are_the_ladder_of_route_metres():
     bumpy = RoadSpine([[-20.0, 0.0, 0.0], [-6.0, 0.0, 0.0], [0.0, 0.0, 0.0],
                        [7.0, 1.0, 0.0], [13.0, -2.0, 0.0], [30.0, 0.0, 0.0],
                        [75.0, 3.0, 0.0]], [4.0] * 7)
-    front, back = road_sides(bumpy, float(bumpy.s[2]), np.zeros(3), np.eye(3))
+    front, back = road_sides(bumpy, np.zeros(3), np.eye(3))
     front_centres = (front[..., 0, :] + front[..., 1, :]) / 2.0
     back_centres = (back[..., 0, :] + back[..., 1, :]) / 2.0
     car_arc = float(bumpy.s[2])

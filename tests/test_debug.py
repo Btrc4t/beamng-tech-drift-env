@@ -780,7 +780,7 @@ def test_the_3d_view_draws_the_beam_reads():
 
     L = make_layout(960)
     spine = RoadSpine([[x, 0.0, 0.0] for x in range(-15, 61, 5)], [4.0] * 16)
-    front, back = road_sides(spine, 15.0, np.zeros(3), np.eye(3))
+    front, back = road_sides(spine, np.zeros(3), np.eye(3))
     channels = road_channels({"edges": front, "edges_back": back})
     ego = np.array([[2.3, 0.95, 0.0], [2.3, 0.95, 1.38], [2.3, -0.95, 1.38],
                     [2.3, -0.95, 0.0], [-2.3, 0.95, 0.0], [-2.3, 0.95, 1.38],

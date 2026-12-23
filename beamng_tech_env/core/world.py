@@ -496,24 +496,53 @@ class RoadSpine:
         }
 
 
-def road_sides(spine, s, origin, axes):
+def _densify(start, arcs, step):
+    """The arcs of ``arcs`` with points inserted every ``step`` metres of route.
+
+    ``arcs`` run outward from ``start`` along the route (ahead increasing, behind
+    decreasing) and may stop short when the route ends. The extra points are places
+    on the same road, not new ladder lines: they exist so a drawing can follow the
+    curve between two ladder lines instead of cutting across the chord."""
+    out = []
+    prev = float(start)
+    for arc in arcs:
+        gap = float(arc) - prev
+        inner = int(abs(gap) // step)
+        for k in range(1, inner + 1):
+            out.append(prev + gap * k / (inner + 1))
+        out.append(float(arc))
+        prev = float(arc)
+    return out
+
+
+def road_sides(spine, origin, axes, step=None):
     """The road the channel carries, split into the two sides of the car.
 
-    Returns ``(front, back)`` in the car's own frame: ``front`` starts with the
-    cross-section the road makes through ``origin`` - the middle of the car's base -
-    and runs outward along the route at the ladder of metres in SPINE_AHEAD_OFFSETS,
-    ``back`` runs the other way at SPINE_BEHIND_OFFSETS, nearest waypoint first. A
-    route that ends before the ladder reaches it stops early, so the
-    spare rows of the channel stay empty. The road's height is anchored at the car,
-    so the surface under it sits in the car's ground plane, and the pair at the front
-    of the channel is level with it: the line the two points make runs through the
-    car and spans the road's width there, the two of them straddling the car only
-    where the car sits on the road's centerline.
+    ``origin`` is the middle of the car's base; the car's place on the road is where
+    that point projects onto the spine, and the road is crossed there: ``front``
+    starts with the cross-section the road makes at that projection and runs outward
+    along the route at the ladder of metres in SPINE_AHEAD_OFFSETS, ``back`` runs the
+    other way at SPINE_BEHIND_OFFSETS, nearest waypoint first. A route that ends
+    before the ladder reaches it stops early, so the spare rows of the channel stay
+    empty. The road's height is anchored at the car, so the surface under it sits in
+    the car's ground plane and the first pair is level with it.
+
+    Every line, the first one included, is the road's own pair of margin points
+    square to the road and tilted with its bank: the cross-section at the car is not
+    a line drawn across the car with the road's width put on it, which paints ground
+    the road never covers and shows the panel a car standing on road the on-road rule
+    has just called off-road.
+
+    ``step``, when given, adds lines between the ladder ones every ``step`` metres
+    of route. The channel stays the ladder; the denser chain is only for drawing,
+    because joining ladder lines 21 metres of route apart with a straight chord cuts
+    a tight bend's corner off and leaves out the road the bend itself covers.
     """
+    s = spine.arc_at(origin)
     ahead, behind = spine.samples_around(s)
-    point, half, side = spine.cross_section(s)
-    centre = to_car_frame(point, origin, axes)
-    lift = float(centre[2])
+    if step is not None:
+        ahead, behind = _densify(s, ahead, step), _densify(s, behind, step)
+    lift = float(to_car_frame(spine.cross_section(s)[0], origin, axes)[2])
 
     def level(arcs):
         """The margins at a run of arcs, in the car's frame, with the road's height
@@ -524,15 +553,7 @@ def road_sides(spine, s, origin, axes):
         pts[..., 2] -= lift
         return pts
 
-    # the road's sideways direction, flattened into the car's ground plane, so the
-    # cross-section through the car is square to the road but not tilted by its bank
-    rel = centre - np.array([0.0, 0.0, lift])
-    side_car = _unit(np.asarray(side, float) @ axes, np.array([0.0, 1.0, 0.0]))
-    side_car[2] = 0.0
-    side_car = _unit(side_car, np.array([0.0, 1.0, 0.0]))
-    offset = float(rel[:2] @ side_car[:2])
-    anchor = np.stack([side_car * (offset + half), side_car * (offset - half)])
-    return (np.vstack([anchor.reshape(1, 2, 3), level(ahead)]), level(behind))
+    return (level([s] + list(ahead)), level(behind))
 
 
 def _clip_halfplane(poly, normal, point, reach):

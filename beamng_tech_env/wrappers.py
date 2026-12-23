@@ -32,11 +32,10 @@ observations from the env:
   the five readings of the rear arc (REAR_BEAMS) taken off the whole grid, since
   the dropped rows are exactly the ground the image can no longer show.
 - **the road as geometry** (Road3DWrapper): the road the route runs on, sampled on a
-  ladder of route metres around the car - the line through the car, then 1, 2, 4, 7,
+  ladder of route metres around the car - the cross-section where the middle of the
+  car's base projects onto the road, then 1, 2, 4, 7,
   12, 20, 33 and 54 m ahead of it and 1, 2 and 4 m behind (ROAD_FRONT_SHAPE and
-  ROAD_BACK_SHAPE), every coordinate rounded to a tenth of a metre. The front side
-  always starts with the cross-section the road makes through the middle of the car's
-  base. Each waypoint
+  ROAD_BACK_SHAPE), every coordinate rounded to a tenth of a metre. Each waypoint
   carries the road's left and right margin point in the car's own frame. The road is
   a curve in space with varying widths rather than a picture, and the debug window
   shows it as an actual 3D view instead of the top-down BEV. A dataset recorded
@@ -706,15 +705,16 @@ def road_space(obs_space: gym.spaces.Dict) -> gym.spaces.Dict:
     raster channels taken out.
 
     ``road_front`` is ROAD_FRONT_SHAPE and ``road_back`` ROAD_BACK_SHAPE: the road
-    sampled on the ladder of route metres around the car - the line through the car,
-    then 1, 2, 4, 7, 12, 20, 33 and 54 m ahead of it and 1, 2 and 4 m behind - each
+    sampled on the ladder of route metres around the car - the cross-section where the
+    middle of the car's base projects onto the road, then 1, 2, 4, 7, 12, 20, 33 and
+    54 m ahead of it and 1, 2 and 4 m behind - each
     one its left and right road margin point as
     ``(forward, left, up)`` metres in the car's own frame, rounded to QUANT_STEP_M
     (0.1 m) and every metre divided by
     SPINE_SCALE_M, the radius the road is carried to, so the furthest point the
-    model can be handed reads 1.0. Row 0 of the front side is always the cross-section
-    the road makes through the middle of the car's base, so the model is never handed
-    a road without the bit of it the car is standing on. All three axes share one
+    model can be handed reads 1.0. Row 0 of the front side is the road's own
+    cross-section there, square to the road and tilted with its bank, never a line
+    drawn across the car. All three axes share one
     divisor, so the ribbon's bank and width keep their true proportions. The BEV
     image and the rear beams a cut BEV keeps are dropped: the ribbon describes the
     road the car is meant to drive on, and what is left of the observation is that
@@ -853,9 +853,10 @@ def bev_to_road(bev, drift_angle=None, airspeed=None, gear=None) -> dict:
                               _corridor_edges(edges, forward, filled[t], [0.0] + front_at)):
             if edge is None:
                 continue
-            # the corridor's edges at the car's own row (dist 0) are the pair whose
-            # line runs through the middle of its base, the same cross-section the
-            # road network route hands the live channels
+            # the corridor's edges at the car's own row (dist 0) are the road as the
+            # raster shows it there; a car standing outside the painted corridor has
+            # no corridor on its own row, so that line is left out rather than
+            # invented across it
             front.append([[dist, edge[0], 0.0], [dist, edge[1], 0.0]])
         for dist, edge in zip(back_at, _corridor_edges(edges, forward, filled[t], back_at)):
             if edge is None:
@@ -1001,13 +1002,14 @@ class Road3DWrapper(gym.Wrapper):
     """Add the road the route runs on to the observation as geometry.
 
     The policy gets ``road_front`` and ``road_back``: the road sampled on a ladder of
-    route metres around the car - the line through the car, then 1, 2, 4, 7, 12, 20, 33
+    route metres around the car - the cross-section where the middle of the car's base
+    projects onto the road, then 1, 2, 4, 7, 12, 20, 33
     and 54 m of route ahead of it and 1, 2 and 4 m behind - each one carrying the
     road's left and right margin point in the
     car's own frame, the origin being the middle of the bottom face of the car's
-    bounding box, the axes its forward, left and up. The front side always starts with
-    the cross-section the road makes through that origin, so the model is never handed
-    a road without the bit of it the car is standing on, and row n of the front side is
+    bounding box, the axes its forward, left and up. The front side starts with that
+    cross-section as the road really is there, square to the road and tilted with its
+    bank, and row n of the front side is
     always SPINE_AHEAD_OFFSETS[n - 1] metres of route ahead of the car while row n of
     the back side is SPINE_BEHIND_OFFSETS[n - 1] metres behind it.
     Consecutive waypoints join into quads, and the pair at the car closes the gap

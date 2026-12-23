@@ -6,17 +6,21 @@ simplification hides, and ``spine_surface_iou`` checks the chain against the
 raster the on-road test actually uses. ``ego_local_corners`` and
 ``box_world_corners`` place the car's bounding box.
 """
+import math
+
 import numpy as np
 import pytest
 
 from beamng_tech_env.core.constants import (
     BEV_N,
     SPINE_BEHIND_M,
+    SPINE_DRAW_STEP_M,
     SPINE_MAX_NODES,
     SPINE_NODE_MIN_M,
     SPINE_RADIUS_M,
     WORLD_SCHEMA,
 )
+from beamng_tech_env.core.render3d import road_quads
 from beamng_tech_env.core.roads import Route
 from beamng_tech_env.core.world import (
     BOX_BOTTOM,
@@ -30,6 +34,7 @@ from beamng_tech_env.core.world import (
     ground_box,
     ground_origin,
     ground_point,
+    road_sides,
     spine_fidelity,
     spine_stats,
     spine_surface_iou,
@@ -47,6 +52,41 @@ def _route(points, half_widths):
 
 def _straight(length=400, half=3.0):
     return _route([[float(i), 0.0, 0.0] for i in range(length)], [half] * length)
+
+
+def _hairpin(radius=6.0, half=4.0, run=150):
+    """A road that runs in, turns through a half circle and runs back out beside
+    the way it came: the tightest turn a route can hold."""
+    pts, widths = [], []
+    for i in range(run):
+        pts.append([float(i), 0.0, 0.0])
+        widths.append(half)
+    for i in range(1, int(math.pi * radius) + 1):
+        a = i / radius
+        pts.append([run + radius * math.sin(a), -radius * (1 - math.cos(a)), 0.0])
+        widths.append(half)
+    for i in range(run):
+        pts.append([run + i, -2 * radius, 0.0])
+        widths.append(half)
+    return _route(pts, widths)
+
+
+def _covers(quads, point):
+    """Whether any trapezoid of a ribbon contains ``point``."""
+    x, y = point[0], point[1]
+    for quad in quads:
+        poly = np.asarray(quad)[:, :2]
+        inside = False
+        for k in range(4):
+            x0, y0 = poly[k]
+            x1, y1 = poly[(k + 1) % 4]
+            if y0 == y1:
+                continue
+            if (y0 > y) != (y1 > y) and x0 + (y - y0) * (x1 - x0) / (y1 - y0) > x:
+                inside = not inside
+        if inside:
+            return True
+    return False
 
 
 def _car_axes(route, index):
@@ -219,6 +259,45 @@ def test_quads_are_connected_and_carry_the_road_width():
     # every quad is as wide as the road it stands for
     for quad in quads:
         assert abs(np.linalg.norm(quad[0] - quad[1]) - 8.0) < 1e-6
+
+
+def test_the_ribbon_does_not_draw_road_under_a_car_that_left_it():
+    """A car that has cut the corner of a hairpin is off the road, and the ribbon
+    the 3D panel draws must not put road under it. The first line of the channel
+    used to be a cross-section invented across the car, which painted over ground
+    the on-road rule has just called off-road."""
+    route = _hairpin()
+    spine = build_spine(route)
+    pos, fwd, left, _ = _car_axes(route, 180)
+    car = pos - left * 6.0                       # 6 m past the road's edge
+    axes = np.column_stack([fwd, left, [0.0, 0.0, 1.0]])
+    assert not route.on_road(car)
+    for step in (None, SPINE_DRAW_STEP_M):
+        front, back = road_sides(spine, car, axes, step=step)
+        assert not _covers(road_quads(front, back), (0.0, 0.0))
+    # the road is still drawn where it really is, beside the car
+    front, back = road_sides(spine, car, axes, step=SPINE_DRAW_STEP_M)
+    foot = spine.arc_at(car)
+    cross = to_car_frame(spine.cross_section(foot + 1.0)[0], car, axes)
+    assert _covers(road_quads(front, back), cross[:2])
+
+
+def test_the_drawn_chain_keeps_the_corner_the_ladder_cuts_off():
+    """The ladder's lines are up to 21 metres of route apart, so joining them with
+    straight chords leaves out the road at the inside of a bend. The chain the panel
+    draws is sampled every SPINE_DRAW_STEP_M metre of route and keeps it."""
+    route = _hairpin()
+    spine = build_spine(route)
+    pos, fwd, left, _ = _car_axes(route, 159)
+    axes = np.column_stack([fwd, left, [0.0, 0.0, 1.0]])
+    ladder = road_sides(spine, pos, axes)
+    drawn = road_sides(spine, pos, axes, step=SPINE_DRAW_STEP_M)
+    assert drawn[0].shape[0] > ladder[0].shape[0]
+    corner = np.array([151.5, -13.75, 0.0])      # road the ladder's chord skips
+    assert route.on_road(corner)
+    local = to_car_frame(corner, pos, axes)[:2]
+    assert _covers(road_quads(*drawn), local)
+    assert not _covers(road_quads(*ladder), local)
 
 
 def test_cell_mask_only_grows_outwards():

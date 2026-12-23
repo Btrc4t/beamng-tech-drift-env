@@ -26,6 +26,7 @@ from beamng_tech_env.core.constants import (
     MAX_GEAR,
     ROAD_BEV_Z_TOL,
     ROUTE_PROGRESS_MAX_DIST,
+    SPINE_DRAW_STEP_M,
     TURN_AHEAD_M,
     wheel_position_deg,
 )
@@ -1252,21 +1253,27 @@ class VehicleRig:
 
         ``edges`` is the road in front of the car and ``edges_back`` the road behind
         it, each ordered outward from the car, sampled on the ladder of route metres
-        the world model uses: the cross-section through the car, then 1, 2, 4, 7, 12,
-        20, 33 and 54 m of route ahead of it and 1, 2 and 4 m behind it. Two points
-        per line, the
-        left and right margin of the road, in ``(forward, left, up)`` metres measured
-        from the middle of the ego box's bottom face - the origin of the car frame, so
-        the road under the car sits at ``up = 0`` and the car's eight corners ``ego``
-        stand on that plane. The front side always starts with the cross-section the
-        road makes through that origin: the two margins as the car sees them, so the
-        model is never handed a road without the bit of it the car is on. ``travel``
-        is the unit vector of the direction the car is actually going (its heading
-        turned by the drift angle), the axis the 3D view is aimed along.
+        the world model uses: the cross-section where the middle of the car's base
+        projects onto the road, then 1, 2, 4, 7, 12, 20, 33 and 54 m of route ahead of
+        it and 1, 2 and 4 m behind it. Two points per line, the left and right margin
+        of the road, in ``(forward, left, up)`` metres measured from the middle of the
+        ego box's bottom face - the origin of the car frame, so the road under the car
+        sits at ``up = 0`` and the car's eight corners ``ego`` stand on that plane.
+        Every line, the first one included, is the road's own cross-section there:
+        square to the road and tilted with its bank, never a line drawn across the
+        car with the road's width put on it, which would hand the model road where
+        there is none. ``travel`` is the unit vector of the direction the car is
+        actually going (its heading turned by the drift angle), the axis the 3D view
+        is aimed along.
 
         A route that ends before the ladder reaches it stops sampling, so the spare
-        lines are simply absent. Pure computation on the cached spine and the
-        cached State, so it costs one rotation and a few multiplies per call.
+        lines are simply absent. ``draw_edges`` and ``draw_edges_back`` are the same
+        two chains sampled every SPINE_DRAW_STEP_M metre of route: the model is
+        handed the ladder lines, but joining lines 21 metres of route apart with a
+        straight chord cuts a tight bend's corner off, so the 3D panel draws the
+        denser chain and shows the road the reward scores rather than the chord across
+        a corner the road never covers. Pure computation on the cached spine and the
+        cached State, so it costs a projection and a few hundred multiplies per call.
         """
         try:
             spine = self.road_spine()
@@ -1277,13 +1284,18 @@ class VehicleRig:
             state = self.vehicle.state
             rot = car_rotation(state)
             origin = ground_point(local_box, np.asarray(state["pos"], float), rot)
-            s = float(getattr(self, "_route_s", None) or 0.0)
             # the road on the channel's fixed grid, split at the car: the front side
-            # starts with the cross-section the road makes through the middle of the
-            # car's base, and the road's height - the cached navigraph's, which need
-            # not agree with where the game actually rests the car on it - is anchored
-            # at the car so the surface under it is the plane the box stands on
-            front, back = road_sides(spine, s, origin, rot)
+            # starts with the cross-section the road makes where the middle of the
+            # car's base projects onto it, and the road's height - the cached
+            # navigraph's, which need not agree with where the game actually rests
+            # the car on it - is anchored at the car so the surface under it is the
+            # plane the box stands on
+            front, back = road_sides(spine, origin, rot)
+            # the drawing follows the road's own curve between the ladder lines, so
+            # a hairpin is not painted as a chord across the corner the road never
+            # covers - the ground the on-road rule calls off-road
+            draw_front, draw_back = road_sides(spine, origin, rot,
+                                              step=SPINE_DRAW_STEP_M)
             segments = int(front.shape[0] - 1 + back.shape[0])
             # the view follows the direction the car is travelling in, not the way
             # its nose points: heading turned by the drift angle, the same angle
@@ -1293,7 +1305,8 @@ class VehicleRig:
             theta = np.deg2rad(self._bev_rotation_angle())
             travel = np.array([np.cos(theta), np.sin(theta), 0.0], float)
             return {"edges": front, "edges_back": back, "ego": ground_box(local_box),
-                    "travel": travel, "segments": segments}
+                    "travel": travel, "segments": segments,
+                    "draw_edges": draw_front, "draw_edges_back": draw_back}
         except Exception:
             return None
 

@@ -369,14 +369,19 @@ def _draw_view3d(cv2, frame, view, L, beams=None):
     camera behind and above the car aimed along the direction it is travelling, so
     the panel shows the road as the model sees it: a ribbon of connected quads tilting
     with the bank, with the car's bounding box standing on it and turned by its drift
-    angle. Waypoints carrying no road - the empty slots of the fixed-size channels -
-    are left out, so the ribbon stops where the road does instead of running back
-    through the car. ``beams`` is the ``(N, 2, 3)`` start and end point of every beam
+    angle. Where the rig gives it, the ribbon is drawn from the denser chain
+    (``draw_edges``) rather than the channel's ladder lines, so a tight bend follows
+    the road instead of the chord across its corner. Waypoints carrying no road - the
+    empty slots of the fixed-size channels - are left out, so the ribbon stops where
+    the road does instead of running back through the car. ``beams`` is the ``(N, 2, 3)`` start and end point of every beam
     ray, drawn over the road so the readings the model is handed are visible, not just
     the surface they run along.
     """
-    front = view.get("edges", view.get("points"))
-    back = view.get("edges_back", view.get("back"))
+    # the rig's denser chain when it has one: the model is handed the ladder lines,
+    # and drawing them joined by chords cuts the corner off a tight bend, painting
+    # road over ground the road never covers
+    front = view.get("draw_edges", view.get("edges", view.get("points")))
+    back = view.get("draw_edges_back", view.get("edges_back", view.get("back")))
     if front is not None and back is not None:
         road = render3d.road_quads(front, back)
     else:

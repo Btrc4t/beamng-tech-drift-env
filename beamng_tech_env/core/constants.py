@@ -704,13 +704,14 @@ SPINE_WIDTH_TOL_M = 0.4  # (m) half-width change a run may hide before breaking
 SPINE_MAX_SEG_M = 25.0  # (m) longest stretch one spine segment may cover
 SPINE_MIN_SEG_M = 2.0  # (m) two nodes closer than this are one node
 # the road the model is handed is sampled on a ladder of route metres around the
-# car: the cross-section the road makes through the middle of the car's base at 0,
-# then lines whose distance from it grows by 1, 1, 2, 3, 5, 8, 13 and 21 metres of
-# route ahead, and by the first three of those steps behind. The ribbon is sampled
-# closely where steering is decided and more loosely further out. Row 0 of the front side is that line through the car and row n the
-# line SPINE_AHEAD_OFFSETS[n - 1] metres of route ahead of it; row n of the back
-# side is SPINE_BEHIND_OFFSETS[n - 1] metres behind, so the model is never handed a
-# road without the bit it is standing on
+# car: the cross-section the road makes where the middle of the car's base projects
+# onto it at 0, then lines whose distance from it grows by 1, 1, 2, 3, 5, 8, 13 and
+# 21 metres of route ahead, and by the first three of those steps behind. The ribbon
+# is sampled closely where steering is decided and more loosely further out. Row 0 of
+# the front side is that cross-section and row n the line
+# SPINE_AHEAD_OFFSETS[n - 1] metres of route ahead of it; row n of the back side is
+# SPINE_BEHIND_OFFSETS[n - 1] metres behind, so every line is the road as it is
+# rather than a line drawn across the car
 SPINE_LINE_STEPS = (1, 1, 2, 3, 5, 8, 13, 21)  # (m) the gap between one line and the next
 SPINE_AHEAD_OFFSETS = np.cumsum(SPINE_LINE_STEPS)  # (m) 1, 2, 4, 7, 12, 20, 33, 54 ahead
 SPINE_BEHIND_LINES = 3  # (lines) of road sampled behind the car
@@ -758,6 +759,11 @@ CAM_NEAR_M = 0.3  # (m) anything closer than this to the camera is not drawn
 ROAD_FRONT_SHAPE = (SPINE_AHEAD_LINES, 2, 3)
 ROAD_BACK_SHAPE = (SPINE_BEHIND_LINES, 2, 3)
 ROAD3D_LIMIT_M = 1.0  # (scaled units) the channels' +/- bound, one radius of road
+# how finely the debug window's 3D panel draws the road between the ladder lines.
+# Joining the ladder's lines with straight chords cuts the corner off a tight bend,
+# drawing road over ground the road never covers, so the panel samples the route
+# every this many metres instead
+SPINE_DRAW_STEP_M = 1.0  # (m) of route between the points the 3D panel draws with
 # an agent-driven episode ends when the car has been off the road the route runs
 # on for this many steps in a row: it is no longer driving the road it was given,
 # and its reward is already 0 while it is.
