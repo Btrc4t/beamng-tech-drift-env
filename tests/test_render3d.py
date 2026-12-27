@@ -21,6 +21,7 @@ from beamng_tech_env.core.constants import (
     SPINE_MAX_NODES,
 )
 from beamng_tech_env.core.render3d import (
+    _AXIS_LENGTH_M,
     _SKY,
     _clip_near,
     _outward,
@@ -76,9 +77,18 @@ def test_a_face_behind_the_camera_is_cut_or_dropped():
 
 
 def test_nothing_in_the_world_leaves_the_panel_empty():
+    """With no road and no car there is nothing to draw but the car's own frame, so
+    the panel is empty apart from the axis stubs at its origin."""
     img = render_view(cv2, np.empty((0, 4, 3)), None, 320, 240)
     assert img.shape == (240, 320, 3)
-    np.testing.assert_array_equal(img, np.full((240, 320, 3), _SKY, np.uint8))
+    eye, forward, right, up, focal = camera_basis(240)
+    rel = -eye
+    depth = float(rel @ forward)
+    x = int(round(160 + focal * (rel @ right) / depth))
+    y = int(round(120 - focal * (rel @ up) / depth))
+    drawn = np.nonzero((img != np.array(_SKY, np.uint8)).any(axis=2))
+    assert drawn[0].size > 0
+    assert abs(drawn[0] - y).max() <= 40 and abs(drawn[1] - x).max() <= 40
 
 
 def _painted(img):
@@ -137,6 +147,57 @@ def test_the_beam_readings_are_drawn_as_rays_out_of_the_car():
                    [[[-20.0, 0.0, 0.0], [-30.0, 0.0, 0.0]]]), bare)
 
 
+def test_every_channel_point_is_marked_where_the_camera_sees_it():
+    """The margin points the channels carry are the samples the model is handed,
+    so each one gets a translucent green marker: the marker is green-dominant
+    wherever it lands, a point behind the eye gets none, and a channel slot with
+    nothing in it is not marked."""
+    size = 540
+    points = np.array([[[10.0, -2.5, 0.0], [10.0, 2.5, 0.0]],
+                       [[40.0, -2.5, 0.0], [40.0, 2.5, 0.0]]])
+    marked = render_view(cv2, quads_from_points(points), _EGO, size, size,
+                         obs_points=(points, None))
+    bare = render_view(cv2, quads_from_points(points), _EGO, size, size)
+    eye, forward, right, up, focal = camera_basis(size)
+
+    def pixel(point):
+        rel = np.asarray(point, float) - eye
+        depth = float(rel @ forward)
+        return (int(round(size / 2.0 + focal * (rel @ right) / depth)),
+                int(round(size / 2.0 - focal * (rel @ up) / depth)))
+
+    for point in points.reshape(-1, 3):
+        x, y = pixel(point)
+        patch = marked[max(y - 2, 0):y + 3, max(x - 2, 0):x + 3]
+        green = (patch[..., 1] > patch[..., 0]) & (patch[..., 1] > patch[..., 2])
+        assert green.any(), f"no green marker at {(x, y)} for {point}"
+    assert (marked != bare).any()
+    # the empty slots of a fixed-size channel are not road and get no marker
+    empty = render_view(cv2, quads_from_points(points), _EGO, size, size,
+                        obs_points=(np.zeros((4, 2, 3), float), None))
+    np.testing.assert_array_equal(empty, bare)
+    # a point behind the camera is not on the panel at all
+    behind = render_view(cv2, quads_from_points(points), _EGO, size, size,
+                         obs_points=(np.array([[-40.0, 0.0, 0.0]]), None))
+    np.testing.assert_array_equal(behind, bare)
+
+
+def test_a_marker_stays_visible_under_the_car():
+    """Markers are drawn last, over the road and the hull alike: a sample the
+    car is standing on is still shown, so the panel reports what the policy is
+    handed rather than what happens to be in front of it."""
+    size = 540
+    car = render_view(cv2, np.empty((0, 4, 3)), _EGO, size, size)
+    marked = render_view(cv2, np.empty((0, 4, 3)), _EGO, size, size,
+                        obs_points=(np.array([[0.0, 0.0, 0.7]]), None))
+    changed = (marked != car).all(axis=2)
+    assert changed.sum() > 0
+    tint = marked[changed]
+    assert (tint[:, 1] > tint[:, 0]).all() and (tint[:, 1] > tint[:, 2]).all()
+    # translucent rather than a solid blob: the blend keeps the hull behind it
+    assert (tint[:, 2] > 0).any() and (tint[:, 0] > 0).any()
+
+
 def test_distance_shrinks_a_road_point_toward_the_horizon():
     """The far end of a straight road converges toward the middle of the panel
     while the near end spreads out - the perspective the renderer is meant to
@@ -190,12 +251,45 @@ def test_the_two_sides_of_the_road_are_stitched_into_one_ribbon():
                                   render_view(cv2, whole, _EGO, 320, 320))
 
 
+def test_the_car_frame_is_drawn_at_the_point_the_road_is_measured_from():
+    """Every road coordinate the model is handed is measured in the car's own frame,
+    so the panel draws that frame: its origin on the road under the middle of the car,
+    with a stub of each axis out of it in Blender's colours - forward red, left green,
+    up blue - drawn over the car rather than under it."""
+    size = 540
+    bare = render_view(cv2, np.empty((0, 4, 3)), None, size, size)
+    eye, forward, right, up, focal = camera_basis(size)
+
+    def pixel(point):
+        rel = np.asarray(point, float) - eye
+        depth = float(rel @ forward)
+        return (int(round(size / 2.0 + focal * (rel @ right) / depth)),
+                int(round(size / 2.0 - focal * (rel @ up) / depth)))
+
+    # BGR: red is the blue channel, green the green one, blue the red one
+    colours = ((0, 0, 255), (0, 255, 0), (255, 0, 0))
+    for axis, colour in enumerate(colours):
+        for part in (0.6, 0.9):
+            x, y = pixel(np.eye(3)[axis] * _AXIS_LENGTH_M * part)
+            patch = bare[max(y - 2, 0):y + 3, max(x - 2, 0):x + 3]
+            assert (patch == np.array(colour, np.uint8)).any(), \
+                f"no {axis} stub at {(x, y)}"
+    # drawn last, so a stub shows over the car it starts inside
+    car = render_view(cv2, np.empty((0, 4, 3)), _EGO, size, size)
+    x, y = pixel([0.0, 0.0, 0.0])
+    assert tuple(car[y, x]) in colours
+
 def test_a_frame_is_cheap_enough_to_render_every_tick():
+    """The panel is redrawn every tick of the display thread, so a frame has to
+    stay well under a frame budget - with the sample markers on it, the way the
+    window actually draws it."""
     road = _road(ahead=40.0, behind=20.0, step=1.5)
-    render_view(cv2, road, _EGO, 540, 540)  # warm up the cv2 path
+    samples = np.array([[[d, 4.0, 0.0], [d, -4.0, 0.0]] for d in
+                        (-4.0, -2.0, 0.0, 1.0, 2.0, 4.0, 7.0, 12.0, 20.0, 33.0)])
+    render_view(cv2, road, _EGO, 540, 540, obs_points=(samples, None))
     start = time.perf_counter()
     for _ in range(20):
-        render_view(cv2, road, _EGO, 540, 540)
+        render_view(cv2, road, _EGO, 540, 540, obs_points=(samples, None))
     per_frame = (time.perf_counter() - start) / 20
     assert per_frame < 0.02, f"3D view took {per_frame * 1000:.1f} ms per frame"
 
@@ -333,7 +427,10 @@ def test_the_road_the_car_sits_on_never_cuts_the_car():
     img = render_view(cv2, quads, _BASE, size, size, car_height=1.38)
     body = cv2.erode(((alone != _SKY).any(axis=2) * 255).astype(np.uint8),
                      np.ones((3, 3), np.uint8), iterations=2)
-    inside = np.nonzero(body)
+    # the corner markers are on the car in both pictures, but they are translucent,
+    # so each one takes the colour behind it: the road shows through them
+    markers = (img[..., 1] > img[..., 0]) & (img[..., 1] > img[..., 2])
+    inside = np.nonzero((body > 0) & ~markers)
     assert inside[0].size > 1000
     np.testing.assert_array_equal(img[inside[0], inside[1]],
                                   alone[inside[0], inside[1]])

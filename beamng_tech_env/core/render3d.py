@@ -23,6 +23,12 @@ origin of the car frame (see :func:`world.ego_box_frame` for where that origin
 is), which is also the origin the camera is placed in: only the camera's heading
 changes between frames, so the car turns in the picture when it drifts while the
 road it is on stays down the middle.
+
+The margin points the observation channels carry are marked in translucent green
+over everything else, and the car frame they are measured in - its origin under the
+middle of the car, with a stub of each axis - is drawn over them. The ribbon painted
+between the points is a convenience of the panel; the marked points are what the
+policy is actually handed.
 """
 import numpy as np
 
@@ -37,6 +43,7 @@ from beamng_tech_env.core.constants import (
 )
 
 _UP = np.array([0.0, 0.0, 1.0])  # the car frame's vertical axis
+_ORIGIN = np.zeros(3, float)  # the car frame's own origin, under its base
 
 # BGR: the road surface reads as a cool grey-blue that lightens toward the
 # car, its margins as a pale line, the car as a warm solid with a bright
@@ -50,6 +57,15 @@ _WHEEL_FACE = (26, 30, 36)
 _WHEEL_EDGE = (86, 96, 106)
 _GLASS_FACE = (44, 74, 120)
 _SKY = (24, 26, 30)
+# the sampled points the observation channels carry, marked over everything: the
+# ribbon between them is a convenience, what the policy is handed is these points
+_POINT_COLOR = (0, 220, 60)  # BGR green
+_POINT_ALPHA = 0.5          # how much green over whatever the marker covers
+# the car frame's axes, in the colours Blender uses for x, y and z, drawn short
+# so the panel shows the frame every road coordinate is measured in
+_AXIS_COLOR = {0: (0, 0, 255), 1: (0, 255, 0), 2: (255, 0, 0)}  # BGR, by axis
+_AXIS_LENGTH_M = 1.0  # (m) how far each axis is drawn from the origin
+_AXIS_PX = 2           # (px) the thickness of an axis line
 _FACE_COLORS = {"road": _ROAD_FACE, "car": _EGO_FACE,
                 "wheel": _WHEEL_FACE, "glass": _GLASS_FACE}
 _EDGE_COLORS = {"road": _ROAD_EDGE, "car": _EGO_EDGE,
@@ -322,6 +338,7 @@ def _car_from_ego(ego, car_height, steer):
     return car_geometry(base, height, steer)
 
 
+
 def _clip_segment(cam, near):
     """The part of a two-point ray in front of ``near``, as camera coordinates.
 
@@ -372,8 +389,88 @@ def _draw_beams(cv2, img, beams, eye, forward, right, up, focal, cx, cy):
         cv2.circle(img, p1, _BEAM_DOT_PX, color, -1, cv2.LINE_AA)
 
 
+def _marker_radius(width):
+    """How big a sample marker is on a panel this wide, in pixels."""
+    return max(2, int(round(width / 135.0)))
+
+
+def _mark_observation_points(cv2, img, points, eye, basis, focal, cx, cy):
+    """Mark every point the observation channels carry, over everything else.
+
+    ``points`` is the road's front and back margin chains as the channels hold
+    them - ``(K, 2, 3)`` each - and every waypoint's two margin points get a
+    translucent green marker. They are drawn last, so a marker shows through the
+    car standing in front of it: the point is what the model is handed, the ribbon
+    painted between the points is only how the panel joins them up.
+
+    A waypoint with nothing in it - both margin points at zero, the empty slot of
+    a fixed-size channel - is left out, as is anything behind the camera or off the
+    panel, since neither is part of what the policy is shown.
+    """
+    height, width = img.shape[:2]
+    radius = _marker_radius(width)
+    chains = [np.asarray(chain, float) for chain in points if chain is not None]
+    chains = [chain.reshape(-1, 3) for chain in chains
+              if chain.ndim >= 2 and chain.shape[-1] == 3]
+    if not chains:
+        return
+    pts = np.concatenate(chains)
+    pts = pts[np.abs(pts).sum(axis=1) > 0.0]
+    if not pts.size:
+        return
+    cam = (pts - eye) @ basis.T
+    cam = cam[cam[:, 0] >= CAM_NEAR_M]
+    if not cam.size:
+        return
+    xs = np.round(cx + focal * cam[:, 1] / cam[:, 0]).astype(int)
+    ys = np.round(cy - focal * cam[:, 2] / cam[:, 0]).astype(int)
+    on_panel = (xs >= 0) & (xs < width) & (ys >= 0) & (ys < height)
+    if not on_panel.any():
+        return
+    offsets = np.arange(-radius, radius + 1)
+    disc = (offsets[:, None] ** 2 + offsets[None, :] ** 2) <= radius * radius
+    mask = np.zeros((height, width), np.uint8)
+    for x, y in zip(xs[on_panel], ys[on_panel]):
+        x0, y0 = x - radius, y - radius
+        x1, y1 = min(x + radius + 1, width), min(y + radius + 1, height)
+        if x1 <= max(x0, 0) or y1 <= max(y0, 0):
+            continue
+        sx0, sy0 = max(0, -x0), max(0, -y0)
+        x0, y0 = max(x0, 0), max(y0, 0)
+        mask[y0:y1, x0:x1] |= disc[sy0:sy0 + (y1 - y0), sx0:sx0 + (x1 - x0)]
+    covered = mask > 0
+    img[covered] = (((1.0 - _POINT_ALPHA) * img[covered]
+                    + _POINT_ALPHA * np.array(_POINT_COLOR, np.float32))
+                   .astype(np.uint8))
+
+
+def _draw_frame_axes(cv2, img, eye, basis, focal, cx, cy):
+    """The car frame itself, drawn short over everything else.
+
+    Every road coordinate the model is handed is measured in the car's own frame,
+    so the panel marks it: the origin at the road under the middle of the car, with
+    a stub of each axis out of it - forward in red, left in green, up in blue, the
+    colours Blender uses for x, y and z. A stub whose end falls behind the camera is
+    not drawn.
+    """
+    height, width = img.shape[:2]
+    axes = np.array([axis * _AXIS_LENGTH_M for axis in np.eye(3)], float)
+    cam = (np.vstack([_ORIGIN, axes]) - eye) @ basis.T
+    if cam[0, 0] < CAM_NEAR_M:
+        return
+    corner = np.empty((4, 2), np.int32)
+    corner[:, 0] = np.clip(cx + focal * cam[:, 1] / cam[:, 0], -4.0 * width, 4.0 * width)
+    corner[:, 1] = np.clip(cy - focal * cam[:, 2] / cam[:, 0], -4.0 * height, 4.0 * height)
+    for i in range(3):
+        tip = cam[i + 1, 0]
+        if tip < CAM_NEAR_M:
+            continue
+        cv2.line(img, tuple(corner[0]), tuple(corner[i + 1]), _AXIS_COLOR[i], _AXIS_PX,
+                 cv2.LINE_AA)
+
+
 def render_view(cv2, road, ego, width, height, travel=None, beams=None,
-                car_height=None, steering=None):
+                car_height=None, steering=None, obs_points=None):
     """Rasterize the road ribbon and the car from the car's camera.
 
     ``road`` is either the ``(K, 2, 3)`` margin points of the spine or the
@@ -387,7 +484,12 @@ def render_view(cv2, road, ego, width, height, travel=None, beams=None,
     _STEER_MAX_DEG. ``travel`` is the unit direction the car is going, which the
     camera is aimed along (the heading when it is omitted).
     ``beams``, when given, is ``(N, 2, 3)`` - the start and end point of every beam
-    ray in car-frame metres - drawn after everything else. Returns a
+    ray in car-frame metres - drawn after everything else. ``obs_points`` is the
+    road's front and back margin chains as the observation channels carry them:
+    every point in them is marked in translucent green over the scene, so the panel
+    shows the samples the model is handed rather than a continuous world. The car
+    frame those coordinates are measured in - its origin and a stub of each of its
+    three axes - is drawn over the scene as well. Returns a
     ``(height, width, 3)`` uint8 BGR image: each face projected with its own depth,
     painted far-to-near, with the road margins stroked so the chain of segments
     reads as one connected surface rather than a scatter of trapezoids.
@@ -500,4 +602,8 @@ def render_view(cv2, road, ego, width, height, travel=None, beams=None,
                         normal, point, eye, basis, focal, cx, cy)
     if beams is not None:
         _draw_beams(cv2, img, beams, eye, forward, right, up, focal, cx, cy)
+    samples = [chain for chain in (obs_points or ()) if chain is not None]
+    if samples:
+        _mark_observation_points(cv2, img, samples, eye, basis, focal, cx, cy)
+    _draw_frame_axes(cv2, img, eye, basis, focal, cx, cy)
     return img

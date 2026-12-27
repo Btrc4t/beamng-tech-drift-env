@@ -388,7 +388,11 @@ def _draw_view3d(cv2, frame, view, L, beams=None):
     are left out, so the ribbon stops where the road does instead of running back
     through the car. ``beams`` is the ``(N, 2, 3)`` start and end point of every beam
     ray, drawn over the road so the readings the model is handed are visible, not just
-    the surface they run along.
+    the surface they run along. Every margin point the channels carry is then marked in
+    translucent green over the whole scene, and the car frame those coordinates are
+    measured in - its origin under the middle of the car with a stub of each axis - is
+    drawn on top of it all, so the panel says plainly which samples the policy is handed
+    instead of leaving the viewer to assume it sees a solid world.
     """
     # the rig's denser chain when it has one: the model is handed the ladder lines,
     # and drawing them joined by chords cuts the corner off a tight bend, painting
@@ -399,9 +403,15 @@ def _draw_view3d(cv2, frame, view, L, beams=None):
         road = render3d.road_quads(front, back)
     else:
         road = front if front is not None else view.get("quads")
+    # the green markers go on the points the channels themselves carry, not on the
+    # denser chain: the model is handed the ladder of samples, and the ribbon is
+    # only how the panel joins them up
+    samples = (view.get("edges"), view.get("edges_back"))
+    if samples[0] is None and samples[1] is None:
+        samples = (front, back)
     frame[:L.bev_px, :L.bev_px] = render3d.render_view(
         cv2, road, view.get("ego"), L.bev_px, L.bev_px, view.get("travel"), beams,
-        view.get("car_height"), view.get("steering"))
+        view.get("car_height"), view.get("steering"), obs_points=samples)
 
 
 def _draw_ego_box(cv2, img, box, L):
