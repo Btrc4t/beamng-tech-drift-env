@@ -183,6 +183,22 @@ def _clip_near(poly, near):
     return np.asarray(kept)
 
 
+DEFAULT_CAR_SIZE = (4.6, 1.9, 1.4)  # (m) length, width, roof height of a generic car
+
+
+def default_car_base():
+    """The face a car stands on when the episode never recorded one.
+
+    An offline replay has no vehicle to measure, so the panel stands a generic car
+    at the origin: the ``(4, 3)`` corners of a 4.6 m by 1.9 m footprint, the metres
+    from that face to the roof coming from ``DEFAULT_CAR_SIZE``.
+    """
+    length, width, _ = DEFAULT_CAR_SIZE
+    half_l, half_w = length / 2.0, width / 2.0
+    return np.array([[-half_l, -half_w, 0.0], [half_l, -half_w, 0.0],
+                     [half_l, half_w, 0.0], [-half_l, half_w, 0.0]], float)
+
+
 def car_geometry(base, height=None, steer=0.0):
     """The car's hull as one cloud of vertices plus the faces that index it.
 
@@ -484,10 +500,10 @@ def render_view(cv2, road, ego, width, height, travel=None, beams=None,
     _STEER_MAX_DEG. ``travel`` is the unit direction the car is going, which the
     camera is aimed along (the heading when it is omitted).
     ``beams``, when given, is ``(N, 2, 3)`` - the start and end point of every beam
-    ray in car-frame metres - drawn after everything else. ``obs_points`` is the
-    road's front and back margin chains as the observation channels carry them:
-    every point in them is marked in translucent green over the scene, so the panel
-    shows the samples the model is handed rather than a continuous world. The car
+    ray in car-frame metres - drawn after everything else. ``obs_points`` is the road's
+    front and back margin chains as the observation channels carry them: every point in
+    them is marked in translucent green over the scene, so the panel shows the samples
+    the model is handed rather than a continuous world. The car
     frame those coordinates are measured in - its origin and a stub of each of its
     three axes - is drawn over the scene as well. Returns a
     ``(height, width, 3)`` uint8 BGR image: each face projected with its own depth,
